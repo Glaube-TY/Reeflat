@@ -26,7 +26,7 @@ export function clockLabel(locale:Language,stamp:number){
 export function FeedbackHost(props:{locale:Language;titlebar?:number;mobile?:boolean}){
  const safe=safeAreaInsets();
  const visible=()=>{feedbackEpoch();return feedback.visible();};
- return <View class="absolute" importantForAccessibility={modalActive()?"no-hide-descendants":"auto"} accessibilityState={{disabled:modalActive()}} style={{pointerEvents:"box-none",...(props.mobile?{bottom:Math.max(64+safe().bottom,keyboardFrame().height+8)}:{top:(props.titlebar??0)+16}),right:16,gap:8,width:Math.min(parseFloat(tokens()["toast-width"]),windowSize().width-32)}}>
+ return <View class="absolute" importantForAccessibility={modalActive()?"no-hide-descendants":"auto"} accessibilityState={{disabled:modalActive()}} style={{pointerEvents:"box-none",...(props.mobile?{bottom:Math.max(64+safe().bottom,keyboardFrame().height+8)}:{top:(props.titlebar??0)+16}),right:16,gap:8,width:Math.min(parseFloat(tokens()["toast-width"]),Math.max(0,windowSize().width-32))}}>
  {visible().map(entry=><View class="flex-row items-center" onMouseEnter={()=>feedback.pause(entry.id,"hover",true)} onMouseLeave={()=>feedback.pause(entry.id,"hover",false)}
   style={{boxShadow:tokens()["toast-shadow"],backgroundColor:entry.tone==="error"?tokens()["danger-soft"]:tokens()["alert-bg"],borderColor:tokens()["alert-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["alert-radius"]),paddingVertical:12,paddingHorizontal:16,gap:12}}>
   <Text class="flex-1" style={{fontSize:14,color:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}>{entry.key?.startsWith("action-")?actionFailureText(props.locale,entry.text):entry.text}</Text>

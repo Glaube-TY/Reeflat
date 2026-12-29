@@ -68,6 +68,60 @@ fn service_contracts() -> Result<()> {
     })
 }
 
+#[test]
+fn note_preferences_share_defaults_and_choices() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        let binding = host.binding("notes")?;
+        let key = format!("plugin-configuration:{}", binding.installation);
+        let saved = json!({"revision":1,"requestId":id()?,"format":1,"owner":"notes",
+            "installationId":binding.installation,"values":{"auto_reveal":true,"show_tag_counts":false}});
+        host.save(&key, None, &saved)?;
+        let target = json!({"context":host.context(),"key":"notes","installationId":binding.installation,"installationRevision":binding.revision});
+        let managed = || call(api, "platform.plugins.configuration.read", target.clone());
+        let read = || view_call(api, &notes, "notes/settings-read", json!({}));
+        let initial = read()?;
+        assert_eq!(initial, managed()["snapshot"]);
+        assert_eq!(host.setting(&key)?.as_ref(), Some(&saved));
+        assert_eq!(
+            initial["values"],
+            json!({"auto_reveal":true,"show_tag_counts":false,"font_size":0,"line_spacing":18,
+                "reading_width":780,"show_char_count":true,"new_in_folder":false})
+        );
+        let mut edit = json!({"revision":1,"requestId":id()?,"values":initial["values"]});
+        let mut request = target.clone();
+        for field in ["font_size", "line_spacing", "reading_width"] {
+            edit["values"][field] = json!(13);
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(edit.as_object().unwrap().clone());
+            assert!(
+                host.configuration(
+                    &Context::default(),
+                    "platform.plugins.configuration.write",
+                    &request
+                )
+                .is_err()
+            );
+            assert!(view_call(api, &notes, "notes/settings-write", edit.clone()).is_err());
+            assert_eq!(read()?, initial);
+            edit["values"][field] = initial["values"][field].clone();
+        }
+        edit["values"] = json!({"auto_reveal":false,"show_tag_counts":true,"font_size":16,
+            "line_spacing":20,"reading_width":600,"show_char_count":false,"new_in_folder":true});
+        let result = view_call(api, &notes, "notes/settings-write", edit.clone())?;
+        assert_eq!(result["values"], edit["values"]);
+        assert_eq!(result["revision"], 2);
+        assert_eq!(result, managed()["snapshot"]);
+        request["values"] = initial["values"].clone();
+        request["revision"] = result["revision"].clone();
+        request["requestId"] = json!(id()?);
+        call(api, "platform.plugins.configuration.write", request);
+        assert_eq!(read()?["values"], initial["values"]);
+        Ok(())
+    })
+}
+
 fn range() -> Value {
     json!({"from":"2026-04-01T00:00:00.000Z","until":"2026-05-01T00:00:00.000Z","fromDay":"2026-04-01","untilDay":"2026-05-01","locale":"en"})
 }

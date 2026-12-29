@@ -1,6 +1,24 @@
 {
   "configuration": [
-    {"key":"auto_reveal","kind":"toggle","label":{"zh":"自动定位当前文档","en":"Reveal the current note automatically"},"initial":false},
-    {"key":"show_tag_counts","kind":"toggle","label":{"zh":"显示标签文档数量","en":"Show note counts beside tags"},"initial":true}
+    {"key":"auto_reveal","kind":"toggle","label":{"zh":"自动定位当前文档","en":"Reveal current note"},"initial":false},
+    {"key":"show_tag_counts","kind":"toggle","label":{"zh":"标签旁显示文档数","en":"Show note counts beside tags"},"initial":true},
+    {"key":"font_size","kind":"number","label":{"zh":"正文字号","en":"Text size"},"initial":0,"options":[
+      {"value":0,"label":{"zh":"跟随主题","en":"Theme default"}},
+      {"value":14,"label":{"zh":"14 磅","en":"14 pt"}},
+      {"value":16,"label":{"zh":"16 磅","en":"16 pt"}},
+      {"value":18,"label":{"zh":"18 磅","en":"18 pt"}}
+    ]},
+    {"key":"line_spacing","kind":"number","label":{"zh":"行距","en":"Line spacing"},"initial":18,"options":[
+      {"value":16,"label":{"zh":"紧凑","en":"Compact"}},
+      {"value":18,"label":{"zh":"标准","en":"Standard"}},
+      {"value":20,"label":{"zh":"宽松","en":"Relaxed"}}
+    ]},
+    {"key":"reading_width","kind":"number","label":{"zh":"阅读宽度","en":"Reading width"},"initial":780,"options":[
+      {"value":600,"label":{"zh":"窄","en":"Narrow"}},
+      {"value":780,"label":{"zh":"标准","en":"Standard"}},
+      {"value":0,"label":{"zh":"适应窗口","en":"Fit window"}}
+    ]},
+    {"key":"show_char_count","kind":"toggle","label":{"zh":"显示字符数","en":"Show character count"},"initial":true},
+    {"key":"new_in_folder","kind":"toggle","label":{"zh":"新建到当前文档所在目录","en":"Create notes in the current folder"},"initial":false}
   ]
 }

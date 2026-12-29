@@ -21,19 +21,22 @@ export interface NotePage extends NoteListPage {totalCount:number}
 export type NoteCollection={kind:'all'}|{kind:'tag';tag:string}|{kind:'search'|'link-targets';query:string}|{kind:'path'|'backlinks'|'outgoing';fileId:string};
 export interface SearchRow extends NoteRow {matched?:boolean}
 export interface NoteTag {name:string;count:number}
-export interface NotesSettings {auto_reveal:boolean;show_tag_counts:boolean}
+import {validNotePreferences,type NotesSettings} from './preferences';
+import {readDocument,readSpan,pageBounds,withBody,type Frame,type NoteWindow,type ReadProgress} from './document';
+import {difference} from '../../../apps/ui/markdown/revisions';
+export type {NotesSettings} from './preferences';
 export type NotesSettingsSnapshot=Omit<ConfigurationSnapshot,'values'>&{values:NotesSettings};
 export function validSettings(value:unknown):value is NotesSettingsSnapshot {
  const s=value as NotesSettingsSnapshot;
- return !!s&&Number.isSafeInteger(s.revision)&&s.revision>=0&&(s.requestId===null&&s.revision===0||typeof s.requestId==='string'&&isReeflatId(s.requestId)&&s.revision>0)&&!!s.values&&Object.keys(s.values).length===2&&['auto_reveal','show_tag_counts'].every(key=>typeof s.values[key as keyof NotesSettings]==='boolean');
+ return !!s&&Number.isSafeInteger(s.revision)&&s.revision>=0&&(s.requestId===null&&s.revision===0||typeof s.requestId==='string'&&isReeflatId(s.requestId)&&s.revision>0)&&validNotePreferences(s.values);
 }
 export class NoteMergeError extends Error {constructor(){super('Concurrent note edits overlap');this.name='NoteMergeError';}}
 export interface NoteMutation {fileId:string;requestId:string;expectedRevision:number;parentId?:string|null}
 interface FavoriteState {favorite:boolean;favoriteId:string|null;revision:number}
 type FavoriteAttempt = {fileId:string;favoriteId:string;requestId:string;expectedRevision:number;favorite:boolean};
 export function isKnownRejection(error:unknown):boolean {return error instanceof OperationError&&['conflict','not_found','invalid_argument','forbidden','body_too_large','plugin_storage_quota_exceeded','external_change','protected_input_quota_exceeded','grant_limit'].includes(error.code);}
-export interface OpenNote {file:Pick<FileMetadata,'fileId'|'revision'>&{versionId?:string;requestId?:string};note:Note;baseline?:Note;conflict?:FileConflict}
-export type Recovery = {conflict:FileConflict;base:Note;versions:{version:FileConflictVersion;value:OpenNote}[];at:number};
+export interface OpenNote {file:Pick<FileMetadata,'fileId'|'revision'>&{versionId?:string;requestId?:string};note:Note;baseline?:Note;conflict?:FileConflict;window?:NoteWindow;catalog?:import("../../../apps/ui/markdown/structure").BlockDirectory;points?:number}
+export type Recovery = {windowed?:boolean;conflict:FileConflict;base:Note;versions:{version:FileConflictVersion;value:OpenNote}[];at:number};
 export type NoteComparison = {base:Note;local:OpenNote;remote:OpenNote;recovery?:Recovery};
 export class NoteSyncConflictError extends NoteMergeError {constructor(readonly conflict:FileConflict){super();this.name="NoteSyncConflictError";}}
 export interface CreateNoteInput {noteId:string;requestId:string;title:string;body:string;tags:string[];parentId:string|null;autoTitle?:boolean}
@@ -101,8 +104,8 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   const value=await readSource(conflict.fileId,undefined,signal,{fingerprint:conflict.fingerprint,...(version?{transactionId:version.transactionId}:{base:true})});
   if(version&&(value.file.versionId!==version.versionId||value.file.revision!==version.revision))invalid();return {...value,conflict};
  }
- async function read(fileId:string,revision?:number,signal?:AbortSignal):Promise<OpenNote>{
-  try{return await readSource(fileId,revision,signal);}catch(cause){
+ async function read(fileId:string,revision?:number,signal?:AbortSignal,progress?:ReadProgress,count?:()=>boolean):Promise<OpenNote>{
+  try{return await readSource(fileId,revision,signal,undefined,progress,count);}catch(cause){
    if(revision!==undefined||!(cause instanceof OperationError)||cause.code!=="conflict")throw cause;
    const conflict=await findConflict(fileId);if(!conflict)throw cause;
    if(conflict.base)return readConflict(conflict,undefined,signal);
@@ -123,26 +126,42 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
    throw cause;
   }
  }
- async function readSource(fileId:string,revision?:number,signal?:AbortSignal,conflict?:{fingerprint:string;transactionId?:string;base?:boolean}):Promise<OpenNote>{
-  const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
-  type Chunk=FileMetadata&{offset:number;contentBase64:string;nextOffset:number|null;readTicket?:string};
-  let source='',offset=0,first:Chunk|undefined;
-  for(;;){
+ function frames(fileId:string,conflict?:{fingerprint:string;transactionId?:string;base?:boolean}){
+  return (offset:number,revision?:number,readTicket?:string)=>call<Frame>(conflict?'conflict-read':'read-chunk',{fileId,offset,...(readTicket?{readTicket}:{}),...(conflict??(revision===undefined?{}:{revision}))});
+ }
+ function readSource(fileId:string,revision?:number,signal?:AbortSignal,conflict?:{fingerprint:string;transactionId?:string;base?:boolean},progress?:ReadProgress,count?:()=>boolean){
+  return readDocument(fileId,revision,frames(fileId,conflict),signal,progress,count);
+ }
+ async function sameHead(value:OpenNote){
+  let first:Frame;
+  try{first=await frames(value.file.fileId)(0);}
+  catch(error){if(error instanceof OperationError&&error.code==="conflict")return false;throw error;}
+  return !first.deleted&&first.fileId===value.file.fileId&&first.revision===value.file.revision&&!!first.versionId&&first.versionId===value.file.versionId;
+ }
+ async function moveWindow(value:OpenNote,offset:number,signal:AbortSignal){
+  if(!value.window||value.conflict||value.note.source!==value.baseline?.source)return value;
+  const window=pageBounds(value.window,offset),{prefix}=window.index;
+  if(window.start===value.window.start&&window.end===value.window.end)return value;
+  let body="";
+  for await(const text of readSpan(value.file as Frame,frames(value.file.fileId),prefix+window.start,prefix+window.end,signal))body+=text;
+  if(!await sameHead(value))throw new NoteMergeError();
+  const note=withBody(value.note,body);
+  return {...value,note,baseline:note,window};
+ }
+ async function* bodyParts(value:OpenNote,signal?:AbortSignal,copy=false){
+  const window=value.window;
+  if(window&&value.conflict&&!copy)throw new NoteMergeError();
+  const read=(start:number,end:number)=>readSpan(value.file as Frame,frames(value.file.fileId),window!.index.prefix+start,window!.index.prefix+end,signal);
+  if(window)yield* read(0,window.start);
+  for(let i=0;i<value.note.body.length;i+=32768){
    signal?.throwIfAborted();
-   const ticket=first?.readTicket;
-   const part:Chunk=await call<Chunk>(conflict?'conflict-read':'read-chunk',{fileId,offset,...(ticket?{readTicket:ticket}:{}),...(conflict??(revision===undefined?{}:{revision}))});
-   signal?.throwIfAborted();
-   first??=part;revision??=part.revision;
-   const size=frameOffset(part.size);
-   if(part.fileId!==fileId||!Number.isSafeInteger(part.revision)||part.revision<1||part.revision!==revision||part.versionId!==first.versionId||part.contentHash!==first.contentHash||part.size!==first.size||frameOffset(part.offset)!==offset||part.fileExtension!=='md'||part.mime!=='text/markdown'||part.deleted||typeof part.contentBase64!=='string'||part.contentBase64.length>10924)invalid();
-   const bytes=Uint8Array.from(atob(part.contentBase64),char=>char.charCodeAt(0));
-   if(bytes.length>8192||offset+bytes.length>size)invalid();
-   const done=part.nextOffset===null;source+=decoder.decode(bytes,{stream:!done});
-   if(part.nextOffset===null){if(offset+bytes.length!==size)invalid();const note=parseNote(source,fileId);return {file:part,note,baseline:note};}
-   const next=frameOffset(part.nextOffset);
-   if(next!==offset+bytes.length||next<=offset||next>=size)invalid();
-   offset=next;
+   const end=i+32768;
+   if(/[\uD800-\uDBFF]/.test(value.note.body[end-1]??"")){
+    yield value.note.body.slice(i,end+1);i++;
+   }else yield value.note.body.slice(i,end);
+   if(i+32768<value.note.body.length)await new Promise<void>(resolve=>setTimeout(resolve,0));
   }
+  if(window)yield* read(window.end,window.size);
  }
  function receipt(value:FileWriteOutcome,fileId:string,requestId:string,expectedRevision:number):FileWriteOutcome {
   if(value.requestId===requestId&&value.status==='superseded')throw new WriteAttemptError('rejected',new OperationError('conflict'));
@@ -210,6 +229,7 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
  function nextComparison(recovery:Recovery,local:OpenNote):NoteComparison{
   while(recovery.at<recovery.versions.length){const remote=recovery.versions[recovery.at++].value;
    if(remote.file.versionId===local.file.versionId)continue;
+   if(!recovery.conflict.base||recovery.windowed||local.window||remote.window)return {base:recovery.base,local,remote,recovery:{...recovery}};
    const note=mergeNote(recovery.base,local.note,remote.note);
    if(!note)return {base:recovery.base,local,remote,recovery:{...recovery}};
    local={...local,note};
@@ -218,33 +238,40 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
  async function compareEdit(value:OpenNote):Promise<NoteComparison>{
   const current=await read(value.file.fileId);
   if(current.conflict){
-   const conflict=current.conflict,base=conflict.base?(await readConflict(conflict)).note:(value.baseline??value.note),versions:Recovery["versions"]=[];
+   const conflict=current.conflict,base=conflict.base?current.note:(value.baseline??value.note),versions:Recovery["versions"]=[];
    let cursor:string|undefined;for(let step=0;step<512;step++){const page=await call<{items:FileConflictVersion[];nextCursor:string|null;totalCount:number}>("conflict-versions",{fileId:conflict.fileId,fingerprint:conflict.fingerprint,limit:8,...(cursor?{cursor}:{})});
     if(!Array.isArray(page.items)||page.items.length>8||page.totalCount!==conflict.versionCount)invalid();
     for(const version of page.items){if(!isReeflatId(version.transactionId)||!isReeflatId(version.versionId)||version.deleted)throw new NoteSyncConflictError(conflict);versions.push({version,value:await readConflict(conflict,version)});}
     if(!page.nextCursor)break;if(page.nextCursor===cursor)invalid();cursor=page.nextCursor;
    }if(versions.length!==conflict.versionCount)invalid();
-   return nextComparison({conflict,base,versions,at:0},value);
+   return nextComparison({conflict,base,versions,at:0,windowed:!!(current.window||value.window||versions.some(item=>item.value.window))},value);
   }
   let base=value.baseline;
   if(!base){const original=await read(value.file.fileId,value.file.revision);if(value.file.versionId&&original.file.versionId!==value.file.versionId)throw new NoteMergeError();base=original.note;}
   return {base,local:value,remote:current};
  }
  async function prepareEdit(value:OpenNote):Promise<OpenNote>{
-  if(syncPolicy==='hub-authoritative')return value;
+  if(syncPolicy==='hub-authoritative'||value.window||await sameHead(value))return value;
   const {base,remote:latest,recovery}=await compareEdit(value);
   if(recovery)throw new NoteSyncConflictError(recovery.conflict);
   if(latest.file.versionId===value.file.versionId&&latest.file.revision===value.file.revision)return value;
+  if(latest.window)throw new NoteMergeError();
   const note=mergeNote(base,value.note,latest.note);if(!note)throw new NoteMergeError();
   return {...latest,note};
  }
- async function resolveRecovery(comparison:NoteComparison,candidate:OpenNote,request:FileConflictSelection):Promise<OpenNote>{
-  const recovery=comparison.recovery;if(!recovery||request.fileId!==recovery.conflict.fileId||request.conflictFingerprint!==recovery.conflict.fingerprint)return invalid();
+ async function resolveVersion(recovery:Recovery,request:FileConflictSelection):Promise<OpenNote>{
+  if(request.fileId!==recovery.conflict.fileId||request.conflictFingerprint!==recovery.conflict.fingerprint||!recovery.versions.some(item=>item.version.transactionId===request.transactionId))return invalid();
   let result=await call<FileConflictOutcome>("conflict-outcome",request);
   if(result.status==="not-found"||result.status==="committed"&&!result.published)result=await call<FileConflictOutcome>("conflict-resolve",request);
   if(result.status!=="committed"||!result.published||result.requestId!==request.requestId||!result.selection||(["fileId","transactionId","conflictFingerprint"] as const).some(key=>result.selection![key]!==request[key]))throw new OperationError("plugin_outcome_unknown");
-  const selected=recovery.versions.find(item=>item.version.transactionId===request.transactionId);if(!selected)return invalid();
   const canonical=await read(request.fileId);if(canonical.conflict)throw new NoteSyncConflictError(canonical.conflict);
+  return canonical;
+ }
+ async function resolveRecovery(comparison:NoteComparison,candidate:OpenNote,request:FileConflictSelection):Promise<OpenNote>{
+  const recovery=comparison.recovery;if(!recovery||recovery.windowed||candidate.window)return invalid();
+  const selected=recovery.versions.find(item=>item.version.transactionId===request.transactionId);if(!selected)return invalid();
+  const canonical=await resolveVersion(recovery,request);
+  if(canonical.window)throw new NoteMergeError();
   const note=mergeNote(selected.value.note,candidate.note,canonical.note);if(!note)throw new NoteMergeError();return {...canonical,note};
  }
  async function create(input:CreateNoteInput){
@@ -259,12 +286,14 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   await acknowledge(result);
   return result;
  }
- async function writeSource(fileId:string,requestId:string,expectedRevision:number,source:string,expectedVersionId?:string,baseline?:Note){
+ async function writeSource(fileId:string,requestId:string,expectedRevision:number,source:string,expectedVersionId?:string,baseline?:Note,origin?:OpenNote){
   let submitted=false;
   try{
   const parsed=parseNote(source,fileId),nameError=noteNameError(String(parsed.fields.title));
   if(nameError)throw new NoteTitleError(nameError);
-  const totalBytes=textBytes(source),encoder=new TextEncoder();
+  const window=origin?.window,encoder=new TextEncoder();
+  const totalBytes=textBytes(source)+(window?window.size-(window.end-window.start):0);
+  if(window&&(!Number.isSafeInteger(totalBytes)||expectedRevision&&origin?.conflict||expectedRevision&&(!baseline||!expectedVersionId)))return invalid();
   const locationChanged=!baseline||parsed.fields.title!==baseline.fields.title||parsed.fields.parentId!==baseline.fields.parentId;
   if(locationChanged){await collection({kind:'all'});await checkTitle(fileId,String(parsed.fields.title),(parsed.fields.parentId as string|null)??null);}
   const complete=(result:FileWriteOutcome)=>{
@@ -275,18 +304,40 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   let result:FileWriteOutcome;
   submitted=true;
   const direct={fileId,requestId,expectedRevision,source,...(expectedVersionId?{expectedVersionId}:{})};
-  if(expectedRevision>0&&totalBytes<=8192&&encoder.encode(JSON.stringify(direct)).length<=12000){
+  if(!window&&expectedRevision>0&&totalBytes<=8192&&encoder.encode(JSON.stringify(direct)).length<=12000){
    result=await preparedCall<FileWriteOutcome>('replace',direct);
   }else{
-   const started=await preparedCall<FileWriteProgress|FileWriteOutcome>('source-begin',{fileId,requestId,expectedRevision,totalBytes,...(expectedVersionId?{expectedVersionId}:{})});
+   const request={fileId,requestId,expectedRevision,totalBytes,...(expectedVersionId?{expectedVersionId}:{})};
+   let patch;
+   if(window&&baseline&&expectedRevision>0){
+    const delta=difference(baseline.body,parsed.body,baseline.body.length);
+    const start=window.index.prefix+window.start+textBytes(baseline.body.slice(0,delta.from));
+    const edit={header:source.slice(0,parsed.bodyStart),start,end:start+textBytes(delta.removed),text:delta.inserted};
+    if(edit.header.length<=8192&&edit.text.length<=8192&&encoder.encode(JSON.stringify({...request,patch:edit})).length<=12000)patch=edit;
+   }
+   const started=await preparedCall<FileWriteProgress|FileWriteOutcome>('source-begin',patch?{...request,patch}:request);
    if(started.status!=='uploading')return await complete(started);
    let progress:FileWriteProgress=started;
-   if(progress.fileId!==fileId||progress.requestId!==requestId||progress.expectedRevision!==expectedRevision||frameOffset(progress.totalBytes)!==totalBytes||frameOffset(progress.receivedBytes)!==0||progress.ready)throw new OperationError('plugin_outcome_unknown');
-   for(const {offset,text,end} of textFrames(source)){
-    const piece=encoder.encode(text),previous=progress.revision;
-    const next=await call<FileWriteProgress>('source-append',{requestId,revision:previous,offset,contentBase64:btoa(String.fromCharCode(...piece))});
-    if(next.status!=='uploading'||next.fileId!==fileId||next.requestId!==requestId||next.revision!==previous+1||frameOffset(next.receivedBytes)!==end||frameOffset(next.totalBytes)!==totalBytes||next.ready!==(end===totalBytes))throw new OperationError('plugin_outcome_unknown');
-    progress=next;
+   if(progress.fileId!==fileId||progress.requestId!==requestId||progress.expectedRevision!==expectedRevision||frameOffset(progress.totalBytes)!==totalBytes)throw new OperationError('plugin_outcome_unknown');
+   if(patch){
+    if(!progress.ready||frameOffset(progress.receivedBytes)!==totalBytes)throw new OperationError('plugin_outcome_unknown');
+   }else{
+    if(frameOffset(progress.receivedBytes)!==0||progress.ready)throw new OperationError('plugin_outcome_unknown');
+    async function* sections(){
+     if(!origin?.window){yield source;return;}
+     yield source.slice(0,parsed.bodyStart);
+     yield* bodyParts({...origin,note:parsed},undefined,expectedRevision===0);
+    }
+    let sent=0;
+    for await(const section of sections()){
+     for(const {text} of textFrames(section)){
+      const piece=encoder.encode(text),previous=progress.revision;
+      const next=await call<FileWriteProgress>('source-append',{requestId,revision:previous,offset:sent,contentBase64:btoa(String.fromCharCode(...piece))});
+      sent+=piece.length;
+      if(next.status!=='uploading'||next.fileId!==fileId||next.requestId!==requestId||next.revision!==previous+1||frameOffset(next.receivedBytes)!==sent||frameOffset(next.totalBytes)!==totalBytes||next.ready!==(sent===totalBytes))throw new OperationError('plugin_outcome_unknown');
+      progress=next;
+     }
+    }
    }
    if(!progress.ready)throw new OperationError('plugin_outcome_unknown');
    result=await preparedCall<FileWriteOutcome>('source-commit',{requestId,revision:progress.revision});
@@ -336,7 +387,7 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   if(result.status==='committed'&&result.deleted!==(operation==='delete'))throw new OperationError('plugin_outcome_unknown',result);
   return acknowledge(result);
  }
-  return {...createAssetClient(call,runtime),importDocument,favoriteState,setFavorite,openLink:(uri:string)=>call<null>('open-link',{uri}),subscribe:(handler:(value:FileWriteOutcome)=>void)=>{published.add(handler);return()=>{published.delete(handler);};},prepareLayout,compareEdit,nextComparison,resolveRecovery,findConflict,prepareEdit,checkTitle,suggestTitle,children,collection,tags,readSettings,writeSettings,list,search,mutate,read,currentIsMissing,create,writeSource,outcome:(requestId:string)=>call<FileWriteOutcome>('outcome',{requestId}),reconcile:(input:NoteMutation)=>call<FileWriteOutcome|{status:'superseded';requestId:string;fileId:string;expectedRevision:number;currentRevision:number}>('reconcile',input),acknowledge};
+  return {...createAssetClient(call,runtime),importDocument,favoriteState,setFavorite,openLink:(uri:string)=>call<null>('open-link',{uri}),subscribe:(handler:(value:FileWriteOutcome)=>void)=>{published.add(handler);return()=>{published.delete(handler);};},prepareLayout,compareEdit,nextComparison,resolveVersion,resolveRecovery,sameHead,moveWindow,bodyParts,findConflict,prepareEdit,checkTitle,suggestTitle,children,collection,tags,readSettings,writeSettings,list,search,mutate,read,currentIsMissing,create,writeSource,outcome:(requestId:string)=>call<FileWriteOutcome>('outcome',{requestId}),reconcile:(input:NoteMutation)=>call<FileWriteOutcome|{status:'superseded';requestId:string;fileId:string;expectedRevision:number;currentRevision:number}>('reconcile',input),acknowledge};
 }
 
 export type NotesClient=ReturnType<typeof createNotesClient>;

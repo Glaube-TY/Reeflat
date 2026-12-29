@@ -53,7 +53,9 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
    const uri=await cache.get(reference.id,reference.revision);
    if(fileId===id()&&!reader.signal.aborted)source.set(uri);
   }).catch(()=>{});
-  return <View>{source()?<Image src={source()} accessibilityLabel={info.alt} style={{width:240,height:150,objectFit:"contain"}}/>:<Text style={{color:theme()["text-secondary"]}}>{info.alt??""}</Text>}</View>;
+  const ratio=typeof info.width==="number"&&typeof info.height==="number"&&info.height>0&&info.width>0?info.width/info.height:240/150;
+  const size={width:Math.min(240,150*ratio),height:Math.min(150,240/ratio)};
+  return <View style={size}>{source()?<Image src={source()} accessibilityLabel={info.alt} style={{...size,objectFit:"contain"}}/>:<Text style={{color:theme()["text-secondary"]}}>{info.alt??""}</Text>}</View>;
  }
  function fallback(asset:ResolvedReference){
   const state=signal(""),saving=signal(false),preview=signal(""),thumbnail=signal("");

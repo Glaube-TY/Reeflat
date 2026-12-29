@@ -7,22 +7,22 @@ import {DocumentIcon} from "../../../apps/ui/DocumentIcon";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import type {Point} from "../../../apps/ui/layers";
 import {translate} from "../i18n/messages.mts";
-import type {NotesClient,NoteRow,NoteTag,NotesSettingsSnapshot} from "./client";
-import {noteSettings} from "./Settings";
+import type {NotesClient,NoteRow,NoteTag} from "./client";
+import {noteSettings,type NotePreferences} from "./Settings";
 
 type Branch={items:NoteRow[];version:string;filter:string;tags?:NoteTag[];next?:string|null;busy?:boolean;error?:boolean};
 type Entry={key:string;depth:number;row?:NoteRow;tag?:NoteTag;branch?:string};
 const tabs=["documents","outline","tags"] as const;
 type Tab=typeof tabs[number];
 type Controls={showTag:(tag:string)=>void;reveal:()=>void};
-export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch:boolean;single:boolean;version:string;disabled:boolean;visible:boolean;
+export function NotesSidebar(p:{api:NotesClient;preferences:NotePreferences;id:string;locale:"zh"|"en";touch:boolean;single:boolean;version:string;disabled:boolean;visible:boolean;
  importing:boolean;importError:string;importNote:()=>Promise<void>;imported:boolean;openImported:()=>void;
  bind:(controls:Controls)=>void;outline:()=>JSX.Element;query:(value:string)=>void;fold:(collapse:boolean)=>void;create:()=>void;addTag:()=>void;
  back:()=>void;select:(row:NoteRow)=>void;first:(row:NoteRow)=>void;menu:(row:NoteRow,point:Point,origin:ViewRef)=>void}){
  const focusedSearch=signal(false);
  const t=(name:string)=>translate(p.locale,"notes."+name);
  const tab=signal<Tab>("documents"),drafts=signal({documents:"",tags:"",outline:""}),query=signal(""),expanded=signal(new Set<string>());
- const settings=signal<NotesSettingsSnapshot|undefined>(undefined),revision=signal(0),failed=signal(false);
+ const revision=signal(0),failed=signal(false);
  const branches=new Map<string,Branch>(),nodes=new Map<string,ViewRef>();
  const reader=new AbortController();
  let timer:ReturnType<typeof setTimeout>,composing=false,origin:ViewRef,scroll:(index:number)=>void,locating=0;
@@ -123,15 +123,20 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
   const id=p.id,ticket=++locating,abort=reader.signal;
   try{
    const path:NoteRow[]=[];let cursor:string|undefined;
-   do{const page=await p.api.collection({kind:"path",fileId:id},cursor,undefined,abort);path.push(...page.items);cursor=page.nextCursor??undefined;}while(cursor);
+   do{
+    const page=await p.api.collection({kind:"path",fileId:id},cursor,undefined,abort);
+    if(ticket!==locating||abort.aborted)return;
+    path.push(...page.items);cursor=page.nextCursor??undefined;
+   }while(cursor);
    if(path.at(-1)?.fileId!==id||path.some((row,i)=>row.parentId!==(path[i-1]?.fileId??null)))throw Error("path");
    for(const row of path){
     if(ticket!==locating||abort.aborted)return;
     const key=row.parentId??"";
     if(key)expanded.set(new Set(expanded()).add(key));
     if(branches.get(key)?.busy)await new Promise<void>(resolve=>{const poll=()=>{if(abort.aborted||!branches.get(key)?.busy)resolve();else setTimeout(poll,30);};poll();});
+    if(ticket!==locating||abort.aborted)return;
     if(branches.get(key)?.version!==last)await load(key);
-    while(!abort.aborted&&!branches.get(key)?.items.some(item=>item.fileId===row.fileId)){
+    while(ticket===locating&&!abort.aborted&&!branches.get(key)?.items.some(item=>item.fileId===row.fileId)){
      if(!branches.get(key)?.next||branches.get(key)?.error)throw Error("missing");
      await load(key,true);
     }
@@ -143,9 +148,15 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
  effect(()=>{
   if(!p.visible)return;
   const version=p.version;
-  untracked(()=>{if(version!==last){last=version;if(tab()!=="outline")reset();void p.api.readSettings().then(value=>{if(value.revision>=(settings()?.revision??0))settings.set(value);},()=>{});}});
+  untracked(()=>{if(version!==last){last=version;if(tab()!=="outline")reset();}});
  });
- effect(()=>{if(p.id&&settings()?.values.auto_reveal)untracked(()=>void reveal());});
+ let revealed="";
+ effect(()=>{
+  const next=p.visible&&p.preferences.values().auto_reveal?p.id:"";
+  if(next===revealed)return;
+  revealed=next;locating++;
+  if(next)untracked(()=>void reveal());
+ });
  function navigate(index:number,direction:number){
   const rows=entries();
   for(let next=index+direction;next>=0&&next<rows.length;next+=direction){
@@ -164,7 +175,7 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
   }
   if(tag)return <View class="flex-row items-center" role="button" focusable focusVisibleStyle={ring(2)} accessibilityLabel={tag.name} onPress={()=>toggle(key)} style={{height:size(),gap:6,paddingHorizontal:4}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
     <Icon name={expanded().has(key)?"reeflat-chevron-down":"reeflat-chevron-right"} size={14}/><Icon name="reeflat-tag" size={15}/>
-    <Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,color:theme().text}}>{tag.name}</Text>{settings()?.values.show_tag_counts&&<Text style={{color:theme()["text-muted"]}}>{tag.count}</Text>}</View>;
+    <Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,color:theme().text}}>{tag.name}</Text>{p.preferences.values().show_tag_counts&&<Text style={{color:theme()["text-muted"]}}>{tag.count}</Text>}</View>;
   const id=row!.fileId,title=row!.title||t("untitled"),selected=()=>p.id===id;
   let node:ViewRef;
   return <View class="flex-row items-center" style={{paddingLeft:Math.min(depth,4)*16,borderRadius:10,backgroundColor:p.single&&selected()?theme()["accent-soft"]:"transparent"}} onContextMenu={event=>p.menu(row!,event.pagePosition,node)}>
@@ -175,7 +186,7 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
     <DocumentIcon value={row!.icon}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontSize:14,color:selected()?theme().accent:theme().text}}>{title}</Text>
    </View></View>;
  }
- const settingsButton=()=><Button bind={node=>origin=node} variant="icon" icon="reeflat-settings" label={t("noteSettings")} disabled={p.disabled} height={size()} width={size()} press={()=>noteSettings(origin,p.api,p.locale,settings.set)}/>;
+ const settingsButton=()=><Button bind={node=>origin=node} variant="icon" icon="reeflat-settings" label={t("noteSettings")} disabled={p.disabled} height={size()} width={size()} press={()=>noteSettings(origin,p.preferences,p.locale,p.touch)}/>;
  const placeholder=()=>t(tab()==="documents"?"searchNoteTitlesOrContent":tab()==="tags"?"searchTags":"searchOutlineHeadings");
  return <View class="flex-1" style={{paddingHorizontal:12,paddingTop:p.single?4:12,paddingBottom:p.single?4:12,gap:8,borderRightWidth:p.single?0:1,borderColor:theme()["border-soft"],backgroundColor:theme().surface}}>
   <View class="flex-row items-center" style={{gap:4}}>

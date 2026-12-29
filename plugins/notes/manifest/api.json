@@ -799,6 +799,17 @@
           "totalBytes": {
             "oneOf": [{"type":"integer","minimum":0},{"type":"string","minLength":1,"maxLength":19}]
           },
+          "patch": {
+            "type": "object",
+            "properties": {
+              "header": {"type":"string","minLength":1,"maxLength":8192},
+              "start": {"type":"integer","minimum":0},
+              "end": {"type":"integer","minimum":0},
+              "text": {"type":"string","maxLength":8192}
+            },
+            "required": ["header","start","end","text"],
+            "additionalProperties": false
+          },
           "newNote": {
             "type": "object",
             "properties": {
@@ -1003,7 +1014,7 @@
       "outputSchema": {}
     },
     {"key":"settings-read","domainOperationKey":"read","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"outputSchema":{}},
-    {"key":"settings-write","domainOperationKey":"write","agent":{"safety":"routine","useResult":true},"inputSchema":{"type":"object","properties":{"requestId":{"type":"string"},"revision":{"type":"integer"},"values":{"type":"object","properties":{"auto_reveal":{"type":"boolean"},"show_tag_counts":{"type":"boolean"}},"required":["auto_reveal","show_tag_counts"],"additionalProperties":false}},"required":["requestId","revision","values"],"additionalProperties":false},"outputSchema":{}},
+    {"key":"settings-write","domainOperationKey":"write","agent":{"safety":"routine","useResult":true},"inputSchema":{"type":"object","properties":{"requestId":{"type":"string"},"revision":{"type":"integer"},"values":{"type":"object","properties":{"auto_reveal":{"type":"boolean"},"show_tag_counts":{"type":"boolean"},"font_size":{"type":"integer"},"line_spacing":{"type":"integer"},"reading_width":{"type":"integer"},"show_char_count":{"type":"boolean"},"new_in_folder":{"type":"boolean"}},"required":["auto_reveal","show_tag_counts","font_size","line_spacing","reading_width","show_char_count","new_in_folder"],"additionalProperties":false}},"required":["requestId","revision","values"],"additionalProperties":false},"outputSchema":{}},
     {"key":"open-source-note","domainOperationKey":"read","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},
     {"key":"task-links","domainOperationKey":"write","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"outputSchema":{}},
     {"key":"task-link-select","domainOperationKey":"write","inputSchema":{},"outputSchema":{}},
@@ -1240,10 +1251,11 @@
     {
       "key": "outline",
       "domainOperationKey": "read",
-      "description": "读取当前 Markdown 的标题大纲。支持 64 Ki UTF-16 单元的预览范围；按 revision 固定版本，以 nextOffset 继续每页 5 项。",
+      "description": "读取当前 Markdown 的标题大纲。按 revision 固定版本，loading 时按 continuation 继续扫描，完成后以 nextOffset 继续每页 5 项。",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "continuation": {"type":"string","minLength":1,"maxLength":128},
           "fileId": {
             "type": "string"
           },

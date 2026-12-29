@@ -6,7 +6,7 @@ import {View,signal,windowSize,cleanup} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {defaultTheme} from "./appearance";
-import {compact,Group,Label,Pill,Row,Field,Segments,Toggle,SettingSwitch,guarded,closeDialog,dialog,message,native,type Page,type SettingsScope} from "./SettingsControls";
+import {compact,Group,Label,Pill,Row,Field,Segments,Toggle,SettingSwitch,SettingSelect,guarded,closeDialog,dialog,message,native,type Page,type SettingsScope} from "./SettingsControls";
 import {allocate,invoke,type Names} from "./workbench";
 
 type AccessPlugin={key:string;name:Names;installationId:string;installationRevision:number;enabled:boolean;external:boolean};
@@ -71,7 +71,7 @@ interface Extension {hasCollections?:boolean;calendarSource?:boolean;environment
 const target=(row:Extension)=>({key:row.key,context:row.context,installationId:row.installationId,installationRevision:row.revision});
 type Values=Record<string,string|number|boolean>;
 type Snapshot={revision:number;requestId:string|null;values:Values};
-type Configuration={fields:{key:string;kind:string;label:Names}[];snapshot:Snapshot};
+type Configuration={fields:{key:string;kind:string;label:Names;options?:{label:Names;value:number}[]}[];snapshot:Snapshot};
 async function configure(scope:SettingsScope,row:Extension){
  const t=message(scope),read=()=>invoke<Configuration>("platform.plugins.configuration.read",target(row));
  let config=await read(),timer:ReturnType<typeof setTimeout>|undefined,revision=0;
@@ -82,26 +82,28 @@ async function configure(scope:SettingsScope,row:Extension){
   const fields={...values()};
   for(const field of config.fields)if(field.kind==="number"){
    const raw=String(fields[field.key]);
-   if(!raw.trim()||!Number.isFinite(Number(raw))){blocked.set(true);return;}
+   if(!raw.trim()||!Number.isFinite(Number(raw))||field.options&&!field.options.some(option=>option.value===Number(raw))){blocked.set(true);return;}
    fields[field.key]=Number(raw);
   }
   busy.set(true);
   try{
    const requestId=await allocate();
    const snapshot=await invoke<Snapshot>("platform.plugins.configuration.write",{...target(row),revision:config.snapshot.revision,requestId,values:fields});
-   if(snapshot.requestId!==requestId)throw Error("unknown");
+   if(snapshot.requestId!==requestId||snapshot.revision!==config.snapshot.revision+1||Object.keys(fields).some(key=>snapshot.values[key]!==fields[key]))throw Error("unknown");
    config={...config,snapshot};
    if(revision===generation)dirty.set(false);
   }catch{blocked.set(true);}
   finally{busy.set(false);if(revision!==generation)schedule();}
  }
  function schedule(){clearTimeout(timer);timer=setTimeout(()=>void save(),350);}
- function change(key:string,value:string|boolean){
+ function change(key:string,value:string|number|boolean){
   revision++;dirty.set(true);values.set({...values(),[key]:value});schedule();
  }
  const discard=()=>{clearTimeout(timer);dirty.set(false);return closeDialog();};
  dialog(scope,"plugin-configuration",row.name[scope.locale()],560,()=> <>
   {config.fields.map(field=>field.kind==="toggle"?<Toggle inset first title={field.label[scope.locale()]} checked={!!values()[field.key]} change={value=>change(field.key,value)}/>:
+  field.options?<SettingSelect first title={field.label[scope.locale()]} locale={scope.locale()} options={field.options.map(option=>option.label[scope.locale()])}
+    selected={field.options.findIndex(option=>option.value===values()[field.key])} change={index=>change(field.key,field.options![index].value)}/>:
   <Row inset first stack title={field.label[scope.locale()]}><Field label={field.label[scope.locale()]} value={String(values()[field.key]??"")} set={value=>change(field.key,value)}/></Row>)}
   {blocked()&&<><Label danger text={t("settings.settingsDidNotSaveCheckTheFields")}/><Button label={t("settings.checkState")} press={async()=>checked.set(await read())}/>
    {!!checked()&&<Button label={t("settings.useCurrentState")} press={()=>{config=checked()!;values.set(config.snapshot.values);dirty.set(false);blocked.set(false);checked.set(null);}}/>}</>}

@@ -8,7 +8,7 @@ import {isNoteFile,matchBodyChunk,searchNotePage} from './search.js';
 import {registerResources,repairReferenceFile,referenceLocation,prepareReferenceLocation} from './resources.js';
 import {markdownReferences} from '../../../packages/markdown/src/references.ts';
 import {resolveWiki} from '../../../packages/markdown/src/wikilinks.ts';
-import {markdownHeadings} from '../../../packages/markdown/src/structure.ts';
+import {HeadingReader} from '../../../packages/markdown/src/headings.ts';
 import {parseNote,parseNotePrefix,createNote as buildNote,editNote,metadataEdits,formatTimestamp,utf8Length} from './markdown.ts';
 
 function noteFields(note) {
@@ -892,7 +892,14 @@ registerNotes('read-chunk',async input=>{
 registerNotes('source-begin',async input=>{
   const snapshot=await listFiles({limit:1,fileExtension:'md'}),original=input.expectedRevision>0?await readNoteHeader(input.fileId):null;
   if(original&&(original.file.revision!==input.expectedRevision||input.expectedVersionId!==undefined&&input.expectedVersionId!==original.file.versionId))rejectOperation('conflict');
-  const {expectedVersionId,newNote,...request}=input;
+  const {expectedVersionId,newNote,patch,...request}=input;
+  if(patch){
+    if(!original||newNote||!expectedVersionId||patch.start<original.fields.bodyOffset||patch.end<patch.start||patch.end>original.file.size)rejectOperation('invalid_argument');
+    const prefix=parseNote(patch.header,input.fileId);
+    if(prefix.body||patch.text.includes('\0')||utf8Length(patch.header)+utf8Length(patch.text)+Number(original.file.size)-original.fields.bodyOffset-(patch.end-patch.start)!==Number(request.totalBytes))rejectOperation('invalid_argument');
+    return progress(await prepareTextFileEdits({fileId:input.fileId,requestId:input.requestId,expectedRevision:input.expectedRevision,expectedVersionId,
+      expectedState:snapshot.state,edits:[{start:0,end:original.fields.bodyOffset,text:patch.header},{start:patch.start,end:patch.end,text:patch.text}]}));
+  }
   let prefix='',headerBytes=0;
   if(newNote){
     if(original||expectedVersionId!==undefined||noteNameError(newNote.title)||!/^(0|[1-9]\d*)$/.test(String(request.totalBytes)))rejectOperation('invalid_argument');
@@ -964,7 +971,40 @@ async function readCompleteSource(fileId,revision,versionId){
  }
 }
 registerResources(registerNotes,{tree:prepareTree,referenceNodes});
-registerNotes('outline',async({fileId,revision,offset=0})=>{const header=await readNoteHeader(fileId,revision),source=await readCompleteSource(fileId,header.file.revision),body=parseNote(source,fileId).body;if(body.length>65536)rejectOperation('body_too_large');const headings=markdownHeadings(body);if(!Number.isSafeInteger(offset)||offset<0)rejectOperation('invalid_argument');return {revision:header.file.revision,items:headings.slice(offset,offset+5),nextOffset:offset+5<headings.length?offset+5:null};});
+const outlinePages=new Map();
+registerNotes('outline',async({fileId,revision,offset=0,continuation})=>{
+ if(!Number.isSafeInteger(offset)||offset<0)rejectOperation('invalid_argument');
+ const slot=continuation?.split(':')[0]??fileId;
+ let page=outlinePages.get(slot);
+ if(continuation&&(!page||page.file.fileId!==fileId||continuation!==page.cursor||revision!==undefined&&page.file.revision!==revision))rejectOperation('conflict');
+ if(!continuation){
+  const header=await readNoteHeader(fileId,revision);
+  if(page?.file.versionId!==header.file.versionId||!page.complete){
+   page={file:header.file,reader:new HeadingReader(),byte:header.fields.bodyOffset,token:await newId(),complete:false};
+   if(outlinePages.size>=4)outlinePages.delete(outlinePages.keys().next().value);
+   outlinePages.set(page.token,page);
+  }
+ }
+ const file=page.file;
+ if(!page.complete){
+  const part=await readTextFileChunk(fileId,{offset:page.byte,revision:file.revision,...(page.ticket?{readTicket:page.ticket}:{})});
+  if(part.versionId!==file.versionId||page.byte!==part.offset||part.nextOffset!==null&&part.nextOffset<=page.byte)rejectOperation('conflict');
+  page.ticket=part.readTicket;
+  page.complete=part.nextOffset===null;
+  page.reader.push(part.text,page.complete);
+  if(!page.complete){
+   page.byte=part.nextOffset;
+   page.cursor=page.token+':'+page.byte;
+   return {revision:file.revision,items:[],nextOffset:null,loading:{completed:page.byte,total:file.size,continuation:page.cursor}};
+  }
+  page.cursor=undefined;
+  outlinePages.delete(page.token);
+  if(revision===undefined&&(await readNoteHeader(fileId)).file.versionId!==file.versionId)rejectOperation('conflict');
+  outlinePages.set(fileId,page);
+ }
+ const headings=page.reader.headings;
+ return {revision:file.revision,items:headings.slice(offset,offset+5),nextOffset:offset+5<headings.length?offset+5:null};
+});
 let referenceWork;
 async function publishReferences(input){
  const continuation=input.continuation?.startsWith('refs:')?input.continuation:undefined;

@@ -1,46 +1,65 @@
-import {View,Text,signal,windowSize,type ViewRef} from "nsh";
+import {View,Text,Scroll,signal,windowSize,effect,untracked,type ViewRef} from "nsh";
 import {translate} from "../i18n/messages.mts";
 import {allocate} from "../../../apps/ui/workbench";
-import {SettingSwitch} from "../../../apps/ui/SettingsControls";
+import {Group,SettingSelect,Toggle,closeDialog} from "../../../apps/ui/SettingsControls";
 import {Button,shellTitlebar} from "../../../apps/ui/ShellControls";
 import {presentLayer} from "../../../apps/ui/LayerHost";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
-import type {NotesClient,NotesSettings,NotesSettingsSnapshot} from "./client";
+import {noteDefaults,noteFields,noteTypography,preferenceChanges,type NotesSettings} from "./preferences";
+import type {NotesClient,NotesSettingsSnapshot} from "./client";
 
-export async function noteSettings(trigger:ViewRef,api:NotesClient,locale:"zh"|"en",saved:(value:NotesSettingsSnapshot)=>void){
- const t=(name:string)=>translate(locale,"notes."+name),bounds=await trigger.measure();
- if(!bounds)return;
- const draft=signal<NotesSettings>(),busy=signal(false),failed=signal(false),checked=signal<NotesSettingsSnapshot>();
- let base:NotesSettingsSnapshot|undefined,pending:NotesSettingsSnapshot|undefined;
- function accept(value:NotesSettingsSnapshot){
-  saved(value);base=value;pending=undefined;draft.set(value.values);failed.set(false);checked.set(undefined);
- }
+export function notePreferences(api:NotesClient,version:()=>string|undefined){
+ const values=signal(noteDefaults),changes=preferenceChanges(api,allocate,values.set);
+ effect(()=>{if(version()!==undefined)untracked(()=>void changes.refresh().catch(()=>{}));});
+ const parent=(explicit:string|null|undefined,current:string|null)=>explicit===undefined&&values().new_in_folder?current:explicit??null;
+ return {changes,values,parent,typography:()=>noteTypography(values())};
+}
+export type NotePreferences=ReturnType<typeof notePreferences>;
+
+export function noteSettings(trigger:ViewRef,prefs:NotePreferences,locale:"zh"|"en",touch:boolean){
+ const t=(name:string)=>translate(locale,"notes."+name),zh=locale==="zh";
+ const {changes,values}=prefs;
+ const failed=signal(changes.blocked()),checking=signal(false),ready=signal(changes.ready()),checked=signal<NotesSettingsSnapshot>();
  async function check(){
-  if(busy())return;
-  busy.set(true);
+  if(checking()||changes.busy())return;
+  checking.set(true);checked.set(undefined);
   try{
-   const result=await api.readSettings();
-   if(!pending||result.requestId===pending.requestId&&result.revision===pending.revision+1&&result.values.auto_reveal===pending.values.auto_reveal&&result.values.show_tag_counts===pending.values.show_tag_counts)accept(result);
-   else checked.set(result);
-  }catch{failed.set(true);}finally{busy.set(false);}
+   if(changes.blocked())checked.set(await changes.reconcile());
+   else await changes.refresh();
+   ready.set(changes.ready());failed.set(changes.blocked());
+  }catch{failed.set(true);}finally{checking.set(false);}
  }
- async function change(key:keyof NotesSettings,enabled:boolean){
-  if(!base||busy()||failed())return;
-  busy.set(true);
-  const values={...base.values,[key]:enabled};
-  let requestId:string;
-  try{requestId=await allocate();}catch{busy.set(false);failed.set(true);return;}
-  pending={...base,values,requestId};draft.set(values);
-  try{accept(await api.writeSettings(requestId,base.revision,values));}
-  catch{failed.set(true);}finally{busy.set(false);}
- }
+ const change=(key:keyof NotesSettings,value:number|boolean)=>changes.change(key,value).catch(()=>failed.set(true));
+ const group=(title:string,...keys:(keyof NotesSettings)[])=> <Group title={title}>
+  {keys.map((key,index)=>{
+   const field=noteFields.find(item=>item.key===key)!,options=field.options;
+   return options?<SettingSelect title={field.label[locale]} locale={locale} first={!index} disabled={failed()}
+     options={options.map(item=>item.label[locale])} selected={options.findIndex(item=>item.value===values()[key])} change={i=>change(key,options[i].value)}/>:
+    <Toggle title={field.label[locale]} first={!index} disabled={failed()} checked={values()[key]===true} change={enabled=>change(key,enabled)}/>;
+  })}
+ </Group>;
+ let close:ViewRef;
+ const width=()=>Math.max(0,Math.min(520,windowSize().width-24)),size=touch?48:32;
  void check();
  presentLayer({key:"note-settings",kind:"modal",placement:"center",titlebar:shellTitlebar(),
-  beforeClose:()=>!busy()&&!pending,returnFocus:()=>trigger.focus(),content:()=><View role="dialog" accessibilityLabel={t("noteSettings")} style={{width:Math.min(480,windowSize().width-32),padding:16,backgroundColor:theme()["dialog-bg"],borderRadius:10}}>
-   {draft()?([["auto_reveal","automaticallyRevealTheCurrentNote"],["show_tag_counts","showNoteCountsBesideTags"]] as const).map(([key,label])=>
-    <View class="flex-row items-center" style={{minHeight:46,borderTopWidth:key==="auto_reveal"?0:1,borderColor:theme().border}}><Text style={{flex:1,color:theme().text,fontSize:14}}>{t(label)}</Text><SettingSwitch checked={draft()![key]} disabled={busy()||failed()} title={t(label)} change={enabled=>change(key,enabled)}/></View>
-   ):<Text style={{color:theme().text}}>{t("loadingSettings")}</Text>}
-   {failed()&&<><Text role="alert" style={{color:theme().danger}}>{t("saveUnconfirmedYourInputIsKept")}</Text><Button label={t("checkState")} disabled={busy()} press={check}/></>}
-   {checked()&&<Button label={t("useSavedSettings")} press={()=>accept(checked()!)}/>}
+  beforeClose:()=>!changes.busy()&&!changes.blocked(),initialFocus:()=>close?.focus(),returnFocus:()=>requestAnimationFrame(()=>trigger.focus()),
+  content:()=><View role="dialog" accessibilityLabel={t("noteSettings")} style={{width:width(),maxHeight:Math.max(0,windowSize().height-shellTitlebar()-40),backgroundColor:theme().canvas,borderRadius:parseFloat(theme()["dialog-radius"]),overflow:"hidden"}}>
+   <View class="flex-row items-center" style={{paddingLeft:20,paddingRight:12,minHeight:54}}>
+    <Text role="header" style={{flex:1,fontSize:16,fontWeight:600,color:theme().text}}>{t("noteSettings")}</Text>
+    <Button bind={node=>close=node} variant="icon" icon="reeflat-close" label={zh?"关闭":"Close"} height={size} width={size} color={theme()["text-secondary"]} press={closeDialog}/>
+   </View>
+   <Scroll style={{flexShrink:1}}><View style={{width:width(),gap:16,paddingHorizontal:16,paddingBottom:16}}>
+    {failed()&&<View class="flex-row items-center flex-wrap" style={{gap:8}}>
+     <Text role="alert" style={{color:theme().danger}}>{changes.blocked()?t("saveUnconfirmedYourInputIsKept"):zh?"无法读取设置":"Could not load settings"}</Text>
+     <Button label={t("checkState")} disabled={checking()} press={check}/>
+     {!!checked()&&<Button label={t("useSavedSettings")} press={()=>{changes.accept(checked()!);failed.set(false);}}/>}
+    </View>}
+    {ready()?<>
+     {group(zh?"目录与导航":"Navigation","auto_reveal","show_tag_counts")}
+     {group(zh?"正文排版":"Typography","font_size","line_spacing","reading_width")}
+     {group(zh?"编辑与统计":"Editing and statistics","show_char_count")}
+     {group(zh?"新建":"New notes","new_in_folder")}
+    </>:!failed()&&<Text style={{color:theme().text}}>{t("loadingSettings")}</Text>}
+   </View></Scroll>
   </View>});
 }

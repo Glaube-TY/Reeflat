@@ -6,7 +6,7 @@ import {selectAvailableModel} from "../../plugins/assistant/src/ModelPicker";
 import {displayNameValid,installationCode,currentSessionDetail} from "./AccountSettings";
 import {secureAddress,updateSize,validPort} from "./ServiceSettings";
 import {hostAppearanceStore} from "./native-appearance";
-import {formatLanBytes,readConflictText,stageMergeText} from "./SyncSettings";
+import {formatLanBytes,readVersionFrames,stageMergeText} from "./SyncSettings";
 import {localTime} from "./SettingsControls";
 import {settingsTab,tabs} from "./SettingsWindow";
 import {installationOptions} from "./ExtensionSettings";
@@ -23,6 +23,11 @@ test("分区导航只认六个键，组合输入不抢键",()=>{
 });
 
 test("冲突版本接受 64 KiB 分块并跨块解码，拒绝超限和偏移错误",async()=>{
+ async function readConflictText(...args:Parameters<typeof readVersionFrames>){
+  let text="";
+  for await(const frame of readVersionFrames(...args))text+=frame;
+  return text;
+ }
  const prefix="a".repeat(65535),offsets:number[]=[];
  const result=await readConflictText("file",async offset=>{
   offsets.push(offset);
@@ -39,9 +44,12 @@ test("冲突版本接受 64 KiB 分块并跨块解码，拒绝超限和偏移错
 });
 
 test("分块读取长版本，合并凭据支持空正文、跨段表情与完整分支指纹",async()=>{
- const part=btoa("a".repeat(65536));
- const long=await readConflictText("file",async offset=>({fileId:"file",size:65*65536,offset,nextOffset:offset===64*65536?null:offset+65536,contentBase64:part}));
- expect(long.length).toBe(65*65536);
+ const part="a".repeat(65535);
+ let count=0;
+ for await(const frame of readVersionFrames("file",async offset=>({fileId:"file",size:65*65536,offset,nextOffset:offset===64*65536?null:offset+65536,contentBase64:btoa(part+String.fromCharCode(offset/65536))}))){
+  expect(frame===part+String.fromCharCode(count++)).toBe(true);
+ }
+ expect(count).toBe(65);
  for(const text of ["","a".repeat(4095)+"🌊中文"]){
   let offset=0,joined="",count=0;
   const proof=await stageMergeText(text,"request","heads",async frame=>{

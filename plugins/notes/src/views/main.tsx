@@ -16,6 +16,8 @@ import type {Point} from "../../../../apps/ui/layers";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {createNotesClient,type NoteRow,type OpenNote} from "../client";
 import {noteDraft} from "../draft";
+import {notePreferences} from "../Settings";
+import {noteReader} from "../Reader";
 import {assetRuntime,pickDocument} from "../../../../apps/ui/view-resources";
 import {noteResources,NoteReferences} from "../Resources";
 import {NoteAction} from "../Actions";
@@ -31,14 +33,16 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  const importing=signal(false),importError=signal(""),imported=signal<string|null>(null);
  const tagHover=signal(false),modes=signal<(()=>JSX.Element)|undefined>(undefined),outline=signal<(()=>JSX.Element)|undefined>(undefined),query=signal("");
  const refresh=()=>version.set(untracked(version)+1),writable=()=>p.available&&!p.readOnly;
- const draft=noteDraft(api,writable,t,zh,refresh),current=draft.current;
+ const visible=()=>p.visible!==false&&p.available;
+ const prefs=notePreferences(api,()=>visible()?String(p.contentRevision):undefined);
+ const draft=noteDraft(api,writable,t,zh,refresh,()=>navigation.set(false),()=>prefs.values().show_char_count),current=draft.current;
  const id=signal("");
  effect(()=>id.set(current()?.file.fileId??""));
  const title=()=>String(current()?.note.fields.title??""),icon=()=>current()?.note.fields.icon as string|null??null;
  const tags=()=>current()?.note.fields.tags as string[]??[],single=()=>width()<=600,touch=()=>p.surface().mount!=="desktop";
- const visible=()=>p.visible!==false&&p.available;
- const controlsDisabled=()=>!writable()||!!action()||merging()||draft.deleted()||draft.reading()||!!draft.attempt()||draft.merge();
+ const controlsDisabled=()=>!writable()||!!action()||merging()||draft.deleted()||draft.reading()||draft.turning()||draft.creating()&&!!current()?.window||!!draft.attempt()||draft.merge();
  const editor=signal<MarkdownHandle|null>(null),documentFocus=signal(false);
+ const reader=noteReader(api,draft,editor,()=>navigation.set(false),visible,()=>prefs.values().show_char_count,zh,touch);
  const resources=noteResources(api,p.locale,id,source=>!!editor()?.insert(source),()=>controlsDisabled()||!current()?.file.revision,open,touch,()=>[editor(),...(editor()?.position()??[])]);
  let titleInput:InputRef,tagField:ViewRef,documentPane:ViewRef,tree:{showTag:(tag:string)=>void;reveal:()=>void};
  let titleSelection:{fileId:string;value:string;range:{start:number;end:number}}|undefined,titleFocused=false;
@@ -76,11 +80,16 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
   if(compact)return compact.open(fileId);
   if(!await select(fileId))throw Error("note_unavailable");
  }
- async function create(parent:string|null=null,source?:OpenNote){
+ async function create(parent?:string|null,source?:OpenNote){
   requested=true;menuTicket++;
   if(!await ready())return false;
   origin="";navigation.set(false);
-  const created=await draft.create(parent,source?String(source.note.fields.title):t("untitled"),source);
+  const target=prefs.parent(source?parent??null:parent,current()?.note.fields.parentId as string|null??null);
+  if(target&&parent===undefined){
+   try{await api.children(target);}
+   catch{draft.problem.set(zh?"所在目录已失效，请重新选择。":"Folder unavailable. Choose another folder.");return false;}
+  }
+  const created=await draft.create(target,source?String(source.note.fields.title):t("untitled"),source);
   if(created&&alive)titleInput?.focus();
   return created;
  }
@@ -182,13 +191,17 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
   },()=>{});
  }
  const reading=()=>documentWidth()>600&&editor()?.mode()!=="split";
- const inset=()=>width()<=680?12:reading()?Math.max(65,(documentWidth()-780)/2):20;
+ function inset(){
+  const target=prefs.typography().readingWidth,columns=editor()?.mode()==="split"?2:1;
+  const available=Math.max(0,documentWidth()/columns);
+  return width()<=680||available<440?12:target?Math.max(20,(available-target)/2):20;
+ }
  function status(){
   return <View class="flex-row items-center" style={{flexShrink:1,gap:8}}>
    <Text role="status" style={{numberOfLines:resources.progress()?2:1,textOverflow:"ellipsis",flexShrink:1,fontSize:12,color:draft.problem()||resources.error()?theme().danger:theme()["text-muted"]}}>
-    {resources.error()||draft.problem()||resources.progress()||(p.readOnly?t("readOnly"):draft.status())}
+    {resources.error()||draft.problem()||resources.progress()||reader.status()||(p.readOnly?t("readOnly"):draft.status())}
    </Text>
-   {draft.deleted()?<Button variant="text" label={t("saveDraftAsNewNote")} press={()=>create(null,current()!)}/>:draft.merge()?<Button variant="text" label={t("mergeChanges")} press={merge}/>:
+   {draft.deleted()||draft.merge()&&draft.pending()&&current()?.window?<Button variant="text" label={t("saveDraftAsNewNote")} press={()=>create(null,current()!)}/>:draft.merge()?<Button variant="text" label={t("mergeChanges")} press={merge}/>:
     draft.failedCreation()?<Button variant="text" label={t("retryCreate")} press={()=>create(current()?.note.fields.parentId as string|null??null,current()!)}/>:
     draft.problem()&&draft.pending()&&!draft.attempt()?<Button variant="text" label={t("retry")} press={draft.save}/>:null}
    {draft.parked().size>0&&<Button variant="text" label={t("previousNoteUnsaved")} press={()=>select(draft.parked().keys().next().value!)}/>}
@@ -197,9 +210,11 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  function count(value:number){
   return <View class="flex-row items-center" style={{paddingLeft:20,paddingRight:12,paddingVertical:4,gap:12}}>
    <NoteReferences api={api} fileId={id()} locale={p.locale} touch={touch()} open={open} hover={(target,node)=>{if(!touch())hover?.enter(target,node);}} leave={()=>hover?.leave()}/>
-   <View class="flex-1"/><Text style={{fontSize:12,color:theme()["text-muted"]}}>{value} {zh?"字符":"characters"}</Text>{status()}</View>;
+   <View class="flex-1"/>{prefs.values().show_char_count&&reader.count(value)!==undefined&&<Text style={{fontSize:12,color:theme()["text-muted"]}}>{reader.count(value)} {zh?"字符":"characters"}</Text>}{status()}</View>;
  }
  const content=()=><Editor embedded touch={touch()} locale={p.locale} resetToken={id()} label={t("markdownContent")} bind={editor.set}
+   fontSize={prefs.typography().fontSize} lineHeight={prefs.typography().lineHeight} countEnabled={!compact&&prefs.values().show_char_count}
+   stream={reader.stream()} onNavigate={reader.navigate} onWindowEdge={reader.edge} onFind={compact?undefined:reader.find}
    options={compact?{mode:"live",toolbar:false}:undefined} modeTarget={compact?undefined:modes.set} outlineTarget={compact?undefined:outline.set} outlineQuery={query()} onOutlineNavigate={()=>navigation.set(false)}
    status={compact?undefined:status} tools={compact?undefined:resources.tools} readingInset={compact?0:inset()} visible={visible()} count={compact?false:count}
    source={draft.body()} onAdopt={draft.adopt} onDiverge={draft.edit} onChange={draft.edit} onFocusChange={draft.focus} readOnly={controlsDisabled()} onCompositionChange={active=>active?draft.composing.set(true):draft.resume()}
@@ -222,7 +237,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
   </View>;
  return <View class="flex-1 flex-row" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>width.set(event.bounds.size.width)}>
   <View style={{width:single()?width():sidebarWidth(),display:showTree()?"flex":"none"}}>
-   <NotesSidebar api={api} locale={p.locale} touch={touch()} single={single()} visible={visible()} id={id()} version={version()+"/"+p.contentRevision}
+   <NotesSidebar preferences={prefs} api={api} locale={p.locale} touch={touch()} single={single()} visible={visible()} id={id()} version={version()+"/"+p.contentRevision}
     importing={importing()} importError={importError()} importNote={importNote} imported={!!imported()} openImported={()=>{const file=imported();if(file){imported.set(null);void select(file);}}}
     disabled={!writable()||!!action()||draft.creating()||merging()} bind={value=>tree=value} query={query.set} outline={()=>outline()?.()??<Text style={{color:theme()["text-muted"]}}>{t("selectANote")}</Text>}
     fold={folded=>editor()?.foldOutline(folded)} create={()=>void create()} addTag={addTag} back={()=>navigation.set(false)} first={first} select={row=>void select(row.fileId)} menu={menu}/>
@@ -232,11 +247,12 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
    onTouchStart={event=>edge=single()&&event.pageX<=24?{x:event.pageX,y:event.pageY,id:event.identifier}:undefined}
    onTouchEnd={event=>{if(edge&&event.identifier===edge.id&&event.pageX-edge.x>60&&Math.abs(event.pageY-edge.y)<40)void back();edge=undefined;}} onTouchCancel={()=>edge=undefined}>
    {id()?<View class="flex-1" style={{flexDirection:"column"}}>
-    <View style={{paddingLeft:reading()?inset()-45:inset(),paddingRight:width()<=680?12:20,paddingTop:single()?0:width()<=680?16:20,paddingBottom:single()?0:width()<=680?8:4,gap:single()?0:4}}>
+    <View style={{paddingLeft:reading()?Math.max(8,inset()-45):inset(),paddingRight:width()<=680?12:20,paddingTop:single()?0:width()<=680?16:20,paddingBottom:single()?0:width()<=680?8:4,gap:single()?0:4}}>
      <View class="flex-row items-center" style={{gap:8,minHeight:single()?44:0}}>
       {single()&&<Button variant="icon" icon="reeflat-chevron-left" label={t("noteNavigation")} height={touch()?44:32} width={touch()?44:32} press={()=>void back()}/>}
       {single()?<View class="flex-1"/>:titleRow()}
       {!!p.assistant&&p.available&&!draft.deleted()&&!!current()?.file.revision&&<Button variant="icon" icon="reeflat-assistant" height={touch()?44:32} width={touch()?44:32} label={t("shareWithAssistant")} disabled={draft.pending()||!title().trim()} press={async()=>{const shown=current();if(shown?.file.revision&&!draft.deleted()&&!draft.pending()&&p.available)await p.assistant?.share({pluginKey:"notes",entityId:shown.file.fileId,title:title().slice(0,80)});}}/>}
+      <Button variant="icon" icon="reeflat-search" height={touch()?44:32} width={touch()?44:32} label={zh?"在文档中查找":"Find in document"} press={reader.find}/>
       {modes()?.()}
      </View>
      {single()&&<View class="flex-row items-center">{titleRow()}</View>}
@@ -254,6 +270,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
      {!!tagError()&&<Text role="alert" style={{color:theme().danger}}>{tagError()}</Text>}
     </View>
     {action()&&<NoteAction kind={action()!} api={api} value={current()!} locale={p.locale} readOnly={!writable()} cancel={()=>{action.set(null);titleInput?.focus();}} done={finished}/>}
+    {reader.bar()}
     {content()}
    </View>:<View class="flex-1 items-center justify-center">{(draft.problem()||draft.reading())&&<Text style={{color:theme()["text-muted"]}}>{draft.problem()||t("loading2")}</Text>}
     <Button label={t("newNote")} disabled={!writable()} press={()=>create()}/></View>}

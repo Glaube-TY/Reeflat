@@ -42,7 +42,11 @@ export function previewCache(){
     cache.set(key,prepared);return prepared;
   };
 }
-export function Preview(props:{source:string;cache?:ReturnType<typeof previewCache>;code?:boolean;definitions?:string;onTask?:(offset:number,checked:boolean)=>void;onHoverLink?:(target:string,origin:ViewRef,enter:boolean)=>void;onLink?:(target:string,wiki?:boolean)=>void;image?:(image:TextViewImage)=>JSX.Element;onImageContext?:(image:MarkdownImage,ref:ViewRef)=>void}){
+export function bodyType(fontSize?:number,lineHeight?:number){
+  const theme=appearanceTokens(),size=fontSize??parseFloat(theme["editor-font-size"]);
+  return {fontSize:size,lineHeight:size*(lineHeight??parseFloat(theme["editor-line-height"])),fontFamily:theme["type-font-family"]};
+}
+export function Preview(props:{source:string;fontSize?:number;lineHeight?:number;cache?:ReturnType<typeof previewCache>;code?:boolean;definitions?:string;onTask?:(offset:number,checked:boolean)=>void;onHoverLink?:(target:string,origin:ViewRef,enter:boolean)=>void;onLink?:(target:string,wiki?:boolean)=>void;image?:(image:TextViewImage)=>JSX.Element;onImageContext?:(image:MarkdownImage,ref:ViewRef)=>void}){
   const parse=props.cache??previewCache();
   const document=computed(()=>parse(props.source,props.code,props.definitions));
   function open(url:string){const wiki=/^reeflat-wiki:(\d+)$/.exec(url);if(wiki){const target=document().anchors[Number(wiki[1])];if(target)props.onLink?.(target,true);}
@@ -56,7 +60,8 @@ export function Preview(props:{source:string;cache?:ReturnType<typeof previewCac
       return {type:"custom",name:"wiki",attributes:{target:anchors[+match[1]]},text:TextView.plainText({blocks:[{type:"paragraph",content:value.content}]})};
     }));
   }
-  return <View><TextView styles={{root:{fontSize:15,lineHeight:27,color:appearanceTokens()["editor-text"]},link:{color:appearanceTokens().accent},heading1:{fontSize:24,lineHeight:36,fontWeight:600},heading2:{fontSize:16,lineHeight:30,fontWeight:600}}} document={rendered()} renderCustom={node=>{
+  const typography=computed(()=>bodyType(props.fontSize,props.lineHeight));
+  return <View><TextView styles={{root:{...typography(),color:appearanceTokens()["editor-text"]},link:{color:appearanceTokens().accent},heading1:{fontSize:typography().fontSize*1.6,lineHeight:typography().lineHeight*4/3,fontWeight:600},heading2:{fontSize:typography().fontSize*16/15,lineHeight:typography().lineHeight*10/9,fontWeight:600}}} document={rendered()} renderCustom={node=>{
     const target=node.attributes?.target;
     let anchor:ViewRef;
     if(node.name!=="wiki"||!target)return <Text>{node.text??""}</Text>;

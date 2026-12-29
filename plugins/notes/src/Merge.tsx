@@ -1,10 +1,11 @@
-import {View,Text,Scroll,signal,windowSize} from "nsh";
+import {batch,View,Text,Scroll,signal,windowSize} from "nsh";
 import {allocate} from "../../../apps/ui/workbench";
 import {OperationError} from "../../../packages/contracts/src/index";
-import {planTextMerge,resolveTextMerge,sameValue} from "../../../sdk/plugin/sync.js";
+import {sameValue} from "../../../sdk/plugin/sync.js";
+import {planTextMerge,resolveTextMerge,type MergeChoice,type MergePart,type MergeVersions} from "../../../apps/ui/markdown/merge";
 import type {FileConflictSelection} from "../../../sdk/plugin/index.js";
 import {Button} from "../../../apps/ui/ShellControls";
-import {Input} from "../../../apps/ui/FormControls";
+import {MergeChoices,MergeDraft} from "../../../apps/ui/markdown/MergeReview";
 import {translate as message} from "../../../apps/ui/language";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {mergeNote} from "./merge.ts";
@@ -13,10 +14,11 @@ import {translate} from "../i18n/messages.mts";
 import type {NotesClient,NoteComparison,OpenNote} from "./client";
 
 type Side="local"|"remote";
-type Choice=Side|"both";
 export function noteMerge(api:NotesClient,value:OpenNote,locale:"zh"|"en",disabled:()=>boolean,apply:(note:OpenNote)=>void,done:()=>void){
- const t=(key:string)=>translate(locale,"notes."+key),zh=locale==="zh";
- const comparison=signal<NoteComparison|undefined>(undefined),fields=signal<Record<string,Side>>({}),parts=signal<Choice[]>([]),body=signal<string|null>(null);
+ const t=(key:string)=>translate(locale,"notes."+key);
+ const comparison=signal<NoteComparison|undefined>(undefined),fields=signal<Record<string,Side>>({}),parts=signal<MergeChoice[]>([]),body=signal<string|null>(null);
+ const overlaps=signal<MergeVersions[]>([]),composing=signal(false),edited=signal(false),selection=signal("");
+ let plan:MergePart[]=[];
  const stale=signal(false),error=signal(""),busy=signal(false),paths=signal<Record<string,string>>({});
  let draft=value,request:FileConflictSelection|undefined;
  const names={title:"title",tags:"tags",icon:"icon",parentId:"location"};
@@ -24,9 +26,17 @@ export function noteMerge(api:NotesClient,value:OpenNote,locale:"zh"|"en",disabl
   const pair=comparison()!,original=pair.base.fields[key],left=pair.local.note.fields[key],right=pair.remote.note.fields[key];
   return !sameValue(left,right)&&!sameValue(left,original)&&!sameValue(right,original);
  });
+ function whole(pair:NoteComparison){
+  return !!(pair.local.window||pair.remote.window||pair.recovery&&(!pair.recovery.conflict.base||pair.recovery.windowed));
+ }
  function show(pair:NoteComparison){
-  comparison.set(pair);fields.set({});parts.set([]);stale.set(false);error.set("");
-  body.set(resolveTextMerge(plan(),[]) as string|null);
+  plan=whole(pair)?[]:planTextMerge(pair.base.body,pair.local.note.body,pair.remote.note.body);
+  batch(()=>{
+   fields.set({});parts.set([]);selection.set("");edited.set(false);stale.set(false);error.set("");
+   overlaps.set(plan.filter(part=>"local" in part));
+   body.set(whole(pair)||overlaps().length?null:resolveTextMerge(plan));
+   comparison.set(pair);
+  });
  }
  async function compare(){
   busy.set(true);error.set("");
@@ -42,12 +52,9 @@ export function noteMerge(api:NotesClient,value:OpenNote,locale:"zh"|"en",disabl
    paths.set(labels);show(pair);
   }catch{error.set(t("cannotReadBothVersionsYourInputIsKept"));stale.set(true);}finally{busy.set(false);}
  }
- function plan(){
-  const pair=comparison()!;
-  return planTextMerge(pair.base.body,pair.local.note.body,pair.remote.note.body);
- }
- function choose(index:number,choice:Choice){
-  const selected=parts().slice();selected[index]=choice;parts.set(selected);body.set(resolveTextMerge(plan(),selected) as string|null);
+ function choose(index:number,choice:MergeChoice){
+  const selected=parts().slice();selected[index]=choice;parts.set(selected);
+  if(!overlaps().some((_,i)=>!selected[i]))body.set(resolveTextMerge(plan,selected));
  }
  function label(key:string,side:Side){
   const field=comparison()![side].note.fields[key];
@@ -55,19 +62,27 @@ export function noteMerge(api:NotesClient,value:OpenNote,locale:"zh"|"en",disabl
   return (Array.isArray(field)?field.join(", "):String(field??""))||t("none");
  }
  const locked=()=>disabled()||busy()||stale();
+ const ready=()=>{
+  const pair=comparison();
+  if(!pair||locked()||composing())return false;
+  return whole(pair)?!!selection():body()!==null&&!conflicts().some(key=>!fields()[key]);
+ };
  async function confirm(){
-  const pair=comparison(),merged=body();
-  if(locked()||!pair||merged===null||conflicts().some(key=>!fields()[key]))return;
-  const note=mergeNote(pair.base,pair.local.note,pair.remote.note,{body:merged,fields:fields()});
-  if(!note){error.set(t("documentPropertiesStillConflictYourOriginalInputIs"));return;}
-  draft={...pair.remote,note,baseline:pair.remote.note};busy.set(true);
+  const pair=comparison();
+  if(!pair||!ready())return;
+  if(!whole(pair)){
+   const note=mergeNote(pair.base,pair.local.note,pair.remote.note,{body:body()!,fields:fields()});
+   if(!note){error.set(t("documentPropertiesStillConflictYourOriginalInputIs"));return;}
+   draft={...pair.remote,note,baseline:pair.remote.note};
+  }
+  busy.set(true);
   try{
    const recovery=pair.recovery;
    if(recovery){
-    if(recovery.at<recovery.versions.length){show(api.nextComparison(recovery,draft));return;}
-    const selected=recovery.versions.find(item=>item.value.file.versionId===pair.local.file.versionId)??recovery.versions[0];
-    request??={requestId:await allocate(),fileId:recovery.conflict.fileId,conflictFingerprint:recovery.conflict.fingerprint,transactionId:selected.version.transactionId};
-    draft=await api.resolveRecovery(pair,draft,request);request=undefined;
+    if(!whole(pair)&&recovery.at<recovery.versions.length){show(api.nextComparison(recovery,draft));return;}
+    const selected=whole(pair)?selection():(recovery.versions.find(item=>item.value.file.versionId===pair.local.file.versionId)??recovery.versions[0]).version.transactionId;
+    request??={requestId:await allocate(),fileId:recovery.conflict.fileId,conflictFingerprint:recovery.conflict.fingerprint,transactionId:selected};
+    draft=whole(pair)?await api.resolveVersion(recovery,request):await api.resolveRecovery(pair,draft,request);request=undefined;
    }else{
     const latest=await api.read(value.file.fileId);
     if(latest.file.revision!==pair.remote.file.revision||latest.file.versionId!==pair.remote.file.versionId||latest.conflict){
@@ -80,22 +95,29 @@ export function noteMerge(api:NotesClient,value:OpenNote,locale:"zh"|"en",disabl
    error.set(t(pair.recovery?"mergeIsNotConfirmedYourContentIsKept":"cannotCheckTheLatestVersionYourMergedResult"));
   }finally{busy.set(false);}
  }
+ const hasDraft=()=>!value.baseline||value.note.source!==value.baseline.source;
+ const wholeReview=(pair:NoteComparison)=>hasDraft()?<Text style={{color:theme().text}}>{message(locale,"markdown.saveDraftFirst")}</Text>:<View style={{gap:12}}>
+  <Text style={{color:theme().text}}>{pair.recovery?message(locale,"markdown.chooseVersion"):t("otherDevicesMadeMoreChangesYourMergedResult")}</Text>
+  {pair.recovery?.versions.map(({version,value})=><View style={{gap:4}}>
+   <Button label={t(version.local?"thisDevice":"otherDevices")+String(value.note.fields.title)+" · "+String(value.note.fields.updated)}
+    disabled={locked()||!!request} selected={selection()===version.transactionId} press={()=>selection.set(version.transactionId)}/>
+   <Text style={{color:theme().text,numberOfLines:3}}>{value.note.body.slice(0,192)}</Text>
+  </View>)}
+ </View>;
  const close=noteDialog(t("mergeChanges"),800,()=><>
-  {comparison()?<Scroll style={{height:Math.min(366,windowSize().height-240)}}>
+  {comparison()?<Scroll style={{height:Math.max(96,Math.min(366,windowSize().height-240))}}>
+   {whole(comparison()!)?wholeReview(comparison()!):<>
    <Text style={{color:theme().text,paddingBottom:8}}>{message(locale,"markdown.reviewAndEditTheFinalTextThenSave")}</Text>
    {conflicts().map(key=><View style={{gap:8,padding:12,marginBottom:8,borderWidth:1,borderRadius:6,borderColor:theme().border}}>
     <Text style={{color:theme().text,fontWeight:600}}>{t(names[key as keyof typeof names])}</Text>
     <View class="flex-row flex-wrap" style={{gap:4}}>{(["local","remote"] as const).map(side=><Button selected={fields()[key]===side} disabled={locked()||!!request} label={t(side==="local"?"thisDevice":"otherDevices")+label(key,side)} press={()=>fields.set({...fields(),[key]:side})}/>)}</View>
    </View>)}
-   {plan().filter(part=>!("text" in part)).map((part,index)=><View style={{gap:8,paddingVertical:8}}>
-    {(["local","remote"] as const).map(side=><View style={{gap:4}}><Button label={t(side==="local"?"thisDevice":"otherDevices")} selected={parts()[index]===side} disabled={locked()||!!request} press={()=>choose(index,side)}/>
-     <Text style={{fontFamily:"monospace",color:theme().text}}>{"local" in part?part[side]:""}</Text></View>)}
-    <Button label={zh?"保留两者":"Keep both"} selected={parts()[index]==="both"} disabled={locked()||!!request} press={()=>choose(index,"both")}/>
-   </View>)}
-   {body()!==null&&<Input multiline accessibilityLabel={t("mergeChanges")} value={body()!} onChange={event=>body.set(event.value)} style={{height:240,marginBottom:6,padding:16,color:theme().text,backgroundColor:theme()["input-bg"],borderRadius:6,borderWidth:1,borderColor:theme().border}} disabled={locked()||!!request}/>}
+   {overlaps().length>0&&<MergeChoices conflicts={overlaps()} locale={locale} selected={parts()} locked={locked()||!!request||composing()||edited()} choose={choose}/>}
+   {body()!==null&&<MergeDraft body={body()!} locale={locale} locked={locked()||!!request} onChange={value=>{edited.set(true);body.set(value);}} onCompositionChange={value=>composing.set(value)}/>}
+   </>}
   </Scroll>:busy()&&<Text style={{color:theme().text}}>{t("readingBothVersions")}</Text>}
   {!!error()&&<Text role="alert" style={{color:theme().danger}}>{error()}</Text>}
-  {stale()?<Button label={t("compareAgain")} disabled={busy()} press={compare}/>:<Button variant="primary" label={message(locale,"markdown.mergeAndSave")} disabled={locked()||!comparison()||body()===null||conflicts().some(key=>!fields()[key])} press={confirm}/>}
- </>,()=>!busy()&&!request,done);
+  {stale()?<Button label={t("compareAgain")} disabled={busy()} press={compare}/>:<Button variant="primary" label={message(locale,"markdown.mergeAndSave")} disabled={!ready()} press={confirm}/>}
+ </>,()=>!busy()&&!request&&!composing(),done);
  void compare();
 }

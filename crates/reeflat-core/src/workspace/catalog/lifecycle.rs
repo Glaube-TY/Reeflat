@@ -1379,13 +1379,15 @@ impl Host {
         require(!fields.is_empty(), DENIED)?;
         let key = format!("plugin-configuration:{}", b.installation);
         let old = self.setting(&key)?;
-        let mut values = json!({});
-        for field in fields {
-            values[string(field, "key")] = field["initial"].clone()
-        }
         let mut snapshot = old
             .clone()
-            .unwrap_or_else(|| json!({"revision":0,"requestId":null,"values":values}));
+            .unwrap_or_else(|| json!({"revision":0,"requestId":null,"values":{}}));
+        let values = snapshot["values"].as_object_mut().ok_or(INVALID)?;
+        for field in fields {
+            values
+                .entry(string(field, "key"))
+                .or_insert_with(|| field["initial"].clone());
+        }
         if let Some(map) = snapshot.as_object_mut() {
             for k in ["format", "owner", "installationId"] {
                 map.remove(k);
@@ -1409,7 +1411,7 @@ impl Host {
                     .is_some_and(|a| a.len() == fields.len())
                 && fields
                     .iter()
-                    .all(|f| config_valid(string(f, "kind"), &v["values"][string(f, "key")])),
+                    .all(|f| config_valid(f, &v["values"][string(f, "key")])),
             INVALID,
         )?;
         if v["requestId"] == snapshot["requestId"] {

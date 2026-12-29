@@ -149,3 +149,68 @@ fn native_markdown_import_builtin_round_trip() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn note_window_outline_and_pinned_patch() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    crate::workspace::catalog::tests::services::with_services(|host, _, _, _| {
+        let binding = host.binding("notes")?;
+        let invoke = |key: &str, input: Value| {
+            host.operation(&Context::default(), &binding, key, Some(&raw(&input)?))
+                .and_then(unpack)
+        };
+        let path = host.options.settings.join("Harbor.md");
+        let mut body = format!(
+            "# Port\r\n{}\r\n~~~\n# code\n~~~\n## 潮汐\n尾",
+            "x".repeat(100000)
+        );
+        std::fs::write(&path, &body)?;
+        let stage = host.stage_selected_note(&path)?;
+        let head = invoke(
+            "source-commit",
+            json!({"requestId":stage["requestId"],"revision":stage["revision"]}),
+        )?;
+        let file = json!({"fileId":head["fileId"],"revision":1});
+        invoke("publish", file.clone())?;
+        let mut input = file.clone();
+        let mut scanned = 0;
+        loop {
+            let page = invoke("outline", input.clone())?;
+            if let Some(cursor) = page["loading"]["continuation"].as_str() {
+                let completed = page["loading"]["completed"].as_u64().unwrap();
+                assert!(completed > scanned && page["items"] == json!([]));
+                input["continuation"] = json!(cursor);
+                scanned = completed;
+            } else {
+                assert!(scanned > 65536);
+                assert_eq!(page["items"][0]["text"], "Port");
+                assert_eq!(page["items"][1]["text"], "潮汐");
+                assert_eq!(page["items"].as_array().unwrap().len(), 2);
+                break;
+            }
+        }
+        let first = invoke("read-chunk", file)?;
+        let bytes = STANDARD
+            .decode(first["contentBase64"].as_str().unwrap())
+            .unwrap();
+        let size = first["size"].as_u64().unwrap() as usize;
+        let header = std::str::from_utf8(&bytes[..size - body.len()]).unwrap();
+        let at = size - "尾".len();
+        let mut patch = json!({"fileId":head["fileId"],"expectedRevision":1,"expectedVersionId":head["versionId"],"totalBytes":size+3,"requestId":id()?,"patch":{"header":header,"start":at,"end":size,"text":"末尾"}});
+        let ready = invoke("source-begin", patch.clone())?;
+        assert_eq!(ready["ready"], true);
+        let saved = invoke(
+            "source-commit",
+            json!({"requestId":patch["requestId"],"revision":ready["revision"]}),
+        )?;
+        body.insert(body.len() - "尾".len(), '末');
+        assert_eq!(saved["revision"], 2);
+        assert_eq!(
+            saved["contentHash"],
+            crate::workspace::digest(format!("{header}{body}").as_bytes())
+        );
+        patch["requestId"] = json!(id()?);
+        assert!(invoke("source-begin", patch).is_err());
+        Ok(())
+    })
+}

@@ -7,6 +7,7 @@ import {SyncDevices,watchSettings,type AccountState} from "./AccountSettings";
 import {appearanceTokens as theme} from "./native-appearance";
 import {secureAddress} from "./ServiceSettings";
 import {TextMergeReview} from "./markdown/MergeReview";
+import {scanVersions,mergeFrames} from "./markdown/merge-stream";
 import {formatCapacity} from "./view-resources";
 
 const metrics=["received","materialized","pendingMaterialization","conflicts","validationFailed","pendingSend","pendingReceive"];
@@ -104,9 +105,8 @@ async function maintenance(scope:SettingsScope){
   </View></Scroll>
  </View>});
 }
-export async function readConflictText(fileId:string,readChunk:(offset:number)=>Promise<Chunk>){
+export async function* readVersionFrames(fileId:string,readChunk:(offset:number)=>Promise<Chunk>){
  const decoder=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
- const pieces:string[]=[];
  let size:number|undefined,offset=0;
  for(;;){
   const chunk=await readChunk(offset);
@@ -116,19 +116,32 @@ export async function readConflictText(fileId:string,readChunk:(offset:number)=>
   offset+=body.length;
   const last=chunk.nextOffset===null;
   if(last?offset!==size:chunk.nextOffset!==offset||!body.length||offset>=size)throw Error("invalid_version_size");
-  pieces.push(decoder.decode(Uint8Array.from(body,c=>c.charCodeAt(0)),{stream:!last}));
-  if(last)return pieces.join("");
+  yield decoder.decode(Uint8Array.from(body,c=>c.charCodeAt(0)),{stream:!last});
+  if(last)return;
  }
 }
 type MergeProof={format:string;ticket:string;bytes:string;sha256:string;heads:string;baseFingerprint:string};
 type Staged={requestId:string;status:string;selection:{offset:string;upload?:string;candidate?:MergeProof}};
-export async function stageMergeText(body:string,requestId:string,heads:string,write:(frame:object)=>Promise<Staged>){
+type CandidateText=string|AsyncIterable<string>;
+async function* stagingFrames(body:CandidateText){
+ let pending="";
+ for await(const text of typeof body==="string"?[body]:body){
+  pending+=text;
+  let start=0;
+  while(pending.length-start>4096){
+   const end=start+(/[\ud800-\udbff]/.test(pending[start+4095])?4095:4096);
+   yield {part:pending.slice(start,end),finish:false};
+   start=end;
+  }
+  pending=pending.slice(start);
+ }
+ yield {part:pending,finish:true};
+}
+export async function stageMergeText(body:CandidateText,requestId:string,heads:string,write:(frame:object)=>Promise<Staged>){
  const encoder=new TextEncoder(),check=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
- let start=0,offset=0,upload:string|undefined;
- for(;;){
-  let end=Math.min(start+4096,body.length);
-  if(end<body.length&&body.charCodeAt(end-1)>=0xd800&&body.charCodeAt(end-1)<=0xdbff)end--;
-  const part=body.slice(start,end),bytes=encoder.encode(part),finish=end===body.length;
+ let offset=0,upload:string|undefined;
+ for await(const {part,finish} of stagingFrames(body)){
+  const bytes=encoder.encode(part);
   if(check.decode(bytes)!==part)throw Error("invalid_version_chunk");
   const result=await write({action:"stage",offset:String(offset),chunk:bytes64(bytes),finish,...(upload?{upload}:{})});
   offset+=bytes.length;
@@ -141,38 +154,47 @@ export async function stageMergeText(body:string,requestId:string,heads:string,w
   }
   if(!next.upload||next.upload===upload)throw Error("invalid_version_chunk");
   upload=next.upload;
-  start=end;
  }
+ throw Error("invalid_version_chunk");
 }
 async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after:()=>Promise<void>){
  const call=client(scope),t=message(scope);
  let stopped=false;
- const read=(transactionId?:string)=>readConflictText(item.fileId,offset=>{
+ const read=(transactionId?:string)=>readVersionFrames(item.fileId,offset=>{
   if(stopped)throw Error("closed");
   return call<Chunk>("conflicts.version",{fileId:item.fileId,fingerprint:item.fingerprint,transactionId,offset});
  });
  const own=item.versions.find(version=>version.local);
  if(!own)throw Error("conflict");
- const documents=signal<{base:string;local:string;remote:string}|undefined>(own.content&&candidate.content?{base:"",local:JSON.stringify(own.content,null,2),remote:JSON.stringify(candidate.content,null,2)}:undefined);
+ const documents=signal<Awaited<ReturnType<typeof scanVersions>>>(own.content&&candidate.content?{length:0,sections:[{start:0,end:0,versions:{base:"",local:JSON.stringify(own.content,null,2),remote:JSON.stringify(candidate.content,null,2)}}]}:null);
+ const section=signal(0),edits:string[]=[],wholeOnly=signal(false);
  const baseVersionId=own.versionId;
  const readError=signal(false);
  const review=async()=>{
   if(busy()||unknown())return;
   busy.set(true);readError.set(false);
   try{
-   const [base,local,remote]=await Promise.all([read().catch(reason=>{if(reason.message==="not_found")return "";throw reason;}),own.deleted?"":read(own.transactionId),candidate.deleted?"":read(candidate.transactionId)]);
-   if(!stopped)documents.set({base,local,remote});
-  }catch{if(!stopped)readError.set(true);}
+   const plan=own.deleted||candidate.deleted?null:await scanVersions(read(),read(own.transactionId),read(candidate.transactionId));
+   if(!stopped){
+    if(!plan?.sections.length)wholeOnly.set(true);
+    else documents.set(plan);
+   }
+  }catch(reason){
+   if(!stopped){
+    if(reason instanceof Error&&reason.message==="not_found")wholeOnly.set(true);
+    else readError.set(true);
+   }
+  }
   finally{busy.set(false);}
  };
  const receipt={requestId:await allocate(),fileId:item.fileId,conflictFingerprint:item.fingerprint,transactionId:candidate.transactionId};
  const unknown=signal(false),busy=signal(false);
- async function apply(body?:string,transactionId=candidate.transactionId){
+ async function apply(body?:CandidateText,transactionId=candidate.transactionId){
   if(busy()||unknown())return;
   receipt.transactionId=transactionId;
   await resolve(body);
  }
- async function resolve(body?:string){
+ async function resolve(body?:CandidateText){
   if(busy())return;
   busy.set(true);
   let submitted=false;
@@ -198,14 +220,24 @@ async function compare(scope:SettingsScope,item:Conflict,candidate:Version,after
     <Button variant="text" label={t("sync.keepCurrentVersion")} disabled={busy()||unknown()} press={()=>apply(undefined,own.transactionId)}/>
     <Button variant="text" label={t("sync.keepOtherVersion")} disabled={busy()||unknown()||candidate.deleted&&!candidate.content} press={()=>apply()}/>
    </View>;
- dialog(scope,"merge-review",item.name,740,()=>{
-  const text=documents();
-  return <>{text?<TextMergeReview sides={{local:t("sync.currentVersion"),remote:t("sync.incomingVersion")}} locale={scope.locale()} {...text} onApply={apply} canApply={!own.content&&!unknown()&&!busy()}>
+ function changeAt(plan:NonNullable<ReturnType<typeof documents>>,index:number){
+  const last=index===plan.sections.length-1;
+  const accept=async (body:string)=>{
+   if(section()!==index||stopped||busy()||unknown())return;
+   edits[index]=body;
+   if(last)await apply(mergeFrames(read(),plan,edits));
+   else section.set(index+1);
+  };
+  return <>{(plan.sections.length>1||plan.sections[index].start!==0||plan.sections[index].end!==plan.length)&&<Label text={t("markdown.reviewRegion",index+1,plan.sections.length)}/>}
+   <TextMergeReview sides={{local:t("sync.currentVersion"),remote:t("sync.incomingVersion")}} locale={scope.locale()} {...plan.sections[index].versions} onApply={accept} more={!last} canApply={!!own&&!own.content&&!unknown()&&!busy()}>
    {choices()}
-  </TextMergeReview>:<>
+   </TextMergeReview></>;
+ }
+ dialog(scope,"merge-review",item.name,740,()=>{
+  return <>{documents()?changeAt(documents()!,section()):<>
    {[own,candidate].map(version=><Label text={t(version.local?"sync.currentVersion":"sync.incomingVersion")+(version.size===undefined?"":" · "+formatCapacity(version.size))}/>)}
    {choices()}
-   <Button variant="text" label={t("sync.manualMerge")} disabled={busy()||unknown()} press={review}/>
+   {wholeOnly()?<Warning text={t("markdown.chooseVersion")}/>:<Button variant="text" label={t(busy()?"sync.loading":"sync.manualMerge")} disabled={busy()||unknown()} press={review}/>}
    {readError()&&<Warning text={t("sync.couldNotReadThisVersionSelectItAgain")}/>}
   </>}
   {unknown()&&<Button label={t("settings.checkState")} disabled={busy()} press={()=>resolve()}/>}</>;

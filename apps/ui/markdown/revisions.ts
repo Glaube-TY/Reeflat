@@ -30,18 +30,19 @@ export function documentHistory() {
   let units=0;
   function remove(edit:Edit){units-=edit.removed.length+edit.inserted.length;}
   function reset(){edits.length=0;units=0;cursor.set(0);length.set(0);}
-  function record(edit:Edit){
+  function record(edit:Edit,origin=0){
     edits.splice(cursor()).forEach(remove);
-    edits.push(edit);units+=edit.removed.length+edit.inserted.length;
+    edits.push({...edit,from:edit.from+origin});units+=edit.removed.length+edit.inserted.length;
     while(edits.length>1&&(edits.length>200||units>8388608))remove(edits.shift()!);
     cursor.set(edits.length);length.set(edits.length);
   }
-  function move(source:string,forward:boolean){
+  function move(source:string,forward:boolean,origin=0){
     const edit=edits[cursor()-(forward?0:1)];
     if(!edit)return;
+    const from=edit.from-origin;
     const expected=forward?edit.removed:edit.inserted;
-    if(!source.startsWith(expected,edit.from))return;
-    const change=replaceSource(source,edit.from,edit.from+expected.length,forward?edit.inserted:edit.removed);
+    if(from<0||from>source.length||!source.startsWith(expected,from))return;
+    const change=replaceSource(source,from,from+expected.length,forward?edit.inserted:edit.removed);
     cursor.set(cursor()+(forward?1:-1));
     return change;
   }

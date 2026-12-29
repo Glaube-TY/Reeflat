@@ -1,4 +1,5 @@
-import {mergeText,mergeFields,sameValue} from '../../../sdk/plugin/sync.js';
+import {mergeFields,sameValue} from '../../../sdk/plugin/sync.js';
+import {planTextMerge,resolveTextMerge} from '../../../apps/ui/markdown/merge.ts';
 import {editNote,formatTimestamp,timestamp,type Note} from './markdown.ts';
 
 export interface NoteMergeResolution {body:string;fields:Readonly<Record<string,'local'|'remote'>>}
@@ -20,7 +21,7 @@ export function mergeNote(base:Note,local:Note,remote:Note,resolution?:NoteMerge
  }
 
  if(editNote(base,own,local.body,String(local.fields.updated)).source!==local.source)return null;
- const body=resolution?resolution.body:mergeText(base.body,local.body,remote.body);if(body===null)return null;
+ const body=resolution?resolution.body:resolveTextMerge(planTextMerge(base.body,local.body,remote.body));if(body===null)return null;
  if(resolution&&body===remote.body&&!Object.keys(changes).length)return remote;
  const updated=timestamp(String(local.fields.updated))>timestamp(String(remote.fields.updated))?String(local.fields.updated):String(remote.fields.updated);
  return editNote(remote,changes,body,formatTimestamp(updated));

@@ -320,8 +320,28 @@ pub(in crate::workspace::catalog) fn operations(m: &Value) -> Result<BTreeMap<St
     }
     Ok(result)
 }
-pub(in crate::workspace::catalog) fn config_valid(kind: &str, v: &Value) -> bool {
-    match kind {
+fn valid_choices(field: &Value) -> bool {
+    let Some(options) = field.get("options") else {
+        return true;
+    };
+    let mut seen = BTreeSet::new();
+    field["kind"] == "number"
+        && options.as_array().is_some_and(|choices| {
+            !choices.is_empty()
+                && choices.iter().all(|choice| {
+                    shape(choice, "value label", "")
+                        && names(&choice["label"])
+                        && choice["value"].as_i64().is_some_and(|n| {
+                            n.unsigned_abs() <= 1_000_000_000_000 && seen.insert(n)
+                        })
+                })
+        })
+}
+pub(in crate::workspace::catalog) fn config_valid(field: &Value, v: &Value) -> bool {
+    if field.get("options").is_some() {
+        return array(field, "options").iter().any(|o| o["value"] == *v);
+    }
+    match string(field, "kind") {
         "text" => v.as_str().is_some_and(|s| s.encode_utf16().count() <= 512),
         "toggle" => v.is_boolean(),
         "number" => v.as_f64().is_some_and(|n| n.abs() <= 1e12),
@@ -612,9 +632,10 @@ pub(super) fn admit(
     }
     for item in array(m, "configuration") {
         require(
-            shape(item, "key kind label initial", "")
+            shape(item, "key kind label initial", "options")
                 && names(&item["label"])
-                && config_valid(string(item, "kind"), &item["initial"]),
+                && valid_choices(item)
+                && config_valid(item, &item["initial"]),
             DECL,
         )?
     }
