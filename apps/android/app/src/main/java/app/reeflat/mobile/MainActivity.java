@@ -6,6 +6,7 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.os.Bundle;
 import com.longbridge.nsh.NshView;
@@ -96,7 +97,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
-        if (!surfaceReady) applyStartupCanvas(appearanceMode(), configuration);
+        if (view != null && !surfaceReady) applyStartupCanvas(appearanceMode(), configuration);
     }
 
     private void applyCanvas(int color) {
@@ -114,12 +115,21 @@ public final class MainActivity extends Activity {
             reply.resolve(true);
         });
         view.handle("surface.appearance", (request, reply) -> {
+            if (!(request instanceof String encoded)) {
+                reply.reject("invalid_argument");
+                return;
+            }
+            int color;
             try {
-                JSONObject surface = new JSONObject((String)request);
-                applyCanvas(MobileAppearance.opaqueColor(surface.getString("color")));
-                surfaceReady = true;
-                reply.resolve(true);
-            } catch (Exception failure) { reply.reject("invalid_argument"); }
+                JSONObject surface = new JSONObject(encoded);
+                color = MobileAppearance.opaqueColor(surface.getString("color"));
+            } catch (org.json.JSONException | IllegalArgumentException failure) {
+                reply.reject("invalid_argument");
+                return;
+            }
+            applyCanvas(color);
+            surfaceReady = true;
+            reply.resolve(true);
         });
         view.handle("claimToast", (request, reply) -> reply.resolve(updateForeground() && request instanceof String id && access.claim(id)));
         view.handle("cancel", (request, reply) -> reply.resolve(request instanceof String id && "true".equals(updateControl("cancel",id))));
@@ -433,11 +443,16 @@ public final class MainActivity extends Activity {
         acquire();
         view = new NshView(this);
         view.setParams(java.util.Collections.singletonMap("appearanceMode", startupMode));
-        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(getWindow(),false);
-        getWindow().setStatusBarColor(Color.TRANSPARENT);
-        getWindow().setNavigationBarColor(Color.TRANSPARENT);
-        applyStartupCanvas(startupMode, getResources().getConfiguration());
+        var window = getWindow();
+        if (!MobileAppearance.systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, getApplicationInfo().targetSdkVersion)) {
+            androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false);
+            window.setStatusBarColor(Color.TRANSPARENT);
+            window.setNavigationBarColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT >= 29) window.setStatusBarContrastEnforced(false);
+        }
+        if (Build.VERSION.SDK_INT >= 29) window.setNavigationBarContrastEnforced(false);
         setContentView(view);
+        applyStartupCanvas(startupMode, getResources().getConfiguration());
         registerMobile();
         view.handle("update.logs",(request,reply)->updates.worker.execute(()->{
             try {

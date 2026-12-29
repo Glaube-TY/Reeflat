@@ -1,6 +1,10 @@
 package app.reeflat.mobile;
 
 final class MobileAppearance {
+    static boolean systemDrawsEdgeToEdge(int sdk, int targetSdk) {
+        return sdk >= 35 && targetSdk >= 35;
+    }
+
     static String mode(String preference) {
         return "dark".equals(preference) || "light".equals(preference) ? preference : "system";
     }
