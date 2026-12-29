@@ -361,7 +361,7 @@ for(const strength of ["weak","strong","strong-dark"])test("独立存储实测�
    expect(app.viewStyle("id:sync-caution")?.cornerRadii).toEqual([8,8,8,8]);
    return;
   }
-  expect(app.spanStyle("text:强兼容 · 支持多端同步").color).toBe(strength==="strong-dark"?"#93d2acff":"#2f7251ff");
+  expect(app.spanStyle("text:强兼容 · 支持多端同步").color).toBe(strength==="strong-dark"?"#6ee2a2ff":"#137344ff");
   if(strength==="strong-dark")return;
   await app.scroll("id:settings-content-sync",1200);await app.type("id:同步密码","example-A");await app.press("id:预览已有空间");
   await app.waitFor("text:Shared");expect(writes.length).toBe(2);

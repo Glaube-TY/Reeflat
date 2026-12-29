@@ -9,13 +9,13 @@ test("双模色值、字号、边框与图标", () => {
     expect(Object.keys(theme).length).toBe(416);
     expect(theme["focus-color"]).toBe(theme.accent);
     expect(theme["focus-width"]).toBe("1px");
-    expect(theme["menu-radius"]).toBe("10px");
-    expect(theme["type-size-title"]).toBe("20.533338px");
+    expect(theme["menu-radius"]).toBe("12px");
+    expect(theme["type-size-title"]).toBe("20px");
     expect(theme["editor-bg"]).toBe(theme.surface);
   }
-  expect(light["primary-bg"]).toBe("#295ea8");
-  expect(dark["primary-bg"]).toBe("#4c84d6");
-  expect(dark["border-strong"]).toBe("#ffffff2e");
+  expect(light["primary-bg"]).toBe("#0065d9");
+  expect(dark["primary-bg"]).toBe("#65acff");
+  expect(dark["border-strong"]).toBe("#ffffff47");
 });
 
 test("源文与跨段 UTF-16 锚点", () => {

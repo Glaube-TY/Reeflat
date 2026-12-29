@@ -37,7 +37,4 @@ export function dayLabel(day:number,locale:"zh"|"en"){
  const year=Math.floor(day/10000),month=Math.floor(day/100)%100,weekday=(calendarDate(day).getDay()+6)%7;
  return locale==="zh"?year+"年"+month+"月"+day%100+"日星期"+"一二三四五六日"[weekday]:weekdays[weekday]+", "+months[month-1]+" "+day%100+", "+year;
 }
-export function blend(a:string,b:string,ratio:number){
- const value=(color:string,i:number)=>parseInt(color.slice(i,i+2),16);
- return "#"+[1,3,5].map(i=>Math.round(value(a,i)*ratio+value(b,i)*(1-ratio)).toString(16).padStart(2,"0")).join("");
-}
+export {blend} from "./control-colors";

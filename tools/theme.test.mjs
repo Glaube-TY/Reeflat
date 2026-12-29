@@ -13,7 +13,7 @@ const web="apps/ui/web-host.js";
 const config="apps/ui/nsh.json";
 const android="apps/android/app/src/main/res/values/reeflat_theme.xml";
 const rules="apps/ui/kestrel-rules.json";
-const names=[script,source,manifest,native,web,config,android,android.replace("/values/","/values-night/"),rules,"apps/ui/kestrel.ts"];
+const names=[script,source,manifest,"themes/kestrel-web/icons/catalog.json","apps/ui/icons.ts",native,web,config,android,android.replace("/values/","/values-night/"),rules,"apps/ui/kestrel.ts"];
 const read=file=>readFileSync(join(workspace,file),"utf8");
 const write=(file,content)=>writeFileSync(join(workspace,file),content);
 function run(args,expected=0){
@@ -39,17 +39,22 @@ try{
   }
   run([]);
   reject(manifest,'"entry": "tokens.css"','"entry": "theme.css"');
-  reject(rules,"#f2f3f5","#ffffff");
-  reject(config,"#295ea8","#ffffff");
-  reject(native,"0xf5f3f2","0x000000");
-  reject(android,'Background">#f2f3f5','Background">#123456');
-  reject(web,"--rf-p-light-canvas: #f2f3f5","--rf-p-light-canvas: #ffffff");
+  reject(source,"--rf-space: 4px","--rf-space: 4px; --rf-space: 4px");
+  reject(source,"--rf-summary-preview-width:","--rf-unregistered-width:");
+  reject(source,"--rf-p-dark-canvas: #141416","--rf-p-dark-canvas: #141416ff");
+  reject("apps/ui/kestrel.ts","#141416","#000000");
+  reject(android.replace("/values/","/values-night/"),'Background">#141416','Background">#000000');
+  reject(rules,"#f5f5f7","#ffffff");
+  reject(config,"#0065d9","#ffffff");
+  reject(native,"0xf7f5f5","0x000000");
+  reject(android,'Background">#f5f5f7','Background">#123456');
+  reject(web,"--rf-p-light-canvas: #f5f5f7","--rf-p-light-canvas: #ffffff");
   reject(source,"--rf-space: 4px","--rf-space: var(--rf-missing)");
   reject(source,"--rf-space: 4px","--rf-space: var(--rf-space)");
   reject(source,"--rf-space: 4px","--rf-space: calc(1px / 0)");
   reject(source,"--rf-space: 4px","--rf-space: alien(4px)");
   const extended=read(config).replace("{",'{"unmanaged": [ 1, 2 ],');
-  write(config,extended.replace("#295ea8","#ffffff"));
+  write(config,extended.replace("#0065d9","#ffffff"));
   run(["--write"]);
   assert.equal(read(config),extended);
   const once=names.map(read);

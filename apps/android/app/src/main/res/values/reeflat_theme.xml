@@ -1,8 +1,8 @@
 <resources>
-    <color name="reeflat_canvas_light">#f2f3f5</color>
-    <color name="reeflat_canvas_dark">#111317</color>
+    <color name="reeflat_canvas_light">#f5f5f7</color>
+    <color name="reeflat_canvas_dark">#141416</color>
     <style name="ReeflatTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">#f2f3f5</item>
+        <item name="android:windowBackground">#f5f5f7</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

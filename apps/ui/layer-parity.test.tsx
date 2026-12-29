@@ -1,5 +1,39 @@
 import {expect,open,test} from "nsh/test";
 
+test("局部主题热切保留草稿，主按钮文字跟随实际底色",async()=>{
+ const app=await open("./LayerWitness.tsx",{platform:"windows",colorScheme:"light",host:{params:{
+  stylesheet:":root{--rf-primary-bg:#176b62}:root[data-rf-mode=dark]{--rf-primary-bg:#30766e}",
+ }}});
+ try{
+  await app.waitUntil(()=>app.viewStyle("id:新建")?.backgroundColor==="#176b62ff");
+  await app.type("id:origin","草稿");
+  await app.setColorScheme("dark");
+  await app.waitUntil(()=>app.viewStyle("id:新建")?.backgroundColor==="#30766eff");
+  expect(app.spanStyle("text:新建").color).toBe("#ffffffff");
+  await app.hover("id:新建");
+  expect(app.viewStyle("id:新建")?.backgroundColor).toBe("#2c6d65ff");
+  expect(app.spanStyle("text:新建").color).toBe("#ffffffff");
+  await app.hover("id:移除");
+  expect(app.viewStyle("id:移除")?.backgroundColor).toBe("#313137ff");
+  expect(app.value("id:origin")).toBe("草稿");
+ }finally{app.dispose();}
+});
+
+test("手选浅色不会覆盖系统暗色，恢复跟随读取最新偏好",async()=>{
+ const app=await open("./LayerWitness.tsx",{platform:"windows",colorScheme:"light",host:{handlers:{
+  "appearance.preference":(packet:unknown)=>JSON.parse(String(packet)).value,
+ }}});
+ try{
+  await app.host.send("mode","light");
+  await app.waitFor("text:zh:light");
+  await app.setColorScheme("dark");
+  expect(app.viewStyle("id:appearance-canvas")?.backgroundColor).toBe("#f5f5f7ff");
+  await app.host.send("mode","system");
+  await app.waitFor("text:zh:system");
+  expect(app.viewStyle("id:appearance-canvas")?.backgroundColor).toBe("#141416ff");
+ }finally{app.dispose();}
+});
+
 test("原生主题热切保留模态焦点、UTF-16 输入和滚动；写入失败保持现值",async()=>{
  let allows=true;
  const calls:{key:string;value:string}[]=[];
@@ -32,7 +66,7 @@ test("原生主题热切保留模态焦点、UTF-16 输入和滚动；写入失�
   expect(Number(marker.slice(7))).toBeGreaterThan(0);
   await app.host.send("mode","dark");
   expect(app.texts()).toContain("zh:dark");
-  expect(app.viewStyle("id:appearance-canvas")?.backgroundColor).toBe("#111317ff");
+  expect(app.viewStyle("id:appearance-canvas")?.backgroundColor).toBe("#141416ff");
   expect(app.texts()).toContain(marker);
   expect(app.texts()).toContain("focus:second");
   expect(app.value("id:second")).toBe("🌊中文");

@@ -290,7 +290,7 @@ return [[t("settings.diagnosticPlatform"),"NAS Docker"],[t("settings.softwareVer
    <View class="flex-row flex-wrap items-center justify-between" style={{gap:6}}>
     <Label medium text={status()}/>
     {progress()&&<View class="flex-row items-center" style={{gap:10}}>
-     <Label small color={theme()["text-secondary"]} text={updateSize(total(),downloading()?received():undefined)}/>
+     <Label numeric small color={theme()["text-secondary"]} text={updateSize(total(),downloading()?received():undefined)}/>
      {downloading()&&<Label bold color={theme().accent} text={percent()+"%"}/>}
     </View>}
    </View>

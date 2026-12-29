@@ -1792,7 +1792,7 @@ mod navigation_tests {
             let sample = CreateCompatibleDC(Some(screen));
             let bitmap = CreateCompatibleBitmap(screen, 2, 2);
             let original = SelectObject(sample, bitmap.into());
-            for (mode, sample_color) in [("dark", 0x171311), ("light", 0xf5f3f2)] {
+            for (mode, sample_color) in [("dark", 0x161414), ("light", 0xf7f5f5)] {
                 assert_eq!(canvas_color(mode), COLORREF(sample_color));
                 update_background(parent, mode);
                 assert_ne!(paint_canvas(parent, sample, &client), 0);

@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
 import {existsSync,readFileSync,writeFileSync} from "node:fs";
 
@@ -89,9 +90,14 @@ export {light,dark};
 export const iconNames=JSON.parse(read("themes/kestrel-web/icons/catalog.json")).icons.map(icon=>icon.name);
 assert.equal(new Set(iconNames).size,iconNames.length);
 assert.deepEqual(iconNames,[...read("apps/ui/icons.ts").matchAll(/^  "([^"]+)": icon\d+/gm)].map(match=>match[1]));
+assert.equal(iconNames.length,128);
+const contract=[Object.keys(light).map(name=>"--rf-"+name).sort(),iconNames];
+assert.deepEqual(Object.keys(dark).sort(),Object.keys(light).sort());
+assert.equal(createHash("sha256").update(JSON.stringify(contract)).digest("hex"),"74406775622bbd820484f396c1ea7108d2ea1b53904a40df241630ea5f234dbc");
+for(const color of [light.canvas,light.surface,dark.canvas,dark.surface])assert.match(color,/^#[\da-f]{6}$/);
 const palette=theme=>[theme.canvas,theme.surface,theme.accent,theme["primary-bg"]];
-assert.deepEqual(palette(light),["#f2f3f5","#ffffff","#245396","#295ea8"]);
-assert.deepEqual(palette(dark),["#111317","#181b20","#7fb0f2","#4c84d6"]);
+assert.deepEqual(palette(light),["#f5f5f7","#ffffff","#005bbf","#0065d9"]);
+assert.deepEqual(palette(dark),["#141416","#1f1f22","#88bfff","#65acff"]);
 const changes=Object.fromEntries(Object.entries(dark).filter(([key,value])=>value!==light[key]));
 const typescript="export const light = "+JSON.stringify(light,null,2)+
   ";\n\nexport const dark = {\n  ...light,"+JSON.stringify(changes,null,2).slice(1)+";\n";
@@ -194,4 +200,4 @@ for(const [file,contents] of Object.entries(outputs)){
   writeFileSync(path(file),contents);
   console.log("Updated "+file);
 }
-console.log("Theme verified: 416 tokens per mode, "+Object.keys(outputs).length+" projections");
+console.log("Theme verified: 416 tokens per mode, "+iconNames.length+" icons, "+Object.keys(outputs).length+" projections");

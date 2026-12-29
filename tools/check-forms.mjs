@@ -52,7 +52,8 @@ export function inspectForms(files){
     edges.add(target);
     if(!production(target))report(node,"production import of a fixture");
    }
-   if(file===primitive&&specifier!=="nsh"&&specifier!=="nsh/base"&&target!=="apps/ui/native-appearance.ts")report(node,"invalid form dependency "+specifier);
+   if(file===primitive&&specifier!=="nsh"&&specifier!=="nsh/base"&&target!=="apps/ui/native-appearance.ts"&&target!=="apps/ui/control-colors.ts")report(node,"invalid form dependency "+specifier);
+   if(file===primitive&&target==="apps/ui/control-colors.ts"&&(!names.length||names.some(([key])=>key!=="controlColors")))report(node,"only control colors may be read");
    if(file===primitive&&target==="apps/ui/native-appearance.ts"&&(!names.length||names.some(([key])=>key!=="appearanceTokens")))report(node,"only theme tokens may be read");
    for(const [key,binding] of names){
     if((specifier==="nsh/base"||specifier==="nsh")&&(fields.has(key)||key==="*"||key==="default")){
@@ -93,7 +94,7 @@ export function inspectForms(files){
   }
   visit(tree);
  }
- const themeModules=new Set(["native-appearance","appearance","icons","kestrel","language"].map(name=>"apps/ui/"+name+".ts"));
+ const themeModules=new Set(["native-appearance","appearance","control-colors","icons","kestrel","language"].map(name=>"apps/ui/"+name+".ts"));
  const visited=new Set();
  function follow(file,path){
   if(path.includes(file)){errors.push("form dependency cycle "+[...path,file].join(" -> "));return;}

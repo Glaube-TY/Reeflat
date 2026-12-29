@@ -74,6 +74,7 @@ export function installedTheme(row:ThemeRow,command:Command=invoke):ThemePackage
       installationId:row.installationId,installationRevision:row.revision,path});
    if(!current())throw Error("appearance_cancelled");
    const result=reply.result as {mime:string;base64:string}|undefined;
+   if(!reply.ok&&["forbidden","conflict","access_denied","revision_conflict"].includes(reply.code??""))throw Error("appearance_cancelled");
    if(!reply.ok||!result||typeof result.base64!=="string"||result.base64.length>5592408)throw Error("appearance_unavailable");
    const bytes=Uint8Array.from(atob(result.base64),letter=>letter.charCodeAt(0));
    total+=bytes.length;if(total>4*1024*1024)throw Error("appearance_budget");
@@ -91,7 +92,7 @@ export function installedTheme(row:ThemeRow,command:Command=invoke):ThemePackage
     const picture=await resource(path);
     if(!pictureMatches(picture.mime,picture.bytes))continue;
     assets[name as Icon]={url:"data:"+picture.mime+";base64,"+picture.base64} as IconAsset;
-   }catch(error){if(!current()||(error instanceof Error&&error.message==="appearance_budget"))throw error;}
+   }catch(error){if(!current()||(error instanceof Error&&["appearance_budget","appearance_cancelled"].includes(error.message)))throw error;}
   }
   return {style,icons:assets};
  }};
@@ -117,21 +118,22 @@ export function themeDirectory(publish:(rows:ThemePackage[])=>void,command:Comma
  let generation=0,identity="",loaded="";
  return async (context:string,key:string|undefined,revision:string,allowed:boolean,visible=true)=>{
   const wanted=allowed&&context&&key&&key!==defaultTheme?JSON.stringify([context,key,revision]):"";
+  const directory=wanted?JSON.stringify([context,revision]):"";
   const next=visible?wanted:"";
-  if(loaded&&loaded!==wanted){
+  if(loaded&&loaded!==directory){
    loaded="";
    publish([]);
   }
   if(identity===next)return;
   identity=next;
   const ticket=++generation;
-  if(!next||loaded===next)return;
+  if(!next||loaded===directory)return;
   const current=()=>ticket===generation;
   try{
    const rows=await listThemes(command,current);
    if(!current())return;
    if(rows.some(row=>row.context!==context))throw Error("appearance_context");
-   loaded=next;
+   loaded=directory;
    publish(rows);
   }catch{
    if(current())identity="";

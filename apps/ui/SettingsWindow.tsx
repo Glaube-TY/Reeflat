@@ -83,9 +83,9 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
     return <View ref={node=>nodes.set(key,node)} role="tab" testID={"settings-tab-"+key} accessibilityLabel={label()} accessibilityState={{selected:active()}} focusable={active()} focusVisibleStyle={ring()} onPress={()=>select(key)} captureKeys={navigationKeys} onKeyDown={event=>{
      const next=settingsTab(index,event.key,event.isComposing);
      if(next!==undefined)select(tabs[next][0]);
-    }} class="flex-row items-center" style={{gap:8,height:compact()?44:36,paddingHorizontal:12,borderRadius:6,backgroundColor:active()?theme().surface:"transparent"}} hoverStyle={{backgroundColor:theme()["button-hover-bg"]}}>
+    }} class="flex-row items-center" style={{gap:8,height:compact()?44:36,paddingHorizontal:12,borderRadius:8,borderCurve:"continuous",backgroundColor:active()?theme().surface:"transparent",boxShadow:active()?theme()["card-shadow"]:undefined}} hoverStyle={active()?undefined:{backgroundColor:theme()["button-hover-bg"]}} activeStyle={{backgroundColor:theme()["button-active-bg"]}}>
     <Icon name={icon} color={active()?theme().accent:theme()["tab-text"]}/>
-    <Text style={{numberOfLines:1,textOverflow:"ellipsis",flexShrink:1,color:active()?theme().text:theme()["tab-text"],fontSize:14}}>{label()}</Text>
+    <Text style={{numberOfLines:1,textOverflow:"ellipsis",flexShrink:1,color:active()?theme().text:theme()["tab-text"],fontSize:14,fontWeight:active()?600:400}}>{label()}</Text>
     {key==="about"&&available()&&<View style={{width:7,height:7,borderRadius:4,backgroundColor:theme().accent}}/>}
    </View>;
    })}
@@ -98,7 +98,7 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
   </Scroll></View>;
  }
  presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top,beforeClose,initialFocus:focus,returnFocus:()=>requestAnimationFrame(restore),
- content:()=><View role="dialog" style={{flexDirection:compact()?"column":"row",width:size(),height:Math.min(680,windowSize().height-top-48),borderRadius:10,overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border}}>
+ content:()=><View role="dialog" style={{flexDirection:compact()?"column":"row",width:size(),height:Math.min(680,windowSize().height-top-48),borderRadius:16,borderCurve:"continuous",overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border,boxShadow:theme()["dialog-shadow"]}}>
   {compact()?<Scroll horizontal ref={node=>strip=node} style={{height:53,flexGrow:0,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>{navigation()}</Scroll>:
   <View style={{width:width(),borderRightWidth:1,borderColor:theme()["border-soft"]}}>
    <Scroll>{navigation()}</Scroll>

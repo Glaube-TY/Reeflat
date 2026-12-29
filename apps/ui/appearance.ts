@@ -1,9 +1,11 @@
+import {expandedHex} from "./control-colors";
 import rules from "./kestrel-rules.json";
 import { icons } from "./icons";
 import { dark, light } from "./kestrel";
 import { preferredLanguage, type LanguagePreference } from "./language";
 
 export type Mode = "system" | "light" | "dark";
+export const effectiveMode=(mode:Mode,system:"light"|"dark")=>mode==="system"?system:mode;
 type Token = keyof typeof light;
 type Icon = keyof typeof icons;
 export type IconAsset = (typeof icons)[Icon];
@@ -38,7 +40,11 @@ function resolveValue(key: Token, expression: string, original: string) {
       return String(op === "+" ? +first + +second : op === "*" ? +first * +second : +first / +second) + "px";
     })
     .replace(/rgb\((\d+) (\d+) (\d+) \/ ([\d.]+)%\)/g, (_,r:string,g:string,b:string,a:string) => "#" + color(+r) + color(+g) + color(+b) + color(+a*255/100))
-    .replace(/color-mix\(in srgb,(#[0-9a-fA-F]{6}) (\d+)%,transparent\)/g, (_,rgb:string,a:string) => rgb + color(+a*255/100));
+    .replace(/color-mix\(in srgb,(#[0-9a-fA-F]+) (\d+)%,transparent\)/g, (_,rgb:string,a:string) => {
+      const hex=expandedHex(rgb);
+      if(!hex||+a>100)throw Error("invalid_theme_color");
+      return hex.slice(0,7)+color(+a*parseInt(hex.slice(7)||"ff",16)/100);
+    });
   if (/Infinity|NaN|[{};\\@\x00-\x1f]/.test(result)) throw Error("invalid_theme_expression");
   if (/[()]/.test(result) && !/^(?:min|cubic-bezier)\([0-9., \-a-z%]+\)$/.test(result)) throw Error("invalid_theme_function");
   if (original.startsWith("#") && !/^#(?:[\da-fA-F]{3,4}|[\da-fA-F]{6}|[\da-fA-F]{8})$/.test(result)) throw Error("invalid_theme_color");
@@ -53,7 +59,7 @@ function resolveValue(key: Token, expression: string, original: string) {
 }
 
 export function resolveTokens(mode: Mode, system: "light" | "dark", overrides: Partial<Record<Token,string>> = {}) {
-  const defaults = (mode === "system" ? system : mode) === "dark" ? dark : light;
+  const defaults = effectiveMode(mode,system) === "dark" ? dark : light;
   const tokens: Record<Token,string> = {...defaults};
   if (!Object.keys(overrides).length) return tokens;
   const inputs = new Map<Token,string>();
@@ -113,14 +119,15 @@ export function themeSession(publish: (snapshot: ReturnType<typeof compose>) => 
   let pending: (() => boolean) | undefined;
   return async (selected:string, packages: readonly ThemePackage[], mode:Mode, system:"light"|"dark", safeMode:boolean, current:()=>boolean=()=>true) => {
     const theme = selected !== defaultTheme && !safeMode ? packages.find(row => row.key === selected && row.installed && row.enabled && row.registered && row.available !== false && !row.issue) : undefined;
-    const next = JSON.stringify([selected,theme?.context,theme?.installationId,theme?.revision,mode,system,safeMode]);
+    const scheme = effectiveMode(mode,system);
+    const next = JSON.stringify([selected,theme?.context,theme?.installationId,theme?.revision,mode,scheme,safeMode]);
     if (!current() || (next === identity && (!pending || pending()))) return;
     identity = next;
     const revision = ++epoch;
     const active = () => revision === epoch && current();
     pending = active;
     try {
-      const assets = await theme?.load(mode,system,active);
+      const assets = theme ? await theme.load(mode,scheme,active) : undefined;
       if (active()) publish(compose(selected,mode,system,theme,assets));
     } catch {
       if (active()) {

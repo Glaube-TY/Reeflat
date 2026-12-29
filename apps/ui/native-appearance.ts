@@ -1,5 +1,6 @@
+import {opaqueCanvas} from "./control-colors";
 import {colorScheme, effect, host, signal} from "nsh";
-import {defaultTheme, resolveTokens, themeSession, type Mode, type PreferenceStore, type ThemePackage} from "./appearance";
+import {defaultTheme, effectiveMode, resolveTokens, themeSession, type Mode, type PreferenceStore, type ThemePackage} from "./appearance";
 import {icons as builtinIcons} from "./icons";
 import {preferredLanguage, type LanguagePreference} from "./language";
 
@@ -8,26 +9,15 @@ export function localMode(value:unknown):Mode{
  return value==="light"||value==="dark"?value:"system";
 }
 export const startupMode=localMode(host.params.appearanceMode);
-const variant=(mode:Mode)=>mode==="system"?colorScheme()==="dark"?"dark":"light":mode;
+export const currentMode=(mode:Mode)=>effectiveMode(mode,colorScheme());
 type Snapshot = Parameters<Parameters<typeof themeSession>[0]>[0];
 const visible = signal<Snapshot | null>(null);
 const ownership = signal(0);
-export const appearanceTokens = () => visible()?.tokens ?? fallback[variant(startupMode)];
+export const appearanceTokens = () => visible()?.tokens ?? fallback[currentMode(startupMode)];
 export const semanticIcons = () => visible()?.icons ?? builtinIcons;
 
-export function opaqueCanvas(value:string,base:string){
- if(!/^#[\da-f]{6}$/i.test(base))return fallback.light.canvas;
- if(!/^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.test(value))return base;
- const hex=value.length<=5?value.slice(1).replace(/./g,"$&$&"):value.slice(1);
- if(hex.length===6)return "#"+hex;
- const alpha=parseInt(hex.slice(6),16);
- return "#"+[0,2,4].map(index=>{
-  const source=parseInt(hex.slice(index,index+2),16);
-  const background=parseInt(base.slice(index+1,index+3),16);
-  return Math.round((source*alpha+background*(255-alpha))/255).toString(16).padStart(2,"0");
- }).join("");
-}
-export const windowCanvas=(mode:Mode)=>opaqueCanvas(appearanceTokens().canvas,fallback[variant(mode)].canvas);
+export {opaqueCanvas} from "./control-colors";
+export const windowCanvas=(mode:Mode)=>opaqueCanvas(appearanceTokens().canvas,fallback[currentMode(mode)].canvas);
 
 export type AppearanceSeed={theme?:string;language?:LanguagePreference;systemLanguage?:string;mode?:string;safe?:boolean};
 export function hostAppearanceStore(seed:()=>AppearanceSeed,writeShared?:(theme:string)=>Promise<void>):PreferenceStore{
@@ -72,11 +62,15 @@ export function attachAppearance(options:{
   }).catch(()=>{});
  });
  effect(()=>{
-  if(options.active&&!options.active()){visibility++;return;}
+  const packages=options.packages(),safe=options.safe();
+  if(options.active&&!options.active()){
+   visibility++;
+   if(!safe&&packages.length)return;
+  }
   const ticket=visibility;
   const {theme,mode}=selection();
   const key=options.sharedTheme?.()||theme;
-  if(current())void apply(key,options.packages(),mode,colorScheme()==="dark"?"dark":"light",options.safe(),()=>ticket===visibility&&current());
+  if(current())void apply(key,packages,mode,colorScheme(),safe,()=>ticket===visibility&&current());
  });
  function persist(key:"theme"|"mode"|"preference",value:string){
   const source=options.source();

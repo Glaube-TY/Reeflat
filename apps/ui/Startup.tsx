@@ -84,30 +84,31 @@ export function DataSpacePicker(props:{seed:HostSeed;locale:Locale;language:(val
   <Scroll class="flex-1">
    <View style={{width:Math.min(1080,windowSize().width),alignSelf:"center",paddingVertical:32,paddingHorizontal:narrow()?20:40}}>
     <View class="flex-row items-center" style={{height:36,gap:8}}>
-     <Icon name="reeflat-logo" builtin size={24} color={theme().text}/>
-     <Text class="flex-1" style={{fontSize:20.53,fontWeight:600,color:theme().text}}>Reeflat</Text>
+     <Icon name="reeflat-logo" builtin size={24} color={theme().accent}/>
+     <Text class="flex-1" style={{fontSize:20,fontWeight:600,color:theme().text}}>Reeflat</Text>
      <Button width={104} bind={node=>languageButton=node} trailingIcon="reeflat-chevron-down" size={12} label={zh()?"简体中文":"English"} press={languages}/>
     </View>
     <View style={{flexDirection:narrow()?"column":"row",marginTop:narrow()?32:80,gap:narrow()?32:64}}>
-     <View style={{flex:narrow()?undefined:1,alignItems:"flex-start",gap:16}}>
-      <Icon name="reeflat-folder-open" size={24} color={theme().accent}/>
-      <Text style={{fontSize:26.13,fontWeight:600,lineHeight:37,color:theme().text}}>{t("openYourWorkspace")}</Text>
+     <View style={{flex:narrow()?undefined:1,alignItems:"flex-start",gap:12}}>
+      <Text style={{fontSize:26,fontWeight:600,lineHeight:37,color:theme().text}}>{t("openYourWorkspace")}</Text>
       <Text style={{fontSize:14,lineHeight:20,color:theme()["text-secondary"]}}>{t("chooseALocalFolderForYourNotesPlugin")}</Text>
       {!!notice()&&<Text role="alert" style={{fontSize:14,lineHeight:21,color:theme().danger}}>{notice()}</Text>}
-      <View style={{gap:12,marginTop:16}}>
-       <Button label={t("createWorkspace")} height={44} width={zh()?118:undefined} variant="primary" disabled={busy()} press={()=>choose("create")}/>
-       <Button label={t("openExistingWorkspace")} height={44} width={zh()?118:undefined} color={theme()["text-secondary"]} disabled={busy()} press={()=>choose("open")}/>
+      <View style={{flexDirection:"row",flexWrap:"wrap",gap:12,marginTop:12}}>
+       <Button label={t("createWorkspace")} height={44} width={zh()?136:undefined} variant="primary" busy={busy()} press={()=>choose("create")}/>
+       <Button label={t("openExistingWorkspace")} height={44} width={zh()?136:undefined} color={theme()["text-secondary"]} busy={busy()} press={()=>choose("open")}/>
       </View>
      </View>
-     <View style={{flex:narrow()?undefined:1,gap:8}}>
-      <Text style={{fontSize:14,lineHeight:18,fontWeight:500,color:theme()["text-secondary"]}}>{t("recentWorkspaces")}</Text>
+     <View style={{flex:narrow()?undefined:1,gap:12}}>
+      <Text style={{fontSize:14,lineHeight:20,fontWeight:600,color:theme()["text-secondary"]}}>{t("recentWorkspaces")}</Text>
       {!recent().length&&<Text style={{fontSize:14,color:theme()["text-muted"]}}>{t("yourOpenedWorkspacesWillAppearHere")}</Text>}
-      {recent().map(path=><View class="flex-row items-center" style={{borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme().surface,borderRadius:8,padding:8,gap:4}}>
-       <View role="button" class="flex-1" focusable focusVisibleStyle={ring()} accessibilityLabel={path} style={{gap:4,paddingHorizontal:12,paddingVertical:8,borderRadius:6}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} onPress={()=>run(()=>choose(path))}>
-        <Text style={{fontSize:14,lineHeight:20,fontWeight:600,color:theme().text}}>{name(path)}</Text><Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:12.13,lineHeight:18,color:theme()["text-muted"]}}>{path}</Text>
+      {!!recent().length&&<View style={{padding:6,borderRadius:14,borderCurve:"continuous",backgroundColor:theme().surface,boxShadow:theme()["card-shadow"]}}>
+      {recent().map(path=><View class="flex-row items-center" style={{gap:4}}>
+       <View role="button" class="flex-1" focusable focusVisibleStyle={ring()} accessibilityLabel={path} style={{gap:4,paddingHorizontal:12,paddingVertical:10,borderRadius:8,borderCurve:"continuous"}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} onPress={()=>run(()=>choose(path))}>
+        <Text style={{fontSize:14,lineHeight:20,fontWeight:600,color:theme().text}}>{name(path)}</Text><Text style={{numberOfLines:1,textOverflow:"ellipsis",fontSize:12,lineHeight:18,color:theme()["text-muted"]}}>{path}</Text>
        </View>
-       <Button label={t("removeFromList")+name(path)} variant="icon" width={44} height={44} icon="reeflat-close" press={()=>confirmAction(props.locale,t("removeFromList")+name(path),t("removeFromListOnly"),()=>choose("forget:"+path))}/>
+       <Button label={t("removeFromList")+name(path)} variant="icon" width={44} height={44} color={theme()["text-muted"]} size={14} icon="reeflat-close" press={()=>confirmAction(props.locale,t("removeFromList")+name(path),t("removeFromListOnly"),()=>choose("forget:"+path))}/>
       </View>)}
+      </View>}
      </View>
     </View>
    </View>

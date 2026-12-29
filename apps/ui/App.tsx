@@ -3,10 +3,10 @@ import {acceptSyncNotice,type SyncNotice} from "./workbench";
 import type {NoticeRoute} from "./notification-feed";
 import {assistant} from "./assistant";
 import {invalidatePages,pollViews,retirementChannel,controlMonitor,pendingChanges,type DomainChange,type Controls} from "./view-host";
-import { effect,lifecycle,colorScheme,cleanup, host, mount, signal, Text, View } from "nsh";
+import { effect,lifecycle,cleanup, host, mount, signal, Text, View } from "nsh";
 import {LayerHost,modalActive} from "./LayerHost";
 import {FeedbackHost,feedback} from "./Notifications";
-import {appearanceTokens as tokens,attachAppearance,hostAppearanceStore,startupMode,windowCanvas} from "./native-appearance";
+import {appearanceTokens as tokens,attachAppearance,hostAppearanceStore,startupMode,windowCanvas,currentMode} from "./native-appearance";
 import {themeDirectory} from "./theme-resources";
 import type {ThemePackage} from "./appearance";
 import {MobileWorkbench} from "./MobileWorkbench";
@@ -148,7 +148,7 @@ function StartupScreen() {
     const timer=setInterval(refreshViews,400);
     cleanup(()=>clearInterval(timer));
   });
-  effect(()=>{if(seed().android&&lifecycle()==="active")void host.call("surface.appearance",JSON.stringify({color:windowCanvas(appearance.mode()),dark:appearance.mode()==="dark"||appearance.mode()==="system"&&colorScheme()==="dark"})).catch(()=>{});});
+  effect(()=>{if(seed().android&&lifecycle()==="active")void host.call("surface.appearance",JSON.stringify({color:windowCanvas(appearance.mode()),dark:currentMode(appearance.mode())==="dark"})).catch(()=>{});});
   cleanup(()=>{active=false;if(subscription&&!checking)void command("platform.events.close",{subscriptionId:subscription}).catch(()=>{});appearance.dispose();clearTimeout(refresh);for(const toast of notices.values())feedback.close(toast);notices.clear();});
 
   async function invoke(operation:string,input:object) {

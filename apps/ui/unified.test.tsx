@@ -5,11 +5,11 @@ import { DialogSession, type DialogCall, type Metadata } from "./dialog-session"
 import { protectedDraft } from "./dialog-draft";
 import { light, dark } from "./kestrel";
 
-test("原版字阶、语言与不同的强调色和主按钮色", () => {
+test("双态字阶、语言与不同的强调色和主按钮色", () => {
   for (const tokens of [light, dark]) {
-    expect(["type-font-size","type-size-small","type-size-label","type-size-heading","type-size-title","type-size-display"].map(name => Math.round(parseFloat(tokens[name as keyof typeof tokens])))).toEqual([14,12,13,16,21,26]);
+    expect(["type-font-size","type-size-small","type-size-label","type-size-heading","type-size-title","type-size-display"].map(name => Math.round(parseFloat(tokens[name as keyof typeof tokens])))).toEqual([14,12,13,16,20,26]);
   }
-  expect([light.accent, dark.accent, light["primary-bg"], dark["primary-bg"]]).toEqual(["#245396","#7fb0f2","#295ea8","#4c84d6"]);
+  expect([light.accent, dark.accent, light["primary-bg"], dark["primary-bg"]]).toEqual(["#005bbf","#88bfff","#0065d9","#65acff"]);
   expect(preferredLanguage("system", ["de","en-GB","zh-CN"])).toBe("en");
   expect(preferredLanguage("system", ["de"])).toBe("zh");
   expect(translate("zh", "account.cloudHub")).toBe("官方云中枢");

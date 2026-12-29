@@ -46,6 +46,14 @@ test("乱序与坏声明不污染有效依赖，颜色和单位不能越界", ()
   expect(Object.hasOwn(values,"unexpected")).toBe(false);
 });
 
+test("读取图标时授权已失效，不能发布已读样式",async()=>{
+ const installed=installedTheme({...row,appearance:{entry,resources:[entry,"add.svg"],icons:{"reeflat-add":"add.svg"}}},async(_,input)=>
+  input.path===entry?{ok:true,result:{mime:"text/css",base64:btoa(":root{--rf-accent:#123456}")}}:{ok:false,code:"forbidden"});
+ const colors:string[]=[];
+ await themeSession(snapshot=>colors.push(snapshot.tokens.accent))(row.key,[installed],"dark","dark",false);
+ expect(colors).toEqual([dark.accent]);
+});
+
 test("过深引用与指数展开受限且不影响独立颜色", () => {
   const chain = (Object.keys(light) as Token[]).filter(key => light[key].startsWith("#") && key !== "accent").slice(0,48);
   const overrides:Partial<Record<Token,string>> = {accent:"#345678"};

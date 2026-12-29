@@ -1,11 +1,19 @@
 import {Scroll,Text,View,cleanup,host,mount,signal,type InputRef} from "nsh";
+import {Button} from "./ShellControls";
+import {installedTheme} from "./theme-resources";
 import {Input} from "./FormControls";
 import {LayerHost,layers,presentLayer,modalActive} from "./LayerHost";
 import {appearanceTokens,attachAppearance,hostAppearanceStore,type AppearanceSeed} from "./native-appearance";
 
 function Witness(){
- const seed=signal<AppearanceSeed>({mode:"system",systemLanguage:"zh",safe:false});
- const theme=attachAppearance({store:hostAppearanceStore(seed),source:()=>"native",safe:()=>false,locales:()=>["zh"],packages:()=>[]});
+ const css=host.params.stylesheet;
+ const installed=host.params.installed as unknown as {row:Parameters<typeof installedTheme>[0];resources:Record<string,unknown>}|undefined;
+ const packages=installed?[installedTheme(installed.row,async(_,input)=>({ok:true,result:installed.resources[String(input.path)]}))]:
+  typeof css==="string"?[installedTheme({key:"example",context:"local",installationId:"sample",revision:1,
+   registered:true,installed:true,enabled:true,appearance:{entry:"style.css",resources:["style.css"],icons:{}}},
+   async()=>({ok:true,result:{mime:"text/css",base64:btoa(css)}}))]:[];
+ const seed=signal<AppearanceSeed>({theme:packages[0]?.key,mode:"system",systemLanguage:"zh",safe:false});
+ const theme=attachAppearance({store:hostAppearanceStore(seed),source:()=>"native",safe:()=>false,locales:()=>["zh"],packages:()=>packages});
  cleanup(theme.dispose);
  cleanup(host.on("mode",value=>{if(value==="dark"||value==="light"||value==="system")void theme.writeMode(value).catch(()=>{});}));
  cleanup(host.on("language",value=>{if(value==="zh"||value==="en"||value==="system")void theme.writeLanguage(value).catch(()=>{});}));
@@ -20,11 +28,21 @@ function Witness(){
     {Array.from({length:22}, (_,index)=><Text style={{height:28}}>{String(index+1)}</Text>)}
    </Scroll>});
  }
+ if(installed)return <View class="flex-1 items-center justify-center" style={{backgroundColor:appearanceTokens().canvas}}>
+  <View style={{width:340,gap:16,padding:24,backgroundColor:appearanceTokens().surface,borderRadius:14,borderCurve:"continuous"}}>
+   <Text style={{fontSize:20,fontWeight:600,color:appearanceTokens().text}}>示例主题</Text>
+   <Button label="新建工作区" variant="primary" icon="reeflat-add" press={open}/>
+  </View>
+ </View>;
  return <View class="flex-1" testID="appearance-canvas" style={{backgroundColor:appearanceTokens().canvas}}>
   <View accessibilityState={{disabled:modalActive()}} importantForAccessibility={modalActive()?"no-hide-descendants":"auto"}>
   <Input testID="origin" accessibilityLabel="原焦点" style={{width:240,height:32}} ref={node=>origin=node} onFocus={()=>focus.set("origin")}/>
   <View testID="open" role="button" onPress={open}><Text>打开</Text></View></View>
   <Text>{theme.language()+":"+theme.mode()}</Text><Text>{"focus:"+focus()}</Text><Text>{"scroll:"+offset()}</Text>
+  {packages.length>0&&<View>
+   <Button label="新建" variant="primary" icon="reeflat-add" press={open}/>
+   <Button label="移除" variant="danger" busy press={open}/>
+  </View>}
   <LayerHost/>
  </View>;
 }
