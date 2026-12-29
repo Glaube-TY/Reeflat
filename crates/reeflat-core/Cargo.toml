@@ -28,7 +28,7 @@ base64 = "0.22"
 time = { version = "0.3", features = ["parsing"] }
 semver = "1"
 reeflat-contract.workspace = true
-rusqlite = { version = "0.37", features = ["bundled", "backup", "functions"] }
+rusqlite = { version = "0.37", features = ["bundled", "backup", "functions", "blob"] }
 serde_json.workspace = true
 zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"

@@ -789,6 +789,7 @@ impl Host {
             installation: string(record, "installationId").into(),
             revision: number(record, "revision"),
             builtin,
+            file_reader: Default::default(),
             active: AtomicBool::new(true),
             service,
             registration: Mutex::default(),

@@ -104,6 +104,9 @@ impl Host {
                             break;
                         }
                         if Instant::now() >= next {
+                            if let Ok(mut pool) = host.root.file_cache.try_lock() {
+                                pool.expire();
+                            }
                             let _ = host.notification_tick();
                             next = Instant::now() + Duration::from_secs(1);
                         }
@@ -156,6 +159,7 @@ impl Host {
                 stack: vec![source.key().into()],
                 callback: true,
                 view: None,
+                file_reader: None,
                 dialog_delivery: None,
             };
             let event = payload.is_some();
@@ -233,6 +237,7 @@ impl Host {
             stack: vec![source.key().into()],
             callback: false,
             view: None,
+            file_reader: None,
             dialog_delivery: None,
         };
         let mut args = request.clone();
@@ -798,6 +803,7 @@ impl Host {
                 stack: vec![binding.key().into()],
                 callback: false,
                 view: None,
+                file_reader: None,
                 dialog_delivery: None,
             })
         };

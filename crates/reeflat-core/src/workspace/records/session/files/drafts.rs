@@ -2,7 +2,7 @@ use super::*;
 pub(super) struct Draft {
     pub control: Control,
     pub revision: i64,
-    pub bytes: Vec<u8>,
+    pub received: usize,
     pub upload: bool,
 }
 pub(super) fn progress(c: &Control, revision: i64, received: usize) -> Value {
@@ -143,33 +143,7 @@ impl Session<'_> {
         control.content_hash = digest(&bytes);
         control.verify()?;
         let revision = i64::from(!bytes.is_empty());
-        require(tx.query_row("SELECT count(*)<4096 AND coalesce(sum(total_bytes),0)+?<=41943040 AND count(*) FILTER(WHERE installation_id=? AND module_key=?)<128 FROM plugin_file_uploads",
-            params![control.size,self.installation,self.module],|row| row.get(0))?,LIMIT)?;
-        require(
-            tx.execute(
-                "INSERT INTO plugin_file_uploads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                params![
-                    request,
-                    self.installation,
-                    self.module,
-                    file,
-                    control.version,
-                    control.object,
-                    expected,
-                    control.size,
-                    revision,
-                    control.size,
-                    control.content_hash,
-                    control.extension,
-                    control.relative_path,
-                    control.mime,
-                    control.expected_state,
-                    bytes,
-                    now()
-                ],
-            )? == 1,
-            CONFLICT,
-        )?;
+        self.insert_upload(&tx, &control, revision, &bytes)?;
         self.check(true)?;
         require(current(), DENY)?;
         tx.commit().map_err(|_| UNKNOWN)?;
@@ -180,16 +154,16 @@ impl Session<'_> {
     }
     pub(super) fn draft(&self, s: &Stores, request: &str, upload: bool) -> Result<Option<Draft>> {
         let sql = if upload {
-            "SELECT file_id,version_id,object_id,expected_revision,total_bytes,revision,content_hash,file_extension,logical_path,mime,expected_state,body,0 FROM plugin_file_uploads WHERE request_id=? AND installation_id=? AND module_key=?"
+            "SELECT file_id,version_id,object_id,expected_revision,total_bytes,revision,content_hash,file_extension,logical_path,mime,expected_state,received_bytes,0 FROM plugin_file_uploads WHERE request_id=? AND installation_id=? AND module_key=?"
         } else {
-            "SELECT file_id,version_id,object_id,expected_revision,byte_count,0,content_hash,file_extension,logical_path,mime,expected_state,body,content_deleted FROM plugin_file_write_intents WHERE request_id=? AND installation_id=? AND module_key=?"
+            "SELECT file_id,version_id,object_id,expected_revision,byte_count,0,content_hash,file_extension,logical_path,mime,expected_state,byte_count,content_deleted FROM plugin_file_write_intents WHERE request_id=? AND installation_id=? AND module_key=?"
         };
         let draft = s.db[3]
             .query_row(sql, params![request, self.installation, self.module], |r| {
                 Ok(Draft {
                     upload,
                     revision: r.get(5)?,
-                    bytes: r.get(11)?,
+                    received: r.get(11)?,
                     control: Control {
                         file: r.get(0)?,
                         version: r.get(1)?,
@@ -210,7 +184,7 @@ impl Session<'_> {
             .optional()?;
         if let Some(d) = &draft {
             d.control.verify()?;
-            require(d.control.content_hash == digest(&d.bytes), BAD)?
+            require(d.received as u64 <= d.control.size, BAD)?
         }
         Ok(draft)
     }
@@ -305,9 +279,12 @@ impl Session<'_> {
                     && (op == "files.upload.begin" || old.content_hash == c.content_hash),
                 CONFLICT,
             )?;
-            return Ok(progress(&old, d.revision, d.bytes.len()));
+            return Ok(progress(&old, d.revision, d.received));
         }
-        require(s.db[3].execute("INSERT OR IGNORE INTO plugin_file_uploads VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)",params![request,self.installation,self.module,file,c.version,c.object,c.expected_revision,c.size,bytes.len(),c.content_hash,c.extension,c.relative_path,c.mime,c.expected_state,bytes,now()])?==1,CONFLICT)?;
+        let db = s.db[3].unchecked_transaction()?;
+        self.insert_upload(&db, &c, 0, &bytes)?;
+        self.check(true)?;
+        db.commit().map_err(|_| UNKNOWN)?;
         let mut result = progress(&c, 0, bytes.len());
         if op != "files.upload.begin" {
             result["contentHash"] = json!(c.content_hash)
@@ -325,9 +302,10 @@ impl Session<'_> {
         if matches!(op, "files.upload.state" | "files.upload.commit")
             && let Some(c) = self.committed(s, request)?
         {
+            self.settle(s, &c).map_err(|_| UNKNOWN)?;
             return Ok(c.committed());
         }
-        let mut d = match self.draft(s, request, true)? {
+        let d = match self.draft(s, request, true)? {
             Some(d) => d,
             None if op == "files.upload.read" => self.draft(s, request, false)?.ok_or(MISS)?,
             None if op == "files.upload.state" => {
@@ -337,35 +315,35 @@ impl Session<'_> {
             }
             None => return Err(MISS),
         };
-        let c = &mut d.control;
+        let c = &d.control;
         require(
             v["revision"].as_i64().is_none_or(|rev| d.revision == rev),
             CONFLICT,
         )?;
         match op {
-            "files.upload.append" => {
-                let frame = frame(v)?;
-                require(
-                    number(v, "offset") as usize == d.bytes.len()
-                        && (d.bytes.len() + frame.len()) as u64 <= c.size,
-                    CONFLICT,
-                )?;
-                d.bytes.extend(frame);
-                c.content_hash = digest(&d.bytes);
-                d.revision += 1;
-                s.db[3].execute("UPDATE plugin_file_uploads SET body=?,received_bytes=?,content_hash=?,revision=? WHERE request_id=?",params![d.bytes,d.bytes.len(),c.content_hash,d.revision,request])?;
-                Ok(progress(c, d.revision, d.bytes.len()))
-            }
-            "files.upload.state" => Ok(progress(c, d.revision, d.bytes.len())),
+            "files.upload.append" => d.append(self, s, v),
+            "files.upload.state" => Ok(progress(c, d.revision, d.received)),
             "files.upload.read" => {
-                self.check(false)?;
-                let mut result = json!({"requestId":request,"fileId":c.file,"revision":d.upload.then_some(d.revision),"totalBytes":c.size,"receivedBytes":d.bytes.len(),"contentHash":c.content_hash});
-                chunk(&mut result, &d.bytes, v, true, false)?;
+                let source = if d.upload {
+                    file_cache::Source::Upload(d.revision)
+                } else {
+                    file_cache::Source::Intent
+                };
+                let snapshot = c.snapshot(self, source, || d.verified(s))?;
+                let mut result = json!({"requestId":request,"fileId":c.file,"revision":d.upload.then_some(d.revision),"totalBytes":c.size,"receivedBytes":d.received,"contentHash":c.content_hash});
+                chunk(
+                    &mut result,
+                    snapshot.bytes(),
+                    snapshot.text(),
+                    v,
+                    true,
+                    false,
+                )?;
                 Ok(result)
             }
             "files.upload.commit" => {
-                require(d.bytes.len() as u64 == c.size, CONFLICT)?;
-                self.publish(s, c, &d.bytes)
+                require(d.received as u64 == c.size, CONFLICT)?;
+                self.publish(s, c, &d.bytes(s)?)
             }
             "files.upload.discard" => {
                 require(
@@ -376,6 +354,7 @@ impl Session<'_> {
                     "DELETE FROM plugin_file_uploads WHERE request_id=?",
                     [request],
                 )?;
+                self.root.file_cache.lock().unwrap().forget_upload(request);
                 Ok(Value::Null)
             }
             _ => Err(ARG),
@@ -465,7 +444,7 @@ impl Session<'_> {
             "files.outcome" | "files.reconcile" => self.outcome(s, v, op == "files.reconcile"),
             "files.pending" => Ok(json!(ids(
                 &s.db[3],
-                "SELECT request_id FROM (SELECT request_id,created_at FROM plugin_file_write_intents WHERE installation_id=?1 AND module_key=?2 UNION ALL SELECT request_id,created_at FROM plugin_file_uploads WHERE installation_id=?1 AND module_key=?2) ORDER BY created_at,request_id LIMIT 129",
+                "SELECT request_id FROM (SELECT request_id,created_at FROM plugin_file_write_intents WHERE installation_id=?1 AND module_key=?2 UNION ALL SELECT request_id,created_at FROM plugin_file_uploads WHERE installation_id=?1 AND module_key=?2) GROUP BY request_id ORDER BY min(created_at),request_id LIMIT 129",
                 params![self.installation, self.module]
             )?)),
             "files.candidate.capture" | "files.edit.prepare" => self.prepare_upload(s, op, v),
@@ -513,6 +492,16 @@ impl Session<'_> {
                         require(v["attachment"] == "head", ARG)?;
                         s.release_duplicate(ticket, &c.content_hash, c.size)?;
                     }
+                    return Ok(info);
+                }
+                if op == "files.read.chunk" {
+                    require(c.content_deleted == (v["deleted"] == true), MISS)?;
+                    let snapshot = c.published(self, s)?;
+                    let mut info = c.metadata();
+                    info.as_object_mut()
+                        .ok_or(BAD)?
+                        .extend(snapshot.revisions.as_object().ok_or(BAD)?.clone());
+                    chunk(&mut info, snapshot.bytes(), snapshot.text(), v, true, false)?;
                     return Ok(info);
                 }
                 let bytes = c.bytes(s)?;
@@ -629,7 +618,14 @@ impl Session<'_> {
                 if c.module_key == "notes" {
                     note_revisions(&mut info, &bytes);
                 }
-                chunk(&mut info, &bytes, v, op == "files.read.chunk", false)?;
+                chunk(
+                    &mut info,
+                    &bytes,
+                    std::str::from_utf8(&bytes).ok(),
+                    v,
+                    false,
+                    false,
+                )?;
                 Ok(info)
             }
             _ if op.starts_with("files.upload.") => self.upload_operation(s, op, v),

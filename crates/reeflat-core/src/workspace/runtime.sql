@@ -75,8 +75,13 @@ CREATE TABLE plugin_file_uploads (
   logical_path TEXT NOT NULL DEFAULT '',
   mime TEXT,
   expected_state TEXT,
-  body BLOB NOT NULL CHECK (typeof(body) = 'blob' AND length(body) = received_bytes),
   created_at INTEGER NOT NULL
+);
+CREATE TABLE plugin_file_buffers (
+  request_id TEXT NOT NULL REFERENCES plugin_file_uploads(request_id) ON DELETE CASCADE,
+  block_index INTEGER NOT NULL CHECK (block_index BETWEEN 0 AND 63),
+  body BLOB NOT NULL CHECK (typeof(body) = 'blob' AND length(body) <= 65536),
+  PRIMARY KEY(request_id,block_index)
 );
 CREATE TABLE plugin_file_projections (
   installation_id TEXT NOT NULL,

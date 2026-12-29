@@ -222,7 +222,14 @@ impl Session<'_> {
                 require(expected.is_none_or(|h| hash == h), EXTERNAL)?;
                 let mut info =
                     json!({"path":name,"scope":scope,"contentHash":hash,"size":bytes.len()});
-                chunk(&mut info, &bytes, v, true, true)?;
+                chunk(
+                    &mut info,
+                    &bytes,
+                    std::str::from_utf8(&bytes).ok(),
+                    v,
+                    true,
+                    true,
+                )?;
                 return Ok(info);
             }
             "files.scoped.pending" => {

@@ -5,6 +5,7 @@ struct Navigation {
     reply: std::sync::mpsc::Sender<Option<Arc<Surface>>>,
 }
 pub(super) struct Surface {
+    pub(super) file_reader: Arc<file_cache::Reader>,
     pub(super) client: Option<String>,
     pub(super) binding: Arc<Binding>,
     pub(super) description: Value,
@@ -17,7 +18,13 @@ pub(super) struct Surface {
 }
 impl Drop for Surface {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release)
+        self.retire();
+    }
+}
+impl Surface {
+    fn retire(&self) {
+        self.alive.store(false, Ordering::Release);
+        self.file_reader.close();
     }
 }
 #[derive(Default)]
@@ -76,7 +83,7 @@ impl Views {
         self.generation += 1;
         self.mounted.retain(|_, s| {
             if key.is_empty() || s.binding.key() == key {
-                s.alive.store(false, Ordering::Release);
+                s.retire();
                 false
             } else {
                 true
@@ -148,6 +155,7 @@ impl Surface {
             stack: vec![],
             callback: false,
             view: Some(self.description.clone()),
+            file_reader: Some(self.file_reader.clone()),
             dialog_delivery: None,
         };
         h.directory.bind(
@@ -196,7 +204,7 @@ impl Host {
         views.generation += 1;
         views.mounted.retain(|_, view| {
             if view.client.as_deref() == Some(client) {
-                view.alive.store(false, Ordering::Release);
+                view.retire();
                 false
             } else {
                 true
@@ -369,6 +377,7 @@ impl Host {
             d["resources"] = r.clone()
         }
         let lease = Arc::new(Surface {
+            file_reader: self.root.file_reader(),
             client: ctx.view_client.clone(),
             binding: b,
             description: d,
@@ -532,7 +541,7 @@ impl Host {
         let mut response = match op {
             "platform.views.close" => {
                 require(shape(v, "surfaceId", ""), INVALID)?;
-                lease.alive.store(false, Ordering::Release);
+                lease.retire();
                 let mut views = self.views.lock().unwrap();
                 views.generation += 1;
                 views.mounted.remove(surface);

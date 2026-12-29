@@ -206,6 +206,7 @@ pub struct Host {
     listener_changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 struct Binding {
+    file_reader: std::sync::OnceLock<Arc<file_cache::Reader>>,
     activation: String,
     owner: Weak<Host>,
     package: Arc<Package>,
@@ -237,7 +238,15 @@ impl Binding {
     }
     fn close(&self) {
         self.active.store(false, Ordering::Release);
+        if let Some(reader) = self.file_reader.get() {
+            reader.close();
+        }
         if let Some(host) = self.owner.upgrade() {
+            host.root
+                .file_cache
+                .lock()
+                .unwrap()
+                .revoke(&self.installation);
             host.root
                 .aggregate_pages
                 .lock()
@@ -269,6 +278,7 @@ struct Caller {
     stack: Vec<String>,
     callback: bool,
     view: Option<Value>,
+    file_reader: Option<Arc<file_cache::Reader>>,
     dialog_delivery: Option<Arc<dialogs::DialogDelivery>>,
 }
 impl Session for Caller {
@@ -750,7 +760,8 @@ impl Host {
                 .map(|value| CallEffect::result(&value));
         }
         if op.starts_with("data.") || op.starts_with("files.") {
-            let b = &caller(ctx)?.binding;
+            let actor = caller(ctx)?;
+            let b = &actor.binding;
             let session = self.root.record_session(
                 b.key(),
                 &b.installation,
@@ -758,6 +769,17 @@ impl Host {
                 !ctx.read_only,
                 b.as_ref(),
             )?;
+            if op.starts_with("files.")
+                && let Some(reader) = &actor.file_reader
+            {
+                let _ = session.file_reader.set(reader.clone());
+            } else if matches!(
+                op,
+                "files.read.chunk" | "files.conflicts.read" | "files.upload.read"
+            ) {
+                let reader = b.file_reader.get_or_init(|| self.root.file_reader());
+                let _ = session.file_reader.set(reader.clone());
+            }
             let value = session.execute(op, bytes)?;
             if matches!(
                 op,

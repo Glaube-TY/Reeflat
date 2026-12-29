@@ -350,6 +350,7 @@ impl Root {
             }
         })?;
         Ok(Self {
+            file_cache: Arc::default(),
             aggregate_pages: Mutex::default(),
             record_index: Mutex::default(),
             cursor_key,

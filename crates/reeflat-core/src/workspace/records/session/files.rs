@@ -1,5 +1,6 @@
 use super::*;
 mod attachments;
+mod buffers;
 mod conflicts;
 mod drafts;
 mod import;
@@ -46,10 +47,13 @@ pub(super) fn frame(v: &Value) -> Result<Vec<u8>> {
 pub(super) fn chunk(
     info: &mut Value,
     bytes: &[u8],
+    source: Option<&str>,
     v: &Value,
     partial: bool,
     utf8: bool,
 ) -> Result<()> {
+    #[cfg(test)]
+    file_cache::measure(|work| work.chunk_calls += 1);
     let start = number(v, "offset") as usize;
     let max = number(v, "maxTextBytes") as usize;
     let text = v["encoding"] == "utf8" || utf8 && v["encoding"].is_null();
@@ -63,7 +67,7 @@ pub(super) fn chunk(
         end = bytes.len()
     }
     if text {
-        let s = std::str::from_utf8(bytes).map_err(|_| ARG)?;
+        let s = source.ok_or(ARG)?;
         require(s.is_char_boundary(start), ARG)?;
         if partial && !utf8 {
             let mut used = 0;
@@ -157,16 +161,57 @@ impl Control {
     fn relative_object(&self) -> String {
         format!("{}/.reeflat/versions/{}", self.module_key, self.object)
     }
+    fn snapshot(
+        &self,
+        session: &Session<'_>,
+        source: file_cache::Source,
+        load: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Arc<file_cache::Snapshot>> {
+        session.check(false)?;
+        let reader = session
+            .file_reader
+            .get_or_init(|| session.root.file_reader());
+        let markdown = matches!(source, file_cache::Source::Published)
+            && self.module_key == "notes"
+            && self.extension == "md";
+        let key = file_cache::Version {
+            installation: session.installation.clone(),
+            module: self.module_key.clone(),
+            file: self.file.clone(),
+            object: self.object.clone(),
+            version: self.version.clone(),
+            request: self.request.clone(),
+            hash: self.content_hash.clone(),
+            size: self.size,
+            source,
+        };
+        reader.snapshot(key, markdown, load)
+    }
+    fn published(
+        &self,
+        session: &Session<'_>,
+        stores: &Stores,
+    ) -> Result<Arc<file_cache::Snapshot>> {
+        self.snapshot(session, file_cache::Source::Published, || {
+            self.bytes(stores)
+        })
+    }
     fn bytes(&self, s: &Stores) -> Result<Vec<u8>> {
         require(is_id(&self.object) && leaf(&self.module_key), BAD)?;
         let bytes = match database::payload(&s.db[1], &self.object)? {
             Some(bytes) => bytes,
             None => read(&s.path.join("files").join(self.relative_object()), 4 << 20)?,
         };
-        require(
-            bytes.len() as u64 == self.size && digest(&bytes) == self.content_hash,
-            BAD,
-        )?;
+        self.verify_content(bytes, self.size, BAD)
+    }
+    fn verify_content(&self, bytes: Vec<u8>, expected: u64, error: Error) -> Result<Vec<u8>> {
+        require(bytes.len() as u64 == expected, error)?;
+        #[cfg(test)]
+        file_cache::measure(|work| {
+            work.object_reads += 1;
+            work.read_hash_bytes += bytes.len();
+        });
+        require(digest(&bytes) == self.content_hash, error)?;
         Ok(bytes)
     }
     fn verify(&self) -> Result<()> {
@@ -343,7 +388,7 @@ impl Session<'_> {
             );
         }
         if let Some(d) = self.draft(s, request, false)? {
-            let c = d.control;
+            let c = &d.control;
             require(
                 !reconcile || c.file == file && c.expected_revision == rev,
                 CONFLICT,
@@ -374,8 +419,8 @@ impl Session<'_> {
             if c.expected_state.is_some() {
                 result["expectedState"] = json!(c.expected_state)
             }
-            if self.read && d.bytes.len() <= FRAME {
-                result["contentBase64"] = json!(STANDARD.encode(&d.bytes))
+            if self.read && d.received <= FRAME {
+                result["contentBase64"] = json!(STANDARD.encode(d.verified(s)?))
             }
         } else if reconcile && let Some(d) = self.draft(s, request, true)? {
             require(
@@ -522,6 +567,8 @@ impl Session<'_> {
         initial: Option<&str>,
     ) -> Result<Value> {
         c.verify()?;
+        #[cfg(test)]
+        file_cache::measure(|work| work.write_hash_bytes += bytes.len());
         require(
             c.size == bytes.len() as u64 && digest(bytes) == c.content_hash,
             BAD,
@@ -561,6 +608,7 @@ impl Session<'_> {
             let tx = db.unchecked_transaction()?;
             self.store_packed(s, c, prior.as_ref(), bytes)?;
             tx.commit()?;
+            self.checkpoint("packed_committed")?;
             self.cleanup(s, c, false).map_err(|_| UNKNOWN)?;
             let mut result = c.committed();
             if c.module_key == "notes" {

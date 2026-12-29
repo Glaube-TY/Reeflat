@@ -236,6 +236,66 @@ pub(in crate::workspace) fn view_call(
 }
 
 #[test]
+fn closed_view_releases_file_snapshot_and_cancels_queued_append() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        let file = id()?;
+        let request = id()?;
+        let binding = host.binding("notes")?;
+        let scoped = host.scoped(actor(&binding));
+        call(
+            &scoped,
+            "files.write",
+            json!({"fileId":file,"requestId":id()?,"expectedRevision":0,"text":"page"}),
+        );
+        call(
+            &scoped,
+            "files.upload.begin",
+            json!({"fileId":file,"requestId":request,"expectedRevision":1,"totalBytes":1}),
+        );
+        let query = json!({"fileId":file,"encoding":"utf8"});
+        for _ in 0..2 {
+            assert_eq!(
+                view_call(api, &notes, "files.read.chunk", query.clone())?["text"],
+                "page"
+            );
+        }
+        assert_eq!(host.root.file_cache.lock().unwrap().usage(), (1, 4));
+        let queue = &host.root.writes;
+        let serving = queue.serving.lock().unwrap();
+        let first = queue.next.load(Ordering::Acquire);
+        std::thread::scope(|threads| {
+            let writing = threads.spawn(|| {
+                view_call(
+                    api,
+                    &notes,
+                    "files.upload.append",
+                    json!({"requestId":request,"offset":0,"revision":0,"text":"x"}),
+                )
+            });
+            let started = std::time::Instant::now();
+            while queue.next.load(Ordering::Acquire) == first
+                && !writing.is_finished()
+                && started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::yield_now();
+            }
+            let queued = queue.next.load(Ordering::Acquire) != first;
+            host.suspend_views();
+            drop(serving);
+            assert!(writing.join().unwrap().is_err());
+            assert!(queued);
+        });
+        assert_eq!(host.root.file_cache.lock().unwrap().usage(), (0, 0));
+        assert_eq!(
+            call(&scoped, "files.upload.state", json!({"requestId":request}))["receivedBytes"],
+            0
+        );
+        assert!(view_call(api, &notes, "files.read.chunk", query).is_err());
+        Ok(())
+    })
+}
+
+#[test]
 fn stale_browser_layout_cannot_commit_a_panel_or_change_replay() -> Result<()> {
     let native = Arc::new(AttachmentViewer(AtomicU64::new(0)));
     with_platform(Some(native), |host, api, notes, _| {

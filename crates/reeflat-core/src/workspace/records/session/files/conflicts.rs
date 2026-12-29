@@ -227,11 +227,11 @@ impl Session<'_> {
         }
         let tx = string(v, "transactionId");
         require((v["base"] == true) == tx.is_empty(), ARG)?;
-        let bytes = if tx.is_empty() {
+        let snapshot = if tx.is_empty() {
             c = b.base.ok_or(MISS)?;
-            c.bytes(s)?
+            c.published(self, s)?
         } else if tx == c.request {
-            c.bytes(s)?
+            c.published(self, s)?
         } else {
             let hash = b.remote.get(tx).filter(|h| valid_digest(h)).ok_or(MISS)?;
             let row = b
@@ -241,35 +241,33 @@ impl Session<'_> {
                 .ok_or(MISS)?;
             let length = number(row, "size");
             require((0..=4 << 20).contains(&length), LIMIT)?;
-            let object:Option<(String,String)>=s.db[1].query_row("SELECT o.object_id,o.relative_path FROM (SELECT object_id FROM managed_file_versions WHERE file_id=?1 UNION ALL SELECT object_id FROM managed_file_branches WHERE file_id=?1) v JOIN file_objects o USING(object_id) WHERE o.content_hash=?2 AND o.size=?3 LIMIT 1",params![c.file,hash,length],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-            let bytes = if let Some((object, relative)) = object {
-                match database::payload(&s.db[1], &object)? {
-                    Some(bytes) => bytes,
-                    None => {
-                        require(relative.split('/').all(leaf), BAD)?;
-                        read(&s.path.join("files").join(relative), 4 << 20)?
-                    }
-                }
-            } else {
-                read(
-                    &s.path.join("files/.platform/sync-blobs/durable").join(hash),
-                    4 << 20,
-                )?
-            };
-            require(
-                digest(&bytes) == *hash && bytes.len() == number(row, "size") as usize,
-                EXTERNAL,
-            )?;
             c.version = tx.into();
             c.request = tx.into();
             c.content_hash = hash.clone();
-            c.size = bytes.len() as u64;
+            c.size = length as u64;
             c.content_deleted = false;
             c.expected_revision = number(row, "revision") - 1;
-            bytes
+            c.snapshot(self, file_cache::Source::Remote, || {
+                let object:Option<(String,String)>=s.db[1].query_row("SELECT o.object_id,o.relative_path FROM (SELECT object_id FROM managed_file_versions WHERE file_id=?1 UNION ALL SELECT object_id FROM managed_file_branches WHERE file_id=?1) v JOIN file_objects o USING(object_id) WHERE o.content_hash=?2 AND o.size=?3 LIMIT 1",params![c.file,hash,length],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                let bytes = if let Some((object, relative)) = object {
+                    match database::payload(&s.db[1], &object)? {
+                        Some(bytes) => bytes,
+                        None => {
+                            require(relative.split('/').all(leaf), BAD)?;
+                            read(&s.path.join("files").join(relative), 4 << 20)?
+                        }
+                    }
+                } else {
+                    read(
+                        &s.path.join("files/.platform/sync-blobs/durable").join(hash),
+                        4 << 20,
+                    )?
+                };
+                c.verify_content(bytes, c.size, EXTERNAL)
+            })?
         };
         let mut info = c.metadata();
-        chunk(&mut info, &bytes, v, true, false)?;
+        chunk(&mut info, snapshot.bytes(), snapshot.text(), v, true, false)?;
         Ok(info)
     }
 }

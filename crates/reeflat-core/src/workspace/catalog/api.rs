@@ -48,6 +48,7 @@ impl Host {
             view: source
                 .filter(|s| Arc::ptr_eq(&s.binding, b))
                 .and_then(|s| s.view.clone()),
+            file_reader: source.and_then(|caller| caller.file_reader.clone()),
             dialog_delivery: source
                 .filter(|s| Arc::ptr_eq(&s.binding, b))
                 .and_then(|s| s.dialog_delivery.clone()),

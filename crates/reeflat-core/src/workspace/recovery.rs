@@ -659,7 +659,18 @@ fn clean_proof(path: &Path, secrets: &dyn SecretProtector, sealed: &[u8]) -> Res
         .unprotect(&scope(path, false), sealed)
         .or_else(|_| secrets.unprotect(&scope(path, true), sealed))
         .or_else(|_| {
-            let runtime = database::bounded_schema(include_str!("runtime.sql"));
+            let runtime = database::previous_runtime_sql();
+            let previous = |index: &str| {
+                secrets.unprotect(
+                    &scope_with_state(path, include_str!("state.sql"), index, &runtime),
+                    sealed,
+                )
+            };
+            previous(include_str!("index.sql"))
+                .or_else(|_| previous(database::previous_index_sql()))
+        })
+        .or_else(|_| {
+            let runtime = database::bounded_schema(&database::previous_runtime_sql());
             let legacy = |state: &str| {
                 secrets.unprotect(
                     &scope_with_state(

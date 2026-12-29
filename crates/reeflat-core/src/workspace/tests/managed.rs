@@ -1,5 +1,7 @@
 use super::super::records::{Authority, FRAME, OBJECT_BLOCK, Session};
 use super::replay::uid;
+mod faults;
+mod linear;
 mod pages;
 use super::*;
 #[test]

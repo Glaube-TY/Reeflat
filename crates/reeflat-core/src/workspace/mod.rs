@@ -20,6 +20,7 @@ mod application;
 mod backup;
 pub mod catalog;
 mod database;
+mod file_cache;
 mod local_history;
 mod position;
 mod preferences;
@@ -131,6 +132,11 @@ fn note_revisions(info: &mut Value, bytes: &[u8]) {
     let Ok(source) = std::str::from_utf8(bytes) else {
         return;
     };
+    note_text_revisions(info, source);
+}
+fn note_text_revisions(info: &mut Value, source: &str) {
+    #[cfg(test)]
+    file_cache::measure(|work| work.note_parses += 1);
     let Some(front) = source.trim_start_matches('\u{feff}').strip_prefix("---\n") else {
         return;
     };
@@ -358,6 +364,7 @@ struct AggregatePage {
     table: Arc<Value>,
 }
 pub struct Root {
+    file_cache: Arc<Mutex<file_cache::Pool>>,
     aggregate_pages: Mutex<std::collections::VecDeque<AggregatePage>>,
     record_index: Mutex<()>,
     cursor_key: ring::hmac::Key,

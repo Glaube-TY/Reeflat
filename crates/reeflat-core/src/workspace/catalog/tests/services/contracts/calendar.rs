@@ -239,6 +239,7 @@ fn calendar_source_directory_pages() -> Result<()> {
                     installation,
                     revision: 0,
                     builtin: true,
+                    file_reader: Default::default(),
                     active: AtomicBool::new(true),
                     service: None,
                     registration: Mutex::new(None),

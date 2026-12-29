@@ -154,6 +154,7 @@ fn actor(binding: Arc<Binding>) -> Caller {
         stack: vec![],
         callback: false,
         view: None,
+        file_reader: None,
         dialog_delivery: None,
     }
 }

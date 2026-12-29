@@ -19,12 +19,13 @@ const HASHES: [&str; 4] = [
     "d11fd5480aefcef46f6742427819a4843db0e7f83f4c610068ca0f4a8ea778ec",
     "ab3c30b6f3d88dbb03e8223cf3b762ed22de2fc187fc8246425f1eba6d19005c",
     "3e1c1fde3aa6e6b0c989cc606b622bf4a9c228ae6eb325af7dcd69b2a9f77e6b",
-    "d5613596dc8122dd922d0bdbfa71d7c0d0e43d7d7375131add9972209f3e4df1",
+    "879698a60d1d74dcd6b7d5be4c31446e045ab88d42ece89b2bcfc4200b443584",
 ];
 pub(super) const STATE: &str = "ab3c30b6f3d88dbb03e8223cf3b762ed22de2fc187fc8246425f1eba6d19005c";
 pub(super) const PREVIOUS_STATE: &str =
     "7f05887bb4d2cc278565ee8e88d4b89c7404a53fb46b1493914c9136d60249f0";
 const BOUNDED_STATE: &str = "80b8f4a0adb62cff99883d28de3db23bda4e109c9452cad74ef92a9c03a390df";
+const PREVIOUS_RUNTIME: &str = "d5613596dc8122dd922d0bdbfa71d7c0d0e43d7d7375131add9972209f3e4df1";
 const BOUNDED_RUNTIME: &str = "d7bddc085565951f45314f0624251bf576016b0a0d8aa5f6f0138cf88583697d";
 const HISTORY_START: &str = "CREATE TABLE local_commits (";
 const PREVIOUS_INDEX: &str = "234a7214aea1cd6a5828d132fb5ed40e730730a10a565f59e5b72ebb866dd512";
@@ -356,10 +357,11 @@ fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> R
         (1, true, BOUNDED_STATE) => BOUNDED_STATE,
         _ => STATE,
     };
-    let bounded_runtime = previous && i == 3 && fingerprint == BOUNDED_RUNTIME;
+    let previous_runtime =
+        previous && i == 3 && matches!(fingerprint.as_str(), PREVIOUS_RUNTIME | BOUNDED_RUNTIME);
     require(
         version == 1
-            && (bounded_runtime
+            && (previous_runtime
                 || previous && i == 2 && fingerprint == PREVIOUS_INDEX
                 || fingerprint == if i == 1 { state } else { HASHES[i] }),
         BAD,
@@ -401,7 +403,10 @@ fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> R
             BAD,
         )?;
     }
-    Ok(state != STATE || index_state != STATE || bounded_runtime)
+    if i == 3 {
+        verify_uploads(db, previous_runtime)?;
+    }
+    Ok(state != STATE || index_state != STATE || previous_runtime)
 }
 
 pub(super) fn verify_merge_projection(db: &Connection) -> Result<()> {
@@ -411,6 +416,148 @@ pub(super) fn verify_merge_projection(db: &Connection) -> Result<()> {
 
 pub(super) fn bounded_schema(sql: &str) -> String {
     sql.replace("CHECK(bytes>=0)", "CHECK(bytes BETWEEN 0 AND 67108864)")
+}
+
+fn upload_schema(sql: &str) -> &str {
+    let start = sql
+        .find("CREATE TABLE plugin_file_uploads (")
+        .expect("uploads");
+    let end = sql
+        .find("CREATE TABLE plugin_file_projections (")
+        .expect("projections");
+    &sql[start..end]
+}
+
+pub(super) fn previous_runtime_sql() -> String {
+    let schema = upload_schema(SQL[3]);
+    let (parent, _) = schema
+        .split_once("CREATE TABLE plugin_file_buffers (")
+        .expect("buffers");
+    let previous = parent.replace(
+        "  created_at INTEGER NOT NULL",
+        "  body BLOB NOT NULL CHECK (typeof(body) = 'blob' AND length(body) = received_bytes),\n  created_at INTEGER NOT NULL",
+    );
+    SQL[3].replace(schema, &previous)
+}
+
+pub(super) const UPLOAD_BLOCK: usize = 65536;
+
+fn upload_blocks(total: usize, received: usize) -> Result<impl Iterator<Item = (usize, usize)>> {
+    require(received <= total && total <= 4 << 20, BAD)?;
+    Ok((0..total.div_ceil(UPLOAD_BLOCK).max(1))
+        .map(move |index| (index, (total - index * UPLOAD_BLOCK).min(UPLOAD_BLOCK))))
+}
+
+pub(super) fn allocate_upload(
+    db: &Connection,
+    request: &str,
+    total: usize,
+    bytes: &[u8],
+) -> Result<()> {
+    let mut insert = db.prepare(
+        "INSERT INTO plugin_file_buffers(request_id,block_index,body) VALUES(?1,?2,coalesce(?3,zeroblob(?4)))",
+    )?;
+    let mut chunks = bytes.chunks(UPLOAD_BLOCK);
+    for (index, size) in upload_blocks(total, bytes.len())? {
+        let initial = chunks.next().map(|chunk| {
+            let mut block = vec![0; size];
+            block[..chunk.len()].copy_from_slice(chunk);
+            block
+        });
+        require(
+            insert.execute(params![request, index, initial, size])? == 1,
+            BAD,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn upload_prefix(
+    db: &Connection,
+    request: &str,
+    total: usize,
+    received: usize,
+) -> Result<Vec<u8>> {
+    let blocks = upload_blocks(total, received)?;
+    let mut query = db.prepare(
+        "SELECT block_index,body FROM plugin_file_buffers WHERE request_id=? ORDER BY block_index",
+    )?;
+    let mut rows = query.query([request])?;
+    let mut prefix = Vec::with_capacity(received);
+    for (index, size) in blocks {
+        let row = rows.next()?.ok_or(BAD)?;
+        let rusqlite::types::ValueRef::Blob(body) = row.get_ref(1)? else {
+            return Err(BAD);
+        };
+        require(row.get::<_, usize>(0)? == index && body.len() == size, BAD)?;
+        let count = size.min(received - prefix.len());
+        prefix.extend_from_slice(&body[..count]);
+    }
+    require(rows.next()?.is_none() && prefix.len() == received, BAD)?;
+    Ok(prefix)
+}
+
+fn verify_uploads(db: &Connection, previous: bool) -> Result<()> {
+    require(db.query_row("SELECT count(*)<=4096 AND coalesce(sum(total_bytes),0)<=41943040 FROM plugin_file_uploads", [], |row| row.get(0))?, BAD)?;
+    require(!db.prepare("SELECT 1 FROM plugin_file_uploads GROUP BY installation_id,module_key HAVING count(*)>128")?.exists([])?, BAD)?;
+    let body = if previous { "body" } else { "NULL" };
+    let mut query = db.prepare(&format!(
+        "SELECT request_id,installation_id,file_id,version_id,object_id,module_key,total_bytes,received_bytes,content_hash,{body} FROM plugin_file_uploads"
+    ))?;
+    let mut uploads = query.query([])?;
+    while let Some(row) = uploads.next()? {
+        for column in 0..5 {
+            require(is_id(&row.get::<_, String>(column)?), BAD)?;
+        }
+        let total: usize = row.get(6)?;
+        let received: usize = row.get(7)?;
+        let prefix = if previous {
+            row.get::<_, Vec<u8>>(9)?
+        } else {
+            upload_prefix(db, &row.get::<_, String>(0)?, total, received)?
+        };
+        require(
+            reeflat_contract::schema::plugin_key(&row.get::<_, String>(5)?)
+                && prefix.len() == received
+                && digest(&prefix) == row.get::<_, String>(8)?,
+            BAD,
+        )?;
+    }
+    Ok(())
+}
+
+fn migrate_uploads(db: &Connection) -> Result<()> {
+    let columns = "rowid,request_id,installation_id,module_key,file_id,version_id,object_id,expected_revision,total_bytes,revision,received_bytes,content_hash,file_extension,logical_path,mime,expected_state,created_at";
+    db.execute_batch(&format!(
+        "ALTER TABLE plugin_file_uploads RENAME TO previous_uploads;
+         {}
+         INSERT INTO plugin_file_uploads({columns}) SELECT {columns} FROM previous_uploads;",
+        upload_schema(SQL[3])
+    ))?;
+    {
+        let mut query = db.prepare("SELECT request_id,total_bytes,body FROM previous_uploads")?;
+        let mut previous = query.query([])?;
+        while let Some(row) = previous.next()? {
+            let rusqlite::types::ValueRef::Blob(body) = row.get_ref(2)? else {
+                return Err(BAD);
+            };
+            allocate_upload(db, &row.get::<_, String>(0)?, row.get(1)?, body)?;
+        }
+    }
+    db.execute_batch("DROP TABLE previous_uploads;")?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn create_previous_upload_table(db: &Connection) -> Result<()> {
+    require(
+        !db.prepare("SELECT 1 FROM plugin_file_uploads")?
+            .exists([])?,
+        BAD,
+    )?;
+    db.execute_batch("DROP TABLE plugin_file_buffers; DROP TABLE plugin_file_uploads;")?;
+    db.execute_batch(upload_schema(&previous_runtime_sql()))?;
+    Ok(())
 }
 
 fn replace_attachment_table(db: &Connection, role: usize, sql: &str) -> Result<()> {
@@ -439,6 +586,9 @@ fn replace_attachment_table(db: &Connection, role: usize, sql: &str) -> Result<(
 pub(super) fn create_bounded_table(db: &Connection, role: usize) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys=OFF;BEGIN IMMEDIATE")?;
     replace_attachment_table(db, role, &bounded_schema(SQL[role]))?;
+    if role == 3 {
+        create_previous_upload_table(db)?;
+    }
     db.execute_batch("COMMIT;PRAGMA foreign_keys=ON")?;
     Ok(())
 }
@@ -563,7 +713,10 @@ pub(super) fn upgrade_connections(
     if upgrade_runtime {
         let tx = runtime.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         verify_known(&tx, 3, g)?;
-        replace_attachment_table(&tx, 3, SQL[3])?;
+        if digest(canonical(&shape(&tx)?)?) == BOUNDED_RUNTIME {
+            replace_attachment_table(&tx, 3, SQL[3])?;
+        }
+        migrate_uploads(&tx)?;
         verify(&tx, 3, g)?;
         tx.commit()?;
     }

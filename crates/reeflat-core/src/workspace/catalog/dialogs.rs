@@ -483,6 +483,7 @@ impl Host {
             stack: vec![],
             callback: false,
             view: Some(surface.description.clone()),
+            file_reader: Some(surface.file_reader.clone()),
             dialog_delivery: Some(callback.clone()),
         };
         let provider = actor.binding.key().to_owned();

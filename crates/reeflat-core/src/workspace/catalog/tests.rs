@@ -81,6 +81,7 @@ fn actor(b: &Arc<Binding>) -> Caller {
         binding: b.clone(),
         stack: vec![b.key().into()],
         view: None,
+        file_reader: None,
         dialog_delivery: None,
         callback: false,
     }

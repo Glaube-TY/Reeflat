@@ -43,6 +43,7 @@ pub struct Session<'a> {
     read: bool,
     write: bool,
     authority: &'a dyn Authority,
+    pub(in crate::workspace) file_reader: std::sync::OnceLock<Arc<file_cache::Reader>>,
     grants: Mutex<Map<Pin>>,
     #[cfg(test)]
     pub interrupt: Option<&'static str>,
@@ -70,6 +71,7 @@ impl Root {
             read,
             write,
             authority,
+            file_reader: Default::default(),
             grants: Mutex::new(Map::new()),
             #[cfg(test)]
             interrupt: None,
@@ -316,8 +318,15 @@ fn receipt(
 }
 impl Session<'_> {
     fn check(&self, write: bool) -> Result<()> {
+        if !self.authority.current() {
+            if let Some(reader) = self.file_reader.get() {
+                reader.detach(Some(&self.installation));
+            }
+            return Err(DENY);
+        }
         require(
-            self.authority.current() && if write { self.write } else { self.read },
+            self.file_reader.get().is_none_or(|reader| reader.current())
+                && if write { self.write } else { self.read },
             DENY,
         )
     }
@@ -363,7 +372,7 @@ impl Session<'_> {
         } else {
             self.files(&stores, operation, &request)
         };
-        if write {
+        if write && !matches!(operation, "files.upload.read" | "files.pending") {
             stores.changed()
         }
         self.check(write)

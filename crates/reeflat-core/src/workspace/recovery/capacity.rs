@@ -116,7 +116,7 @@ impl BoundedRoot {
             &path,
             &database::bounded_schema(include_str!("../state.sql")),
             database::previous_index_sql(),
-            &database::bounded_schema(include_str!("../runtime.sql")),
+            &database::bounded_schema(&database::previous_runtime_sql()),
         );
         let seal = secrets.protect(&scope, &encode(&proof)?)?;
         replace(&path.join(CLEAN), &[HEADER, &seal].concat())?;
@@ -273,5 +273,82 @@ fn bounded_unknown_schema_or_forged_identity_leave_originals_intact() -> Result<
         assert_eq!(space.resume().err(), Some(BAD));
         assert_eq!(images()?, before);
     }
+    Ok(())
+}
+
+#[test]
+fn previous_uploads_keep_binary_prefix_and_fail_closed_on_damage() -> Result<()> {
+    let (parent, secrets, root) = create()?;
+    let generation = root.generation();
+    drop(root);
+    let path = parent.path().join("active");
+    let directory = generation.directory(&path);
+    let prefix = b"\0\xffx";
+    let owner = id()?;
+    let connect = || database::connect(&directory, 3, false);
+    {
+        let runtime = connect()?;
+        database::create_previous_upload_table(&runtime)?;
+        for (row, total, bytes) in [(41, 5, prefix.as_slice()), (42, 0, &[][..])] {
+            runtime.execute(
+                "INSERT INTO plugin_file_uploads(rowid,request_id,installation_id,module_key,file_id,version_id,object_id,expected_revision,total_bytes,revision,received_bytes,content_hash,file_extension,body,created_at)
+                 VALUES(?,?,?,'notes',?,?,?,2,?,3,?,?,'md',?,?)",
+                params![row,id()?,owner,id()?,id()?,id()?,total,bytes.len(),digest(bytes),bytes,now()],
+            )?;
+        }
+        database::verify_known(&runtime, 3, &generation)?;
+        runtime.execute(
+            "UPDATE plugin_file_uploads SET content_hash='' WHERE rowid=41",
+            [],
+        )?;
+    }
+    assert_eq!(
+        database::upgrade_history(&directory, &generation).err(),
+        Some(BAD)
+    );
+    connect()?.execute(
+        "UPDATE plugin_file_uploads SET content_hash=? WHERE rowid=41 AND body=?",
+        params![digest(prefix), prefix.as_slice()],
+    )?;
+    let proof = clean(&path, &generation, &read(&path.join("reeflat.json"), 4096)?)?;
+    let scope = scope_with_state(
+        &path,
+        include_str!("../state.sql"),
+        include_str!("../index.sql"),
+        &database::previous_runtime_sql(),
+    );
+    let seal = secrets.protect(&scope, &encode(&proof)?)?;
+    clean_proof(&path, secrets.as_ref(), &seal)?;
+    database::upgrade_history(&directory, &generation)?;
+    let mut runtime = connect()?;
+    database::verify(&runtime, 3, &generation)?;
+    assert_eq!(
+        rows(
+            &runtime,
+            "SELECT u.rowid AS original,revision,received_bytes AS received,hex(body) AS content FROM plugin_file_uploads u JOIN plugin_file_buffers USING(request_id) ORDER BY u.rowid"
+        )?,
+        vec![
+            json!({"original":41,"revision":3,"received":3,"content":"00FF780000"}),
+            json!({"original":42,"revision":3,"received":0,"content":""})
+        ]
+    );
+    for damage in [
+        "DELETE FROM plugin_file_buffers",
+        "UPDATE plugin_file_buffers SET body=zeroblob(5) WHERE length(body)>0",
+        "UPDATE plugin_file_buffers SET body=zeroblob(4) WHERE length(body)>0",
+    ] {
+        let transaction = runtime.transaction()?;
+        transaction.execute(damage, [])?;
+        assert_eq!(
+            database::verify(&transaction, 3, &generation).err(),
+            Some(BAD)
+        );
+    }
+    runtime.execute("DELETE FROM plugin_file_uploads", [])?;
+    assert!(
+        !runtime
+            .prepare("SELECT 1 FROM plugin_file_buffers")?
+            .exists([])?
+    );
     Ok(())
 }

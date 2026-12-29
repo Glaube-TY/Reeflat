@@ -2,6 +2,14 @@ use super::*;
 impl Session<'_> {
     pub(super) fn settle(&self, s: &Stores, c: &Control) -> Result<()> {
         let Some(draft) = self.draft(s, &c.request, false)? else {
+            if let Some(upload) = self.draft(s, &c.request, true)? {
+                require(
+                    upload.control.value() == c.value() && upload.received as u64 == c.size,
+                    UNKNOWN,
+                )?;
+                c.bytes(s)?;
+                return self.cleanup(s, c, false);
+            }
             return Ok(());
         };
         require(
@@ -12,7 +20,7 @@ impl Session<'_> {
             UNKNOWN,
         )?;
         let bytes = c.bytes(s)?;
-        require(bytes == draft.bytes, UNKNOWN)?;
+        require(bytes == draft.verified(s)?, UNKNOWN)?;
         if c.expected_revision == 0 {
             let (phase, raw, hash, size): (String, String, String, usize) = s.db[3].query_row(
                 "SELECT phase, descriptor, descriptor_hash, byte_count FROM plugin_file_projections WHERE module_key=? AND file_id=? AND installation_id=?",
@@ -61,6 +69,11 @@ impl Session<'_> {
         }
         self.checkpoint("ready")?;
         cleanup.commit()?;
+        self.root
+            .file_cache
+            .lock()
+            .unwrap()
+            .forget_upload(&c.request);
         self.flush_retired(s)
     }
     fn flush_retired(&self, s: &Stores) -> Result<()> {
