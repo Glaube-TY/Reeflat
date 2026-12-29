@@ -293,9 +293,12 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_updateControl(
                 if root.gate.drain(&Context::default()).is_err() {
                     return Some("update_drain_timeout".into());
                 }
-                if root.ensure_pre_update(&payload).is_err() {
+                if let Err(error) = root.ensure_pre_update(&payload) {
                     root.gate.release();
-                    return Some("update_snapshot_failed".into());
+                    return Some(match error.0 {
+                        "insufficient_storage" => "insufficient_storage",
+                        _ => "update_snapshot_failed",
+                    }.into());
                 }
                 Some(String::new())
             }

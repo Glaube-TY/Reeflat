@@ -4,7 +4,7 @@ import {requiresNewKey,validWindow} from "./ProviderManager";
 import {externalAgentAvailable} from "./ExternalAgentSettings";
 import {selectAvailableModel} from "../../plugins/assistant/src/ModelPicker";
 import {displayNameValid,installationCode,currentSessionDetail} from "./AccountSettings";
-import {secureAddress,validPort} from "./ServiceSettings";
+import {secureAddress,updateSize,validPort} from "./ServiceSettings";
 import {hostAppearanceStore} from "./native-appearance";
 import {formatLanBytes,readConflictText} from "./SyncSettings";
 import {localTime} from "./SettingsControls";
@@ -80,7 +80,7 @@ test("共享主题写回与本机偏好隔离",async()=>{
  expect(await store.read("windows","reeflat.appearanceMode")).toBe("light");
 });
 
-async function settingsApp(width=1280,initial="",recoverPreferences=false,postUpdate?:{outcome:string;targetVersion:string},language:"en"|"zh"="zh"){
+async function settingsApp(width=1280,initial="",recoverPreferences=false,postUpdate?:{outcome:string;targetVersion:string},language:"en"|"zh"="zh",updater?:{snapshot:()=>object;install?:()=>object}){
  const writes:unknown[]=[],device:unknown[]=[];
  const sample={entityId:"sample",title:"海岸",amount:12,revision:1,deletedAt:0};
  let conflict=true;
@@ -109,7 +109,8 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
   "window.zoom":()=>JSON.stringify({value:100}),
   "network.proxy.read":()=>JSON.stringify("auto"),
   "network.status":()=>initial==="agent"?JSON.stringify({local:{port:1024,url:"http://127.0.0.1:1024"}}):"{}",
-  "update.snapshot":()=>postUpdate?JSON.stringify({ok:true,result:{phase:"current",postUpdate}}):"{}",
+  "update.snapshot":()=>JSON.stringify({ok:true,result:updater?.snapshot()??{phase:"current",postUpdate}}),
+  "update.install":()=>JSON.stringify(updater?.install?.()),
   "application.diagnostics":()=>JSON.stringify({ok:true,result:{version:"2.4.2",edition:"development",system:"system"}}),
   "update.logs":()=>JSON.stringify({ok:true,result:{text:"2026-12-23 verified stable"}}),
   "difference.progress":()=>JSON.stringify(50),
@@ -854,6 +855,57 @@ test("已挂载的设置在异步恢复后显示原待确认偏好",async()=>{
  }finally{app.dispose();}
 });
 
+const updateOffer={
+ edition:"installed",taskId:"download",channel:"stable",
+ preferences:{state:"prefs",channel:"stable",frequency:"manual",skippedVersion:""},
+ offer:{version:"2.4.2",installable:true,size:97870425,notes:"修复启动问题。"}
+};
+test("下载进度使用统一单位，真实进度条在操作与更新说明之间",async()=>{
+ expect(updateSize(0,0)).toBe("0 / 0 KB");
+ expect(updateSize(1,0)).toBe("0 / <0.1 KB");
+ expect(updateSize(4096,1024)).toBe("1.0 / 4.0 KB");
+ const snapshot=()=>({...updateOffer,phase:"downloading",progress:{receivedBytes:61410017,totalBytes:97870425}});
+ const {app}=await settingsApp(1280,"",false,undefined,"zh",{snapshot});
+ try{
+  await app.press("id:settings-tab-about");await app.waitFor("text:58.6 / 93.3 MB");
+  expect(app.shows("text:63%")).toBe(true);
+  const button=app.layout("id:取消下载")!,bar=app.layout("role:progressbar")!,notes=app.layout("text:更新说明")!;
+  expect(bar.height).toBe(7);
+  expect(button.y+button.height<=bar.y&&bar.y+bar.height<=notes.y).toBe(true);
+  expect(app.accessibility("id:取消下载")?.disabled).toBe(false);
+ }finally{app.dispose();}
+});
+test("校验和安装期间禁用操作，取消安装返回时恢复就绪",async()=>{
+ let phase="verifying";
+ const {app}=await settingsApp(1280,"",false,undefined,"zh",{snapshot:()=>({...updateOffer,phase})});
+ try{
+  await app.press("id:settings-tab-about");
+  for(const [next,label] of [["verifying","正在校验…"],["installing","正在安装…"],["handoff","正在安装…"]]){
+   phase=next;
+   await app.waitFor("id:"+label);
+   if(phase==="handoff")await app.waitFor("text:已交给系统安装程序。");
+   expect(app.shows("id:下载")).toBe(false);
+   expect(app.accessibility("id:"+label)?.disabled).toBe(true);
+  }
+  phase="ready";await app.waitFor("id:安装");
+  expect(app.accessibility("id:检查更新")?.disabled).toBe(false);
+ }finally{app.dispose();}
+});
+test("就绪时显示安装权限提示，安装拒绝后保留操作且立即可重试",async()=>{
+ const snapshot=()=>({...updateOffer,phase:"ready",code:"permission"});
+ let attempts=0;
+ const install=()=>++attempts===1?{ok:true,result:{...snapshot(),code:"update_snapshot_failed"}}:{ok:false,code:"update_installer_failed"};
+ const {app}=await settingsApp(1280,"",false,undefined,"zh",{snapshot,install});
+ try{
+  await app.press("id:settings-tab-about");
+  await app.waitFor("text:请在系统设置中允许安装应用，返回后再次点击安装。");
+  await app.press("id:安装");await app.waitFor("text:无法创建或验证更新前快照。请检查存储设备后重试安装。");
+  await app.press("id:安装");await app.waitFor("text:无法打开系统安装器。请检查安装权限后重试。");
+  expect(app.accessibility("id:安装")?.disabled).toBe(false);
+  expect(app.accessibility("id:检查更新")?.disabled).toBe(false);
+  expect(app.shows("id:下载")).toBe(false);
+ }finally{app.dispose();}
+});
 test("更新结果在真实设置页面显示版本、未完成及安全模式，不显示内部状态",async()=>{
  const cases=[
   ["verified","zh","已更新至 2.4.1。"],

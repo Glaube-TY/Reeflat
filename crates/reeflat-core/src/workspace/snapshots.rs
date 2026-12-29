@@ -210,6 +210,9 @@ fn verify_archive(
         generation: g.generation.clone(),
         sha256: recovery::hash_file(archive)?.1,
     };
+    #[cfg(target_os = "android")]
+    let stage = Staging::new(archive.parent().ok_or(UNSAFE)?)?;
+    #[cfg(not(target_os = "android"))]
     let stage = Staging::new(&std::env::temp_dir())?;
     backup::unpack(open_file(archive)?, &stage.path, Some(&record), secrets)?;
     require(record.sha256 == recovery::hash_file(archive)?.1, BAD)?;
@@ -469,6 +472,9 @@ impl Root {
     }
 }
 fn snapshot_budget(root: &Path, size: u64) -> Result<()> {
+    #[cfg(target_os = "android")]
+    let scratch = root;
+    #[cfg(not(target_os = "android"))]
     let scratch = std::env::temp_dir();
     let (a, b) = (available(root)?, available(&scratch)?);
     let required = size

@@ -361,8 +361,13 @@ impl Archive<'_> {
         let result = verify(&archive, m)?;
         pin.verify()?;
         require(stamp()? == original, CHANGED)?;
-        fs::hard_link(&archive, output)?;
-        fs::remove_file(archive)?;
+        #[cfg(target_os = "android")]
+        move_private(&archive, output)?;
+        #[cfg(not(target_os = "android"))]
+        {
+            fs::hard_link(&archive, output)?;
+            fs::remove_file(archive)?;
+        }
         pin.sync()?;
         Ok(result)
     }

@@ -377,6 +377,7 @@ public final class MainActivity extends Activity {
     String startInstaller(String channel, String version, boolean preflight) throws Exception {
         Activity activity = this;
         Intent intent = updates.installation(activity, channel, version);
+        if (intent == null) return "update_installer_unavailable";
         boolean permission = android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES.equals(intent.getAction());
         if (preflight && !permission) return "";
         var current = lease;
@@ -410,10 +411,10 @@ public final class MainActivity extends Activity {
             start.get();
             return result;
         } catch (Exception failure) {
-            if (permission) throw failure;
+            if (permission) return "update_installer_failed";
             if (!restoreHost()) return "update_shutdown_failed";
             updates.readBoot();
-            return "update_unavailable";
+            return "update_installer_failed";
         }
     }
 

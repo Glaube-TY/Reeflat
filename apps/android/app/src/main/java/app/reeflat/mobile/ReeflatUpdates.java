@@ -3,6 +3,7 @@ package app.reeflat.mobile;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -118,7 +119,13 @@ final class ReeflatUpdates {
 
     synchronized JSONObject snapshot() throws Exception {
         if (state == null) publish("idle", preferences("read", new JSONObject()), null);
-        return state;
+        JSONObject current = state;
+        if ("permission".equals(current.optString("code")) && context.getPackageManager().canRequestPackageInstalls()) {
+            JSONObject ready = new JSONObject(current.toString());
+            ready.remove("code");
+            return ready;
+        }
+        return current;
     }
 
     private boolean locked() {
@@ -284,7 +291,7 @@ final class ReeflatUpdates {
                     if (preflight) return publish(phase, prefs, code);
                 } catch (Exception failure) {
                     phase = verified == null ? "failed" : "ready";
-                    code = verified == null ? "update_download_failed" : "update_unavailable";
+                    code = verified == null ? "update_download_failed" : "update_installer_failed";
                     if (preflight) return publish(phase, prefs, code);
                 }
             } else throw new IOException();
@@ -345,9 +352,33 @@ final class ReeflatUpdates {
         }
         Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".updates", verified);
         Intent installer = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, APK_TYPE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        ResolveInfo target = activity.getPackageManager().resolveActivity(installer, PackageManager.MATCH_SYSTEM_ONLY | PackageManager.MATCH_DEFAULT_ONLY);
-        if (target == null) throw new IOException();
-        return installer.setClassName(target.activityInfo.packageName, target.activityInfo.name);
+        PackageManager packages = activity.getPackageManager();
+        ResolveInfo preferred = packages.resolveActivity(installer, PackageManager.MATCH_SYSTEM_ONLY | PackageManager.MATCH_DEFAULT_ONLY);
+        var candidates = new HashSet<Installer>();
+        for (ResolveInfo match : packages.queryIntentActivities(installer, PackageManager.MATCH_SYSTEM_ONLY)) {
+            var info = match.activityInfo;
+            if (info == null || info.applicationInfo == null || !info.exported || !info.enabled || !info.applicationInfo.enabled) continue;
+            Installer candidate = new Installer(info.packageName, info.name);
+            if (candidate.trusted(info.applicationInfo.flags, packages.checkPermission(android.Manifest.permission.INSTALL_PACKAGES, info.packageName))) {
+                candidates.add(candidate);
+            }
+        }
+        Installer target = Installer.choose(candidates, preferred == null || preferred.activityInfo == null ? null
+            : new Installer(preferred.activityInfo.packageName, preferred.activityInfo.name));
+        return target == null ? null : installer.setClassName(target.packageName(), target.activityName());
+    }
+
+    record Installer(String packageName, String activityName) {
+        boolean trusted(int flags, int permission) {
+            return (flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+                && permission == PackageManager.PERMISSION_GRANTED && !"android".equals(packageName)
+                && !activityName.endsWith("ResolverActivity") && !activityName.endsWith("ChooserActivity");
+        }
+
+        static Installer choose(Set<Installer> trusted, Installer preferred) {
+            if (preferred != null && trusted.contains(preferred)) return preferred;
+            return trusted.size() == 1 ? trusted.iterator().next() : null;
+        }
     }
 
     private void validatePackage(Context context, File apk) throws Exception {

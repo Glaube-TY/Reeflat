@@ -1,5 +1,7 @@
 package app.reeflat.mobile;
 import org.junit.Test;
+import app.reeflat.mobile.ReeflatUpdates.Installer;
+import java.util.Set;
 import static org.junit.Assert.*;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -65,6 +67,40 @@ public class HostTest {
   first.retire();
   assertEquals(1,next.ready.get(5,TimeUnit.SECONDS).intValue());
   next.retire();
+ }
+ @Test public void onlyTrustedConcreteSystemInstallersCanReceiveTheApk() {
+  int system=android.content.pm.ApplicationInfo.FLAG_SYSTEM;
+  int granted=android.content.pm.PackageManager.PERMISSION_GRANTED;
+  var resolver=new Installer("android","com.android.internal.app.ResolverActivity");
+  var installer=new Installer("com.miui.packageinstaller","com.miui.packageInstaller.InstallStart");
+  var alternative=new Installer("com.android.packageinstaller",".InstallStart");
+  assertFalse(resolver.trusted(system,granted));
+  assertFalse(new Installer("system",".ResolverActivity").trusted(system,granted));
+  assertFalse(new Installer("system",".ChooserActivity").trusted(system,granted));
+  assertFalse(installer.trusted(0,granted));
+  assertFalse(installer.trusted(system,android.content.pm.PackageManager.PERMISSION_DENIED));
+  assertTrue(installer.trusted(system,granted));
+  assertNull(Installer.choose(Set.of(),resolver));
+  assertEquals(installer,Installer.choose(Set.of(installer),resolver));
+  assertEquals(installer,Installer.choose(Set.of(installer),null));
+  assertNull(Installer.choose(Set.of(installer,alternative),resolver));
+  assertEquals(alternative,Installer.choose(Set.of(installer,alternative),alternative));
+ }
+ @Test public void returningFromPermissionAndCancellingInstallerAllowRetry() throws Exception {
+  AtomicInteger active=new AtomicInteger();
+  ReeflatHostCoordinator<Integer> hosts=new ReeflatHostCoordinator<>((elapsed,phase)->{});
+  for(int attempt=0;attempt<2;attempt++){
+   var lease=hosts.acquire(active::incrementAndGet,ignored->active.decrementAndGet());
+   assertEquals(1,lease.ready.get(5,TimeUnit.SECONDS).intValue());
+   if(attempt==0){
+    assertEquals("permission",lease.prepareInstallation(true,()->"unexpected",()->fail(),()->fail()));
+    assertFalse(hosts.paused());
+    assertEquals(1,active.get());
+   }
+   assertEquals("",lease.prepareInstallation(false,()->"",()->fail(),()->assertEquals(1,active.get())));
+   assertEquals(0,active.get());
+   assertTrue(hosts.resumeAfterUpdate(true));
+  }
  }
  @Test public void updateGateReleasesOnFailureAndRequiresSameEdition() throws Exception {
   AtomicInteger open=new AtomicInteger();

@@ -1,9 +1,8 @@
 import build from "./nsh.json";
-import {View,Text,signal,effect,cleanup,type ViewRef} from "nsh";
+import {View,Text,signal,effect,cleanup,lifecycle,type ViewRef} from "nsh";
 import {postUpdateText} from "./feedback-copy";
 import {controlHeight} from "./AgentControls";
 import {ExternalAgentSettings} from "./ExternalAgentSettings";
-import {Progress} from "nsh/base";
 import emojiLicense from "./generated-emoji/license.json";
 import {Button,Icon,ring,confirmAction,run} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
@@ -118,8 +117,13 @@ type Preferences={state:string;frequency:string;channel:string;skippedVersion:st
 type UpdateNotice={outcome:string;targetVersion:string;fromVersion?:string};
 let dismissedUpdateNotice="";
 const noticeIdentity=(notice:UpdateNotice)=>JSON.stringify([notice.fromVersion??"",notice.targetVersion,notice.outcome]);
-type Update={phase:string;edition:string;channel:string;taskId:string;preferences:Preferences;snapshotProtection?:string;code?:string;diagnostic?:{stage?:string};offer?:{version:string;notes:string;installable:boolean};progress?:{receivedBytes:number;totalBytes:number};postUpdate?:UpdateNotice};
+type Update={phase:string;edition:string;channel:string;taskId:string;preferences:Preferences;snapshotProtection?:string;code?:string;diagnostic?:{stage?:string};offer?:{version:string;notes:string;installable:boolean;size?:number};progress?:{receivedBytes:number;totalBytes:number};postUpdate?:UpdateNotice};
 type Info={version:string;arch:string;system:string;licenses:[string,string][]};
+export function updateSize(total:number,received?:number){
+ const scale=total>=1048576?1048576:1024;
+ const format=(bytes:number)=>bytes<=0?"0":bytes<scale/10?"<0.1":(bytes/scale).toFixed(1);
+ return (received===undefined?"":format(Math.min(received,total))+" / ")+format(total)+(scale===1024?" KB":" MB");
+}
 async function request<T>(channel:string,input:object={}){
  const reply=await native<Reply<T>>(channel,input);
  if(!reply.ok)throw Error(reply.code);
@@ -127,25 +131,54 @@ async function request<T>(channel:string,input:object={}){
 }
 export function About(props:Page){
  const scope=props.scope;
- const t=message(scope),zh=()=>scope.locale()==="zh",info=signal<Info|null>(null),update=signal<Update|null>(null),busy=signal(false);
+ const t=message(scope),zh=()=>scope.locale()==="zh",info=signal<Info|null>(null),update=signal<Update|null>(null);
+ const pending=signal(""),issue=signal(""),cancelling=signal(false);
  const desktop=scope.seed.desktop||scope.seed.android;
  const frequencies=["startup","daily","weekly","manual"];
  const result=(value:Update)=>{update.set(value.postUpdate&&noticeIdentity(value.postUpdate)===dismissedUpdateNotice?{...value,postUpdate:undefined}:value);scope.update(value.phase==="available"||value.phase==="ready");};
- const refresh=async()=>result(await request<Update>("update.snapshot"));
+ const phase=()=>pending()==="install"?"installing":pending()==="check"?"checking":update()?.phase??"";
+ const working=()=>["checking","downloading","verifying","installing","handoff"].includes(phase());
+ const busy=()=>!!pending()||cancelling()||working()&&!issue()||phase()==="restart_required";
+ let revision=0,reading=false;
+ async function refresh(){
+  if(reading)return;
+  const started=revision;
+  reading=true;
+  try{
+   const value=await request<Update>("update.snapshot");
+   if(started===revision){result(value);issue.set("");}
+  }catch{if(started===revision&&!pending())issue.set("update_unavailable");}
+  finally{reading=false;}
+ }
  if(desktop){
   void native<Info>("application.info").then(info.set).catch(()=>{});
   effect(()=>{
-   if(scope.active()!=="about")return;
-   void refresh().catch(()=>{});
-   const timer=setInterval(()=>{if(busy()||update()?.phase==="downloading")void refresh().catch(()=>{});},350);
+   if(scope.active()!=="about"||scope.seed.android&&lifecycle()!=="active")return;
+   void refresh();
+  });
+  effect(()=>{
+   if(scope.active()!=="about"||!pending()&&(!working()||issue()))return;
+   const timer=setInterval(refresh,350);
    cleanup(()=>clearInterval(timer));
   });
  }
  async function action(name:string,input:object={}){
-  if(busy()&&name!=="cancel")return;
-  busy.set(true);
-  try{result(await request<Update>("update."+name,input));}
-  finally{busy.set(false);}
+  const cancel=name==="cancel";
+  if(cancel?cancelling()||phase()!=="downloading":busy())return;
+  const previous=update();
+  revision++;
+  issue.set("");
+  if(cancel)cancelling.set(true);else pending.set(name);
+  try{
+   const reply=await request<Update>("update."+name,input);
+   if(!cancel||phase()==="downloading")result(reply);
+  }catch(error){
+   if(!cancel&&previous)result(previous);
+   if(!cancel||phase()==="downloading")issue.set((error instanceof Error?error.message:String(error))||"update_unavailable");
+  }finally{
+   revision++;
+   if(cancel)cancelling.set(false);else pending.set("");
+  }
  }
  function dismissNotice(){
   const current=update();if(!current?.postUpdate)return;
@@ -158,8 +191,54 @@ export function About(props:Page){
  };
  const switchChannel=(index:number)=>index?confirmAction(scope.locale(),zh()?"预览版本可能不稳定。":"Preview builds may be unstable.",zh()?"切换到预览版":"Switch to preview",()=>configure({channel:"preview",skippedVersion:""})):configure({channel:"stable",skippedVersion:""});
  const offer=()=>update()?.offer;
- const downloading=()=>update()?.phase==="downloading";
- const ready=()=>update()?.phase==="ready";
+ const downloading=()=>phase()==="downloading";
+ const ready=()=>phase()==="ready";
+ const installing=()=>phase()==="installing"||phase()==="handoff";
+ const transferLabel=()=>{
+  if(downloading())return t("settings.cancelDownload");
+  if(phase()==="verifying")return zh()?"正在校验…":"Verifying…";
+  if(installing())return zh()?"正在安装…":"Installing…";
+  if(ready())return zh()?"安装":"Install";
+  return zh()?"下载":"Download";
+ };
+ const status=()=>{
+  switch(phase()){
+   case "checking":return t("settings.updateChecking");
+   case "downloading":return (zh()?"正在下载 ":"Downloading ")+(offer()?.version??"");
+   case "verifying":return t("settings.updateVerifying");
+   case "ready":return t("settings.updateReady");
+   case "installing":return zh()?"正在打开系统安装器…":"Opening the system installer…";
+   case "handoff":return t("settings.updateHandoff");
+   case "cancelled":return t("settings.updateCancelled");
+   case "current":return zh()?"已是最新版本":"Up to date";
+   case "ahead":return zh()?"当前版本较新，等待稳定版追平。":"Your version is newer. Waiting for the stable channel to catch up.";
+   default:return "";
+  }
+ };
+ const failure=()=>{
+  if(phase()==="restart_required")return t("settings.updateRestartRequired");
+  const code=issue()||(!pending()&&update()?.code);
+  if(!code&&phase()!=="unavailable"&&phase()!=="failed"||code==="cancelled")return "";
+  switch(code){
+   case "permission":return zh()?"请在系统设置中允许安装应用，返回后再次点击安装。":"Allow installs from this source in Settings, then return and select Install.";
+   case "update_installer_unavailable":return zh()?"找不到可信的系统安装器。请检查系统安装服务后重试。":"No trusted system installer found. Check that the system installer is enabled and try again.";
+   case "update_installer_failed":return zh()?"无法打开系统安装器。请检查安装权限后重试。":"Could not open the system installer. Check install permissions and try again.";
+   case "update_download_failed":return t("settings.updateDownloadFailed");
+   case "update_drain_timeout":return t("settings.updateDrainTimeout");
+   case "update_snapshot_failed":return t("settings.updateSnapshotFailed");
+   case "update_shutdown_failed":return t("settings.updateRestartRequired");
+   case "update_drafts_pending":return t("settings.updateDraftsPending");
+   case "insufficient_storage":return t("settings.updateStorage");
+   case "upgrade_required":return t("settings.updateUpgradeRequired");
+   case "busy":return zh()?"仍有操作进行中。请稍后重试。":"Another operation is in progress. Try again shortly.";
+   default:return phase()==="failed"?t("settings.updateDownloadFailed"):zh()?"暂时无法检查或安装更新。请重新检查更新。":"Update unavailable. Check for updates again.";
+  }
+ };
+ const total=()=>update()?.progress?.totalBytes||offer()?.size||0;
+ const received=()=>downloading()?update()?.progress?.receivedBytes??0:total();
+ const fraction=()=>Math.min(1,Math.max(0,received()/Math.max(1,total())));
+ const percent=()=>fraction()===1?100:Math.min(99,Math.round(fraction()*100));
+ const progress=()=>total()>0&&(downloading()||ready()||phase()==="verifying"||installing());
  let licensesButton:ViewRef,diagnosticsButton:ViewRef;
  async function licenses(){
 let rows=info()?.licenses;
@@ -197,18 +276,33 @@ return [[t("settings.diagnosticPlatform"),"NAS Docker"],[t("settings.softwareVer
    <SettingSelect stacked title={t("settings.updateChannel")} locale={scope.locale()} selected={Number(prefs()?.channel==="preview")} options={zh()?["稳定版","预览版"]:["Stable","Preview"]} change={switchChannel} disabled={busy()}/>
    </View>
    {!scope.seed.android&&update()?.edition!=="installed"&&<Label small text={t(update()?.edition==="portable"?"settings.updatePortable":"settings.updateDevelopment")}/>}
-   <View class="flex-row items-center" style={{gap:8}}>
-    <Button variant="primary" height={44} label={t("settings.checkUpdates")} disabled={busy()} press={()=>action("check")}/>
-    {!!offer()&&<><Label text={offer()!.version}/><Button disabled={busy()} variant="text" label={t(prefs()?.skippedVersion===offer()?.version?"settings.updateUnskip":"settings.updateSkip")} press={()=>configure({skippedVersion:prefs()?.skippedVersion===offer()?.version?"":offer()!.version})}/></>}
-    {offer()?.installable&&<Button label={downloading()?t("settings.cancelDownload"):ready()?(zh()?"安装":"Install"):(zh()?"下载":"Download")} press={()=>action(downloading()?"cancel":ready()?"install":"download",{channel:update()?.channel,taskId:update()?.taskId,version:offer()?.version})}/>}
-   </View>
-   {["unavailable","failed"].includes(update()?.phase??"")&&<Label danger text={zh()?"无法检查更新":"Update unavailable"}/>}
-   {update()?.phase==="current"&&<Label text={zh()?"已是最新版本":"Up to date"}/>}
-   {update()?.phase==="ahead"&&<Label text={zh()?"当前版本较新，等待稳定版追平。":"Your version is newer. Waiting for the stable channel to catch up."}/>}
-   {!!protection()&&<Label small text={protection()}/>}
-   {!!offer()?.notes&&<Label small text={offer()!.notes}/>}
-   {!!update()?.progress&&<><Progress value={update()!.progress!.receivedBytes/Math.max(1,update()!.progress!.totalBytes)}/><Label small text={update()!.progress!.receivedBytes+" / "+update()!.progress!.totalBytes+" B"}/></>}
+   {!!offer()&&<View class="flex-row flex-wrap items-center justify-between" style={{gap:8}}>
+    <Label medium text={t("settings.updateAvailable")+" "+offer()!.version}/>
+    <Button disabled={busy()} variant="text" label={t(prefs()?.skippedVersion===offer()?.version?"settings.updateUnskip":"settings.updateSkip")} press={()=>configure({skippedVersion:prefs()?.skippedVersion===offer()?.version?"":offer()!.version})}/>
+   </View>}
   </>}
+  {desktop&&(!!prefs()||!!issue())&&<View class="flex-row flex-wrap items-center" style={{gap:8}}>
+   <Button variant={offer()?.installable?undefined:"primary"} height={44} label={t("settings.checkUpdates")} disabled={busy()} press={()=>action("check")}/>
+   {offer()?.installable&&phase()!=="restart_required"&&<Button variant={downloading()?undefined:"primary"} height={44} disabled={downloading()?cancelling():busy()} label={transferLabel()} press={()=>action(downloading()?"cancel":ready()?"install":"download",{channel:update()?.channel,taskId:update()?.taskId,version:offer()?.version})}/>}
+  </View>}
+  {!!failure()&&<View role="alert" accessibilityLiveRegion="polite"><Label danger text={failure()}/></View>}
+  {!failure()&&!!status()&&<View style={{gap:8}}>
+   <View class="flex-row flex-wrap items-center justify-between" style={{gap:6}}>
+    <Label medium text={status()}/>
+    {progress()&&<View class="flex-row items-center" style={{gap:10}}>
+     <Label small color={theme()["text-secondary"]} text={updateSize(total(),downloading()?received():undefined)}/>
+     {downloading()&&<Label bold color={theme().accent} text={percent()+"%"}/>}
+    </View>}
+   </View>
+   {progress()&&<View role="progressbar" accessibilityLabel={status()} accessibilityValue={{min:0,max:100,now:percent()}} style={{height:7,borderRadius:4,backgroundColor:theme().border,overflow:"hidden"}}>
+    <View style={{width:`${fraction()*100}%`,height:7,borderRadius:4,backgroundColor:theme()["primary-bg"]}}/>
+   </View>}
+  </View>}
+  {!!protection()&&<Label small text={protection()}/>}
+  {!!offer()?.notes&&<View style={{gap:6,padding:14,borderRadius:10,backgroundColor:theme()["surface-soft"]}}>
+   <Label medium text={t("settings.updateNotes")}/>
+   <Label small color={theme()["text-secondary"]} text={offer()!.notes}/>
+  </View>}
    {!desktop&&<Label small text={t("settings.updateNAS")}/>}
   {heading(t("settings.aboutResources"))}
   <View>
