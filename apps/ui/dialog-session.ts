@@ -3,7 +3,7 @@ export type DialogCall=(action:string,input?:Record<string,unknown>)=>Promise<{o
 export type Names={en:string;zh:string};
 export interface DialogReminder {enabledBy:string;provider:string;notificationId:string;registered:boolean}
 export interface Prompt {kind:'alert'|'confirm'|'form'|'editor'|'markdown';title:Names;message?:Names;documentTitle?:string;editorProfile?:MarkdownEditorProfile;editorOptions?:MarkdownEditorOptions;fields?:{key:string;kind:string;label:Names;initial?:string|boolean;reminder?:DialogReminder;editorProfile?:MarkdownEditorProfile;editorOptions?:MarkdownEditorOptions;choices?:{key:string;label:Names}[]}[]}
-export interface Metadata {requestId:string;revision:number;phase:string;prompt:Prompt;readOnly:boolean;textBytes:number;valuesBytes:number;completed:boolean;code?:string}
+export interface Metadata {requestId:string;revision:number;phase:string;prompt:Prompt;readOnly:boolean;textBytes:number;textEncoding?:"utf16le";valuesBytes:number;completed:boolean;code?:string}
 export type Inputs={text:string;values:Record<string,string|boolean>};
 const encode=(value:unknown)=>{const bytes=new TextEncoder().encode(JSON.stringify(value));let text='';for(const byte of bytes)text+=String.fromCharCode(byte);return btoa(text);};
 export class DialogError extends Error {constructor(public code:string){super(code);}}
@@ -19,15 +19,24 @@ export class DialogSession {
   if(metadata.completed)throw new DialogError(metadata.code||'conflict');
   async function read(part:'text'|'values',length:number){
    if(!length)return part==='text'?'':{};
-   if(!Number.isSafeInteger(length)||length<0||length>8*1024*1024)throw new DialogError('invalid_response');
-   const bytes=new Uint8Array(length);let offset=0;
+   if(!Number.isSafeInteger(length)||length<0||part==="values"&&length>65536)throw new DialogError('invalid_response');
+   const fields=part==="values"?new Uint8Array(length):null;
+   if(!fields&&(metadata.textEncoding!=="utf16le"||length%2))throw new DialogError("invalid_response");
+   const pieces:string[]=[];
+   let offset=0;
    while(offset<length){
     const reply=await DialogSession.invoke(call,'read',{part,offset,revision:metadata.revision}) as {offset:number;totalBytes:number;contentBase64:string};
     const chunk=Uint8Array.from(atob(reply.contentBase64),letter=>letter.charCodeAt(0));
     if(reply.offset!==offset||reply.totalBytes!==length||!chunk.length||chunk.length>49152||offset+chunk.length>length)throw new DialogError('invalid_response');
-    bytes.set(chunk,offset);offset+=chunk.length;
+    if(fields)fields.set(chunk,offset);
+    else{
+     if(chunk.length%2)throw new DialogError("invalid_response");
+     const units=new Uint16Array(chunk.buffer);
+     for(let i=0;i<units.length;i+=4096)pieces.push(String.fromCharCode(...units.subarray(i,i+4096)));
+    }
+    offset+=chunk.length;
    }
-   return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+   return fields?JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(fields)):pieces.join("");
   }
   const text=await read('text',metadata.textBytes),values=await read('values',metadata.valuesBytes);
   return new DialogSession(call,metadata,{text,values});

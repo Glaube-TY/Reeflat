@@ -153,7 +153,13 @@ impl Prompt {
             shape(source, "fileId revision", "offset")
                 && source["fileId"].as_str().is_some_and(is_id)
                 && within(&source["revision"], 1, 9007199254740990)
-                && optional(source, "offset", |n| within(n, 0, 1048576))
+                && optional(source, "offset", |n| {
+                    within(n, 0, 9007199254740991)
+                        || n.as_str().is_some_and(|s| {
+                            s.parse::<i64>()
+                                .is_ok_and(|value| value >= 0 && value.to_string() == s)
+                        })
+                })
         }) {
             return None;
         }

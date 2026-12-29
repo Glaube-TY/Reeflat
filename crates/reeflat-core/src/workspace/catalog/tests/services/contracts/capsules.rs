@@ -1,6 +1,134 @@
 use super::*;
 
 #[test]
+fn capsule_stream_pages_and_archive() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        let view = mobile_view(api, "capsules");
+        let send = |key: &str, input| view_call(api, &view, &format!("capsules/{key}"), input);
+        let frame = "\"潮汐🌊\\\n".repeat(340);
+        let body = frame.repeat(9);
+        let stage = |owner: &str| -> Result<String> {
+            let file = id()?;
+            let request = id()?;
+            let mut state = send(
+                "text-frame",
+                json!({"owner":owner,"fileId":file,"requestId":request,"totalBytes":body.len().to_string()}),
+            )?;
+            for _ in 0..9 {
+                state = send(
+                    "text-frame",
+                    json!({"owner":owner,"fileId":file,"requestId":request,"revision":state["revision"],"offset":state["receivedBytes"],"text":frame}),
+                )?;
+            }
+            assert_eq!(state["ready"], true);
+            send(
+                "text-frame",
+                json!({"owner":owner,"fileId":file,"requestId":request,"revision":state["revision"]}),
+            )?;
+            Ok(file)
+        };
+        let pages = |owner: &str, kind: &str, entries: &[Value]| -> Result<Value> {
+            let mut next = Value::Null;
+            for chunk in entries.rchunks(4) {
+                let mut input = json!({"owner":owner,"kind":kind,"items":chunk});
+                if next.is_string() {
+                    input["next"] = next;
+                }
+                next = send("material-page", input)?;
+            }
+            Ok(next)
+        };
+        let mut assets = vec![];
+        for n in 0..9 {
+            let asset = id()?;
+            let request = id()?;
+            let content = format!("Tide {n}");
+            let hash = digest(&content);
+            let start = send(
+                "asset-begin",
+                json!({"assetId":asset,"metadataId":id()?,"requestId":request,"metadataRequestId":id()?,"hash":hash,"name":format!("附件{n}.txt"),"extension":"txt","totalBytes":content.len()}),
+            )?;
+            let appended = send(
+                "asset-append",
+                json!({"assetId":asset,"requestId":request,"revision":start["progress"]["revision"],"offset":0,"contentBase64":STANDARD.encode(content),"hash":hash}),
+            )?;
+            send(
+                "asset-commit",
+                json!({"assetId":asset,"hash":hash,"requestId":request,"revision":appended["revision"]}),
+            )?;
+            assets.push(json!(asset));
+        }
+        let card = id()?;
+        let input = json!({"capsuleId":card,"requestId":id()?,"materialId":id()?,"body":"","bodyId":stage(&card)?,"source":"Field","sourceUrl":"","assetIds":[],"pageId":pages(&card,"assets",&assets)?});
+        for _ in 0..2 {
+            assert_eq!(send("capture", input.clone())?["status"], "confirmed");
+        }
+        let mut read = send("read", json!({"capsuleId":card}))?;
+        assert_eq!(read["attachmentCount"], 9);
+        let mut next = read["pageId"].clone();
+        let mut linked = vec![];
+        while next.is_string() {
+            let page = send(
+                "material-read",
+                json!({"owner":card,"kind":"assets","pageId":next}),
+            )?;
+            linked.extend(array(&page, "items").iter().map(|v| v["assetId"].clone()));
+            next = page["next"].clone();
+        }
+        assert_eq!(linked, assets);
+        let mut original = string(&read, "body").to_owned();
+        while !read["nextOffset"].is_null() {
+            read = send(
+                "read",
+                json!({"capsuleId":card,"offset":read["nextOffset"]}),
+            )?;
+            original.push_str(string(&read, "body"));
+        }
+        assert_eq!(original, body);
+        let mut items = vec![json!({"capsuleId":card,"revision":1})];
+        for _ in 0..11 {
+            items.push(json!({"capsuleId":capture(host,json!([]))?,"revision":1}));
+        }
+        let review = id()?;
+        let input = json!({"reviewId":review,"mode":"new","title":"Tidal","body":"","bodyId":stage(&review)?,"items":[],"pageId":pages(&review,"items",&items)?});
+        let mut result = send("archive", input.clone())?;
+        let mut turns = 1;
+        while result["continuation"].is_string() {
+            assert!(turns < 30, "{result}");
+            result = send("review-reconcile", json!({"reviewId":review}))?;
+            turns += 1;
+        }
+        assert_eq!(result["status"], "archived", "{result}");
+        let note = &result["noteId"];
+        assert_eq!(send("archive", input)?["noteId"], *note);
+        for item in &items {
+            let card = send("read", json!({"capsuleId":item["capsuleId"]}))?;
+            assert!(card["archivedAt"].is_string());
+            assert_eq!(card["noteId"], *note);
+        }
+        let mut bytes = vec![];
+        loop {
+            let chunk = view_call(
+                api,
+                &notes,
+                "notes/read-chunk",
+                json!({"fileId":note,"offset":bytes.len()}),
+            )?;
+            bytes.extend(STANDARD.decode(string(&chunk, "contentBase64")).unwrap());
+            if chunk["nextOffset"].is_null() {
+                break;
+            }
+        }
+        assert!(bytes.ends_with(body.as_bytes()));
+        eprintln!(
+            "CAPSULE_STREAM {}",
+            json!({"bodyBytes":body.len(),"attachments":linked.len(),"cards":items.len(),"archiveTurns":turns,"noteSuffixExact":true})
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn capsule_links_are_read_only() -> Result<()> {
     let platform = Arc::new(AttachmentViewer(AtomicU64::new(0)));
     with_platform(Some(platform.clone()), |host, api, _, _| {

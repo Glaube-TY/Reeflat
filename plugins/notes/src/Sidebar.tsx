@@ -16,6 +16,7 @@ const tabs=["documents","outline","tags"] as const;
 type Tab=typeof tabs[number];
 type Controls={showTag:(tag:string)=>void;reveal:()=>void};
 export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch:boolean;single:boolean;version:string;disabled:boolean;visible:boolean;
+ importing:boolean;importError:string;importNote:()=>Promise<void>;imported:boolean;openImported:()=>void;
  bind:(controls:Controls)=>void;outline:()=>JSX.Element;query:(value:string)=>void;fold:(collapse:boolean)=>void;create:()=>void;addTag:()=>void;
  back:()=>void;select:(row:NoteRow)=>void;first:(row:NoteRow)=>void;menu:(row:NoteRow,point:Point,origin:ViewRef)=>void}){
  const focusedSearch=signal(false);
@@ -198,6 +199,11 @@ export function NotesSidebar(p:{api:NotesClient;id:string;locale:"zh"|"en";touch
   {failed()&&<Button variant="text" label={t("cannotRevealTheCurrentNote")} press={reveal}/>}
   {tab()==="outline"?<Scroll class="flex-1">{p.outline()}</Scroll>:entries().length?<VirtualList rows={entries()} render={render} identify={item=>item.key} bind={move=>scroll=move} onEnd={()=>{const key=entries().at(-1)?.branch;if(key!==undefined&&!branches.get(key)?.error)void load(key,true);}}/>:
    <View class="flex-1">{(tab()==="tags"||!!query())&&<Text style={{fontSize:13,color:theme()["text-muted"]}}>{t(tab()==="tags"?query()?"noMatchingTags":"noTagsYet":"noMatchingNotes")}</Text>}</View>}
+  {tab()==="documents"&&<>
+   {!!p.importError&&<Text role="alert" style={{fontSize:13,color:theme().danger}}>{p.importError}</Text>}
+   {p.imported&&<Button variant="text" label={t("openImportedNote")} height={size()} press={p.openImported}/>}
+   <Button variant="text" icon="reeflat-folder-open" label={t(p.importing?"importingNote":"importNote")} height={size()} disabled={p.disabled||p.importing} press={p.importNote}/>
+  </>}
   {!p.single&&<View class="flex-row items-center" style={{borderTopWidth:1,borderColor:theme()["border-soft"],paddingTop:8,gap:4}}>
    {tabs.map((page,i)=><Button variant="icon" label={t(["noteTree","outline","tags"][i])} icon={page==="documents"?"reeflat-note-tree":page==="outline"?"reeflat-outline":"reeflat-tag"} selected={page===tab()} height={size()} press={()=>switchTo(page)}/>)}
    <View class="flex-1"/>{settingsButton()}

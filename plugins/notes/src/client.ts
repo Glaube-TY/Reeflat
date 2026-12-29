@@ -7,6 +7,8 @@ import {WriteAttemptError} from '../../../sdk/plugin/sync.js';
 import {isDocumentIcon} from '../../../sdk/plugin/document-icon.js';
 import {noteNameError,type NoteNameError} from './paths.ts';
 import {createAssetClient,type AssetRuntime} from './assets.ts';
+import type {StagedDocument} from '../../../apps/ui/view-resources';
+import {frameOffset,textBytes,textFrames} from '../../../apps/ui/text-frames';
 export class NoteTitleError extends Error {constructor(readonly reason:NoteNameError){super(reason);this.name='NoteTitleError';}}
 export function titleErrorText(reason:NoteNameError,zh:boolean):string {
  const messages={empty:"notes.enterANoteName",invalid:"notes.theNoteNameContainsAForbiddenCharacterOr",reserved:"notes.thisNameIsReservedChooseAnotherName",long:"notes.theNoteNameIsTooLong",duplicate:"notes.aNoteOrFolderWithThisNameAlready",path:"notes.theNotePathIsTooLongShortenThe"} as const;
@@ -41,7 +43,6 @@ const announced=new Set<string>();
 function announce(value:FileWriteOutcome){if(value.status!=='committed'||announced.has(value.requestId))return;announced.add(value.requestId);if(announced.size>1024)announced.delete(announced.values().next().value!);for(const listener of published)try{listener(value);}catch{}}
 function validRow(row:NoteRow):boolean{return !!row&&isReeflatId(row.fileId)&&Number.isSafeInteger(row.revision)&&row.revision>0&&typeof row.title==='string'&&isDocumentIcon(row.icon)&&(row.parentId===null||isReeflatId(row.parentId))&&typeof row.updated==='string'&&Array.isArray(row.tags)&&row.tags.every(tag=>typeof tag==='string');}
 const invalid=():never=>{throw new OperationError('capability_unavailable');};
-const maximumNoteBytes=4*1024*1024;
 
 export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authoritative'='local',runtime?:AssetRuntime) {
  const allocateId=runtime?.allocateId??newReeflatId;
@@ -124,21 +125,24 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
  }
  async function readSource(fileId:string,revision?:number,signal?:AbortSignal,conflict?:{fingerprint:string;transactionId?:string;base?:boolean}):Promise<OpenNote>{
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
-  let source='',offset=0,first:(FileMetadata&{offset:number;contentBase64:string;nextOffset:number|null})|undefined;
-  for(let step=0;step<1024;step++){
+  type Chunk=FileMetadata&{offset:number;contentBase64:string;nextOffset:number|null;readTicket?:string};
+  let source='',offset=0,first:Chunk|undefined;
+  for(;;){
    signal?.throwIfAborted();
-   const part=await call<FileMetadata&{offset:number;contentBase64:string;nextOffset:number|null}>(conflict?'conflict-read':'read-chunk',conflict?{fileId,offset,...conflict}:{fileId,offset,...(revision===undefined?{}:{revision})});
+   const ticket=first?.readTicket;
+   const part:Chunk=await call<Chunk>(conflict?'conflict-read':'read-chunk',{fileId,offset,...(ticket?{readTicket:ticket}:{}),...(conflict??(revision===undefined?{}:{revision}))});
    signal?.throwIfAborted();
    first??=part;revision??=part.revision;
-   if(part.fileId!==fileId||!Number.isSafeInteger(part.revision)||part.revision<1||!Number.isSafeInteger(part.size)||part.size<0||part.revision!==revision||part.versionId!==first.versionId||part.contentHash!==first.contentHash||part.size!==first.size||part.offset!==offset||part.fileExtension!=='md'||part.mime!=='text/markdown'||part.deleted||part.size>maximumNoteBytes||typeof part.contentBase64!=='string'||part.contentBase64.length>10924)invalid();
+   const size=frameOffset(part.size);
+   if(part.fileId!==fileId||!Number.isSafeInteger(part.revision)||part.revision<1||part.revision!==revision||part.versionId!==first.versionId||part.contentHash!==first.contentHash||part.size!==first.size||frameOffset(part.offset)!==offset||part.fileExtension!=='md'||part.mime!=='text/markdown'||part.deleted||typeof part.contentBase64!=='string'||part.contentBase64.length>10924)invalid();
    const bytes=Uint8Array.from(atob(part.contentBase64),char=>char.charCodeAt(0));
-   if(bytes.length>8192||offset+bytes.length>part.size)invalid();
+   if(bytes.length>8192||offset+bytes.length>size)invalid();
    const done=part.nextOffset===null;source+=decoder.decode(bytes,{stream:!done});
-   if(part.nextOffset===null){if(offset+bytes.length!==part.size)invalid();const note=parseNote(source,fileId);return {file:part,note,baseline:note};}
-   if(part.nextOffset!==offset+bytes.length||part.nextOffset<=offset)invalid();
-   offset=part.nextOffset;
+   if(part.nextOffset===null){if(offset+bytes.length!==size)invalid();const note=parseNote(source,fileId);return {file:part,note,baseline:note};}
+   const next=frameOffset(part.nextOffset);
+   if(next!==offset+bytes.length||next<=offset||next>=size)invalid();
+   offset=next;
   }
-  return invalid();
  }
  function receipt(value:FileWriteOutcome,fileId:string,requestId:string,expectedRevision:number):FileWriteOutcome {
   if(value.requestId===requestId&&value.status==='superseded')throw new WriteAttemptError('rejected',new OperationError('conflict'));
@@ -247,13 +251,20 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   try{const value=await call<FileWriteOutcome&{source:string;published:boolean}>('create',input);receipt(value,input.noteId,input.requestId,0);if(typeof value.source!=='string'||typeof value.published!=='boolean')throw new OperationError('plugin_outcome_unknown');return value;}
   catch(cause){if(cause instanceof WriteAttemptError)throw cause;throw new WriteAttemptError(cause instanceof OperationError&&cause.code==='plugin_index_not_ready'?'not-submitted':isKnownRejection(cause)?'rejected':'unknown',cause);}
  }
+ async function importDocument(staged:StagedDocument){
+  const {fileId,requestId,revision,contentHash,totalBytes}=staged;
+  if(!isReeflatId(fileId)||!isReeflatId(requestId)||!Number.isSafeInteger(revision)||revision<0||!/^[a-f0-9]{64}$/.test(contentHash))return invalid();
+  const result=receipt(await preparedCall<FileWriteOutcome>('source-commit',{requestId,revision}),fileId,requestId,0);
+  if(result.status!=='committed'||result.contentHash!==contentHash||String(result.size)!==String(totalBytes)||result.deleted)throw new OperationError('plugin_outcome_unknown');
+  await acknowledge(result);
+  return result;
+ }
  async function writeSource(fileId:string,requestId:string,expectedRevision:number,source:string,expectedVersionId?:string,baseline?:Note){
   let submitted=false;
   try{
   const parsed=parseNote(source,fileId),nameError=noteNameError(String(parsed.fields.title));
   if(nameError)throw new NoteTitleError(nameError);
-  const bytes=new TextEncoder().encode(source);
-  if(bytes.length>maximumNoteBytes)throw new OperationError('body_too_large');
+  const totalBytes=textBytes(source),encoder=new TextEncoder();
   const locationChanged=!baseline||parsed.fields.title!==baseline.fields.title||parsed.fields.parentId!==baseline.fields.parentId;
   if(locationChanged){await collection({kind:'all'});await checkTitle(fileId,String(parsed.fields.title),(parsed.fields.parentId as string|null)??null);}
   const complete=(result:FileWriteOutcome)=>{
@@ -264,19 +275,20 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   let result:FileWriteOutcome;
   submitted=true;
   const direct={fileId,requestId,expectedRevision,source,...(expectedVersionId?{expectedVersionId}:{})};
-  if(expectedRevision>0&&bytes.length<=8192&&new TextEncoder().encode(JSON.stringify(direct)).length<=12000){
+  if(expectedRevision>0&&totalBytes<=8192&&encoder.encode(JSON.stringify(direct)).length<=12000){
    result=await preparedCall<FileWriteOutcome>('replace',direct);
   }else{
-   const started=await preparedCall<FileWriteProgress|FileWriteOutcome>('source-begin',{fileId,requestId,expectedRevision,totalBytes:bytes.length,...(expectedVersionId?{expectedVersionId}:{})});
+   const started=await preparedCall<FileWriteProgress|FileWriteOutcome>('source-begin',{fileId,requestId,expectedRevision,totalBytes,...(expectedVersionId?{expectedVersionId}:{})});
    if(started.status!=='uploading')return await complete(started);
    let progress:FileWriteProgress=started;
-   if(progress.fileId!==fileId||progress.requestId!==requestId||progress.expectedRevision!==expectedRevision||progress.totalBytes!==bytes.length||progress.receivedBytes!==0||progress.ready)throw new OperationError('plugin_outcome_unknown');
-   while(!progress.ready){
-    const piece=bytes.subarray(progress.receivedBytes,progress.receivedBytes+8192),end=progress.receivedBytes+piece.length,previous=progress.revision;
-    const next=await call<FileWriteProgress>('source-append',{requestId,revision:previous,offset:progress.receivedBytes,contentBase64:btoa(String.fromCharCode(...piece))});
-    if(next.status!=='uploading'||next.fileId!==fileId||next.requestId!==requestId||next.revision!==previous+1||next.receivedBytes!==end||next.totalBytes!==bytes.length||next.ready!==(end===bytes.length))throw new OperationError('plugin_outcome_unknown');
+   if(progress.fileId!==fileId||progress.requestId!==requestId||progress.expectedRevision!==expectedRevision||frameOffset(progress.totalBytes)!==totalBytes||frameOffset(progress.receivedBytes)!==0||progress.ready)throw new OperationError('plugin_outcome_unknown');
+   for(const {offset,text,end} of textFrames(source)){
+    const piece=encoder.encode(text),previous=progress.revision;
+    const next=await call<FileWriteProgress>('source-append',{requestId,revision:previous,offset,contentBase64:btoa(String.fromCharCode(...piece))});
+    if(next.status!=='uploading'||next.fileId!==fileId||next.requestId!==requestId||next.revision!==previous+1||frameOffset(next.receivedBytes)!==end||frameOffset(next.totalBytes)!==totalBytes||next.ready!==(end===totalBytes))throw new OperationError('plugin_outcome_unknown');
     progress=next;
    }
+   if(!progress.ready)throw new OperationError('plugin_outcome_unknown');
    result=await preparedCall<FileWriteOutcome>('source-commit',{requestId,revision:progress.revision});
   }
   return await complete(result);
@@ -324,7 +336,7 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   if(result.status==='committed'&&result.deleted!==(operation==='delete'))throw new OperationError('plugin_outcome_unknown',result);
   return acknowledge(result);
  }
-  return {...createAssetClient(call,runtime),favoriteState,setFavorite,openLink:(uri:string)=>call<null>('open-link',{uri}),subscribe:(handler:(value:FileWriteOutcome)=>void)=>{published.add(handler);return()=>{published.delete(handler);};},prepareLayout,compareEdit,nextComparison,resolveRecovery,findConflict,prepareEdit,checkTitle,suggestTitle,children,collection,tags,readSettings,writeSettings,list,search,mutate,read,currentIsMissing,create,writeSource,outcome:(requestId:string)=>call<FileWriteOutcome>('outcome',{requestId}),reconcile:(input:NoteMutation)=>call<FileWriteOutcome|{status:'superseded';requestId:string;fileId:string;expectedRevision:number;currentRevision:number}>('reconcile',input),acknowledge};
+  return {...createAssetClient(call,runtime),importDocument,favoriteState,setFavorite,openLink:(uri:string)=>call<null>('open-link',{uri}),subscribe:(handler:(value:FileWriteOutcome)=>void)=>{published.add(handler);return()=>{published.delete(handler);};},prepareLayout,compareEdit,nextComparison,resolveRecovery,findConflict,prepareEdit,checkTitle,suggestTitle,children,collection,tags,readSettings,writeSettings,list,search,mutate,read,currentIsMissing,create,writeSource,outcome:(requestId:string)=>call<FileWriteOutcome>('outcome',{requestId}),reconcile:(input:NoteMutation)=>call<FileWriteOutcome|{status:'superseded';requestId:string;fileId:string;expectedRevision:number;currentRevision:number}>('reconcile',input),acknowledge};
 }
 
 export type NotesClient=ReturnType<typeof createNotesClient>;

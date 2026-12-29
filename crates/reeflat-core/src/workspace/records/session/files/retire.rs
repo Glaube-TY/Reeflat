@@ -59,7 +59,11 @@ impl Session<'_> {
         if ready {
             projection(&cleanup, &self.installation, c, "ready", None, None)?;
         }
-        for table in ["plugin_file_write_intents", "plugin_file_uploads"] {
+        for table in [
+            "plugin_file_write_intents",
+            "plugin_file_uploads",
+            "document_stages",
+        ] {
             cleanup.execute(
                 &format!(
                     "DELETE FROM {table} WHERE request_id=? AND installation_id=? AND module_key=?"

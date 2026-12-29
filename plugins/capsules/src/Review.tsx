@@ -7,7 +7,7 @@ import {Segments} from "../../../apps/ui/SettingsControls";
 import {allocate} from "../../../apps/ui/workbench";
 import {type Context,discard,small,toolbar,field} from "./Capture";
 import {isRejected,type Material,type Mode,type NoteOption,type NoteTarget,type Review,type Selection} from "./client";
-import {fitsBody,reviewBudget} from "./limits";
+import {fitsBody} from "./limits";
 
 export type ReviewStart={items:Selection[];title:string;body:string;saved?:Review;originals?:Material[]};
 function TargetPicker(p:{ctx:Context;chosen?:NoteOption;choose:(option?:NoteOption)=>void;disabled:boolean}){
@@ -52,7 +52,7 @@ export function reviewSession(ctx:Context,initial:ReviewStart,back:()=>Promise<b
  let choosing=0,reading=false;
  const pending=()=>!!attempt()||saved()?.status==="pending",disabled=()=>ctx.readOnly||busy()||pending(),items=()=>saved()?.items??initial.items;
  const changed=()=>body()!==initial.body||title()!==initial.title||mode()!==(initial.saved?.mode??"new")||!!target();
- const valid=()=>mode()==="only"||fitsBody(body(),reviewBudget)&&!!body().trim()&&(mode()==="new"?!!title().trim()&&(!parent()||!!target()):!!basis());
+ const valid=()=>mode()==="only"||fitsBody(body())&&!!body().trim()&&(mode()==="new"?!!title().trim()&&(!parent()||!!target()):!!basis());
  const dirty=()=>busy()||composing()||saved()?.status!=="pending"&&(!!attempt()||changed());
  async function leave(){
   if(busy()||composing()||attempt()&&saved()?.status!=="pending")return false;
@@ -61,7 +61,7 @@ export function reviewSession(ctx:Context,initial:ReviewStart,back:()=>Promise<b
  async function read(){
   if(reading)return;
   reading=true;originals.set(undefined);
-  try{originals.set(await Promise.all(items().map(item=>client.read(item.capsuleId))));}
+  try{originals.set(await client.materials(items()));}
   catch{originals.set(null);}finally{reading=false;}
  }
  async function choose(option?:NoteOption){
@@ -134,7 +134,7 @@ export function reviewSession(ctx:Context,initial:ReviewStart,back:()=>Promise<b
      {!pending()&&(mode()==="append"||parent())&&<TargetPicker ctx={ctx} disabled={disabled()} chosen={target()} choose={choose}/>}
      <View style={{height:206}}><Editor source={body()} onChange={body.set} locale={ctx.locale} touch={ctx.touch} profile="compact" options={{mode:"live",toolbar:false}}
       label={t("reviewDraft")} readOnly={disabled()} onCompositionChange={composing.set}/></View>
-     {!fitsBody(body(),reviewBudget)&&<Text style={small()}>{t("shortenThisDraftOrFileItInParts")}</Text>}
+     {!fitsBody(body())&&<Text style={small()}>{t("checkThisText")}</Text>}
     </>}
    </View></Scroll>
    <View class="flex-row items-center" style={{gap:4,paddingVertical:8,paddingHorizontal:12,borderTopWidth:1,borderColor:theme()["border-soft"]}}>

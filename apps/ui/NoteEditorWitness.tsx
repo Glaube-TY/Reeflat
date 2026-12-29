@@ -9,7 +9,7 @@ import {LayerHost} from "./LayerHost";
 
 function Witness(){
  const fileId="01000000-0000-7000-8000-000000000001",stamp="2026-01-01T00:00:00.000Z";
- let missing=false,deleteDuringWrite=false,identity="",received=0,step=0;
+ let missing=false,deleteDuringWrite=false,denyStorage=false,identity="",received=0,step=0;
  let buffer:Uint8Array;
  let revision=1,stored=createNote(fileId,"First",stamp,host.params?.multiline?"A\n=\nZ":"A").source,parent=0;
  const version=()=>"01000000-0000-7000-8000-"+String(100+revision).padStart(12,"0");
@@ -39,7 +39,10 @@ function Witness(){
    return {status:"committed",requestId:part.requestId,fileId:identity,revision:1,versionId:version()};
   }
   if(operation==="source-begin"||operation==="source-append"){
-   if(operation==="source-begin"){identity=part.fileId;buffer=new Uint8Array(part.totalBytes);}
+   if(operation==="source-begin"){
+    if(denyStorage)throw new OperationError("plugin_storage_quota_exceeded");
+    identity=part.fileId;buffer=new Uint8Array(part.totalBytes);
+   }
    else{
     if(part.revision!==step||part.offset!==received)throw Error("offset");
     const bytes=Uint8Array.from(atob(part.contentBase64),ch=>ch.charCodeAt(0));
@@ -85,11 +88,12 @@ function Witness(){
   await draft.refreshCurrent();
   draft.edit("A词");draft.resume();
   if(!draft.deleted()||draft.current()?.note.body!=="A词")throw Error("lost composition");
-  const original=draft.current()!,large="雪".repeat(1400000);
+  const original=draft.current()!,large="雪".repeat(4000)+original.note.body;
   const copy={...original,note:createNote(fileId,"First",stamp,large)};
-  if(await draft.create(null,"First",copy)||draft.current()?.note.body!==large||!draft.failedCreation()||draft.problem()!=="shortenNote")throw Error("lost copy");
+  denyStorage=true;
+  if(await draft.create(null,"First",copy)||draft.current()?.note.body!==large||!draft.failedCreation()||draft.problem()!=="notSavedYourInputIsKeptRetry")throw Error("lost copy");
   const held=draft.current()!.file.fileId;
-  draft.edit("雪".repeat(4000));
+  denyStorage=false;
   const saved=await draft.create(null,"First",draft.current()!);
   stage.set([saved,step,identity===held,held!==fileId,stored===draft.current()?.note.source,draft.pending()].join("|"));
  }));

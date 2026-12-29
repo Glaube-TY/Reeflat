@@ -248,9 +248,9 @@ impl Platform for Windows {
     fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
         crate::windows_host::choose_directory().map_err(|_| UNAVAILABLE)
     }
-    fn open_file(&self, path: &Path, hash: &str, size: usize) -> Result<()> {
+    fn open_file(&self, path: &Path, hash: &str, size: u64) -> Result<()> {
         let file = std::fs::File::open(path)?;
-        if file.metadata()?.len() != size as u64
+        if file.metadata()?.len() != size
             || reeflat_contract::sha256(file).map_err(|_| DENIED)? != hash
         {
             return Err(DENIED);

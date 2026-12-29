@@ -2,7 +2,7 @@ use super::*;
 use reeflat_contract::dialog::{Prompt, draft_fields};
 use reeflat_contract::protected_text::ProtectedText;
 
-const TEXT_LIMIT: usize = 1 << 20;
+use super::dialog_text::TextPage;
 const ROW_LIMIT: usize = 65536;
 const QUOTA: Error = Error("plugin_storage_quota_exceeded");
 
@@ -39,12 +39,20 @@ struct EditorPayload {
     module_key: String,
     package_digest: String,
     revision: i64,
-    text: Box<RawValue>,
+    text: TextPage,
 }
 pub(super) struct DialogEditor {
     session: String,
     revision: i64,
-    text: ProtectedText,
+    text: TextPage,
+    unsaved_base: Option<PathBuf>,
+}
+impl Drop for DialogEditor {
+    fn drop(&mut self) {
+        if let Some(base) = self.unsaved_base.take() {
+            self.remove(&base);
+        }
+    }
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,24 +95,47 @@ fn decode_text(value: &RawValue, max: usize) -> Result<ProtectedText> {
     ProtectedText::decode(value.get().as_bytes(), max).map_err(|_| INVALID)
 }
 impl DialogEditor {
-    pub fn wire(&self) -> String {
-        self.text.encoded()
+    pub fn create(
+        root: &Root,
+        load: impl FnOnce(&mut dyn FnMut(&str) -> Result<()>) -> Result<()>,
+    ) -> Result<Self> {
+        let session = id()?;
+        let base = root.inner.lock().unwrap().path.clone();
+        let text = TextPage::create(&base, &session, load)?;
+        Ok(Self {
+            session,
+            revision: 1,
+            text,
+            unsaved_base: Some(base),
+        })
     }
-    pub fn plain(&self) -> Result<String> {
-        self.text.utf8().map_err(|_| INVALID)
+    pub fn retain(&mut self) {
+        self.unsaved_base = None;
+    }
+    pub fn length(&self) -> u64 {
+        self.text.length()
+    }
+    pub fn wire(&self, base: &Path, offset: u64) -> Result<Vec<u8>> {
+        self.text.wire(base, &self.session, offset)
+    }
+    pub fn plain(&self, base: &Path) -> Result<impl Read + use<>> {
+        self.text.plain(base, &self.session)
+    }
+    pub fn remove(&self, base: &Path) {
+        let _ = self.text.remove(base, &self.session);
     }
     pub fn reference(&self, request: &str) -> Value {
-        json!({"inputId": request, "revision": self.revision, "contentHash": digest(self.text.encoded())})
+        json!({"inputId": request, "revision": self.revision, "contentHash": self.text.proof(&self.session)})
     }
     fn payload(&self, owner: &DialogOwner) -> Result<String> {
         let payload = EditorPayload {
-            format: 1,
+            format: 2,
             kind: "plugin-dialog-text".into(),
             installation_id: owner.installation.clone(),
             module_key: owner.module.clone(),
             package_digest: owner.package.clone(),
             revision: self.revision,
-            text: RawValue::from_string(self.text.encoded()).map_err(|_| INVALID)?,
+            text: self.text.clone(),
         };
         serde_json::to_string(&payload).map_err(Into::into)
     }
@@ -116,18 +147,10 @@ impl DialogDraft {
         prompt: Prompt,
         input: &Value,
         read_only: bool,
-        initial_text: Option<&str>,
+        editor: Option<DialogEditor>,
     ) -> Result<Self> {
         let kind = string(prompt.as_value(), "kind");
-        let editor = if kind == "editor" {
-            Some(DialogEditor {
-                session: super::id()?,
-                revision: 1,
-                text: decode_text(&raw(&json!(initial_text.ok_or(INVALID)?))?, TEXT_LIMIT)?,
-            })
-        } else {
-            None
-        };
+        require((kind == "editor") == editor.is_some(), INVALID)?;
         let initial = if let Some(editor) = &editor {
             let mut values = json!({"text":editor.reference(&id)});
             if let Some(title) = prompt.as_value().get("documentTitle") {
@@ -208,14 +231,14 @@ impl DialogDraft {
             require(
                 is_id(&session)
                     && payload.len() == size
-                    && size <= 8 << 20
+                    && size <= 2048
                     && created >= 0
                     && updated >= created,
                 BAD,
             )?;
             let payload: EditorPayload = serde_json::from_str(&payload).map_err(|_| BAD)?;
             require(
-                payload.format == 1
+                payload.format == 2
                     && payload.kind == "plugin-dialog-text"
                     && payload.installation_id == owner.installation
                     && payload.module_key == owner.module
@@ -223,10 +246,12 @@ impl DialogDraft {
                     && (1..wire::SAFE).contains(&payload.revision),
                 BAD,
             )?;
+            payload.text.validate()?;
             let editor = DialogEditor {
                 session,
                 revision: payload.revision,
-                text: decode_text(&payload.text, TEXT_LIMIT)?,
+                text: payload.text,
+                unsaved_base: None,
             };
             let fields =
                 draft_fields(body.values.as_ref().ok_or(BAD)?.get().as_bytes()).ok_or(BAD)?;
@@ -278,7 +303,7 @@ impl DialogDraft {
         let text = self
             .editor
             .as_ref()
-            .map(|editor| RawValue::from_string(editor.wire()))
+            .map(|editor| raw(&editor.reference(&self.id)))
             .transpose()?;
         Ok(RecoveredDialog {
             request_id: self.id,
@@ -338,7 +363,7 @@ impl DialogDraft {
         )?;
         if let Some(editor) = &self.editor {
             let payload = editor.payload(&self.owner)?;
-            require(payload.len() <= 8 << 20, LARGE)?;
+            require(payload.len() <= 2048, LARGE)?;
             let now = self.created / 1000;
             db.execute(
                 "INSERT INTO editor_recovery_drafts VALUES(?,?,?,?,?,?,?)",
@@ -362,17 +387,18 @@ impl DialogDraft {
     }
     pub fn edit_text(
         &mut self,
-        start: usize,
-        end: usize,
+        base: &Path,
+        start: u64,
+        end: u64,
         insert: &RawValue,
         title: Option<Box<RawValue>>,
     ) -> Result<()> {
         let editor = self.editor.as_mut().ok_or(INVALID)?;
+        let insert = decode_text(insert, 8192)?;
         let next = editor
             .text
-            .splice(start, end, &decode_text(insert, 8192)?, TEXT_LIMIT)
-            .map_err(|_| INVALID)?;
-        if next.encoded() != editor.text.encoded() {
+            .splice(base, &editor.session, start, end, insert.as_units())?;
+        if next.proof(&editor.session) != editor.text.proof(&editor.session) {
             editor.text = next;
             editor.revision += 1;
         }
@@ -426,7 +452,7 @@ impl DialogDraft {
         )?==1,CONFLICT)?;
         if let Some(editor) = self.editor.as_ref().filter(|_| write_text) {
             let payload = editor.payload(&self.owner)?;
-            require(payload.len() <= 8 << 20, LARGE)?;
+            require(payload.len() <= 2048, LARGE)?;
             require(db.execute("UPDATE editor_recovery_drafts SET payload_json=?,payload_bytes=?,updated_at=? WHERE draft_id=? AND session_id=?",params![payload,payload.len(),now/1000,self.id,editor.session])?==1,CONFLICT)?;
         }
         self.phase = phase.into();

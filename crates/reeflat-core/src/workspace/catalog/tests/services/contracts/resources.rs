@@ -429,7 +429,7 @@ fn check_resource_directory() -> Result<()> {
             ("tasks", 94),
             ("accounting", 16),
             ("calendar", 10),
-            ("capsules", 19),
+            ("capsules", 22),
             ("journal", 21),
         ] {
             let binding = host.binding(key)?;

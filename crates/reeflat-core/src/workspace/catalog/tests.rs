@@ -308,12 +308,13 @@ reeflat.registerOperation('complete', async prepared => reeflat.commitFileWrite(
         json!({"part":"text","revision":1,"offset":0}),
     )?;
     assert_eq!(
-        serde_json::from_slice::<String>(
-            &STANDARD
-                .decode(input["contentBase64"].as_str().unwrap())
-                .unwrap()
-        )?,
+        STANDARD
+            .decode(input["contentBase64"].as_str().unwrap())
+            .unwrap(),
         "旧💡"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         transport(
@@ -330,6 +331,67 @@ reeflat.registerOperation('complete', async prepared => reeflat.commitFileWrite(
     assert_eq!(
         session.dialog_source(&json!({"fileId":file_id,"revision":2,"offset":0}))?,
         "Q:新文本"
+    );
+    let large_id = id()?;
+    let large_request = id()?;
+    let long_text = format!("P:{}{}💡尾", "x".repeat((2 << 20) - 1), "文".repeat(8192));
+    let staged=session.stage_document(&json!({"requestId":large_request,"fileId":large_id,"fileExtension":"txt","expectedRevision":0}),long_text.as_bytes())?;
+    session.execute(
+        "files.upload.commit",
+        &encode(&json!({"requestId":large_request,"revision":staged["revision"]}))?,
+    )?;
+    let source = json!({"fileId":large_id,"revision":1,"offset":"2"});
+    let large = open(
+        json!({"kind":"editor","title":{"zh":"编辑","en":"Edit"},"source":source}),
+        json!({"fileId":large_id,"uploadId":id()?}),
+        true,
+    );
+    let metadata = transport("read", &large, json!({}))?;
+    assert_eq!(metadata["textEncoding"], "utf16le");
+    assert_eq!(
+        metadata["textBytes"],
+        long_text[2..].encode_utf16().count() * 2
+    );
+    let storage_bytes: i64 = root.inner.lock().unwrap().db[3].query_row(
+        "SELECT payload_bytes FROM editor_recovery_drafts WHERE draft_id=?",
+        [large.as_str().unwrap()],
+        |row| row.get(0),
+    )?;
+    assert!(storage_bytes < 2048);
+    let first = transport(
+        "read",
+        &large,
+        json!({"part":"text","revision":1,"offset":0}),
+    )?;
+    assert_eq!(
+        STANDARD
+            .decode(first["contentBase64"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        49152
+    );
+    let crossed =
+        json!({"revision":1,"start":8191,"end":8193,"insertBase64":STANDARD.encode("\"💧\"")});
+    assert_eq!(transport("edit", &large, crossed)?["revision"], 2);
+    assert!(
+        transport(
+            "read",
+            &large,
+            json!({"part":"text","revision":1,"offset":0})
+        )
+        .is_err()
+    );
+    transport("submit", &large, json!({"revision":2,"confirmed":true}))?;
+    assert_eq!(wait(&large)["code"], "");
+    transport("ack", &large, json!({}))?;
+    let expected = format!("Q:{}💧{}", &long_text[2..8193], &long_text[8195..]);
+    assert_eq!(
+        session.dialog_source(&json!({"fileId":large_id,"revision":2}))?,
+        expected
+    );
+    eprintln!(
+        "dialog_external bytes={} metadata_bytes={storage_bytes} edited=true",
+        long_text.len()
     );
     host.close();
     Ok(())
@@ -1077,7 +1139,7 @@ impl Platform for Native {
     fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
         Ok(Some(self.directory.clone()))
     }
-    fn open_file(&self, _: &Path, _: &str, _: usize) -> Result<()> {
+    fn open_file(&self, _: &Path, _: &str, _: u64) -> Result<()> {
         Err(UNAVAILABLE)
     }
     fn resolve(&self, host: &str, _: Instant) -> Result<Vec<std::net::IpAddr>> {

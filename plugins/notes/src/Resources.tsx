@@ -190,8 +190,8 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
  const tools=()=><><Button variant="icon" height={touch()?44:32} width={touch()?44:32} icon="reeflat-image" label={t("imagesAndAttachments")} disabled={disabled()||busy()} press={()=>library(true)}/>
   <Button variant="icon" height={touch()?44:32} width={touch()?44:32} icon="reeflat-sticky-note" label={t("insertWikilink")} disabled={disabled()||busy()} press={()=>library(false)}/></>;
  function files(values:File[],reselect:boolean,large:boolean){
-  if(reselect){error.set(t("chooseTheSameOriginalFileToContinueUploading"));library(true);return;}
-  void upload(values,true).then(()=>{if(large)error.set(t("maximum1MibPerFile"));});
+  if(reselect||large){void upload(undefined,true);return;}
+  void upload(values,true);
  }
  async function completions(query:string){
   const from=id(),page=await api.collection({kind:"link-targets",query});

@@ -198,7 +198,7 @@
     },
     {"key":"conflicts","domainOperationKey":"read","description":"列出本插件需合并的受管文件；分页读取，保留原始版本。","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"},"cursor":{"type":"string"}},"required":[],"additionalProperties":false},"outputSchema":{}},
     {"key":"conflict-versions","domainOperationKey":"read","description":"列出指定冲突快照的原始版本；fingerprint 改变时重新比较。","inputSchema":{"type":"object","properties":{"fileId":{"type":"string"},"fingerprint":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"required":["fileId","fingerprint"],"additionalProperties":false},"outputSchema":{}},
-    {"key":"conflict-read","domainOperationKey":"read","description":"分块读取共同基线或指定原始版本，不能作为已合并正文。","inputSchema":{"type":"object","properties":{"fileId":{"type":"string"},"fingerprint":{"type":"string"},"transactionId":{"type":"string"},"base":{"type":"boolean"},"offset":{"type":"integer"},"encoding":{"type":"string"}},"required":["fileId","fingerprint"],"additionalProperties":false},"outputSchema":{}},
+    {"key":"conflict-read","domainOperationKey":"read","description":"分块读取共同基线或指定原始版本，不能作为已合并正文。","inputSchema":{"type":"object","properties":{"fileId":{"type":"string"},"fingerprint":{"type":"string"},"transactionId":{"type":"string"},"base":{"type":"boolean"},"offset":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","minLength":1,"maxLength":19}]},"readTicket":{"type":"string","minLength":36,"maxLength":36},"encoding":{"type":"string"}},"required":["fileId","fingerprint"],"additionalProperties":false},"outputSchema":{}},
     {"key":"conflict-resolve","agent":{"safety":"high-impact","outcome":"conflict-outcome"},"domainOperationKey":"write","description":"确认选定原始版本；精确冲突快照 CAS，丢失回执后用同一请求核对。最终合并正文经普通版本写入提交。","inputSchema":{"type":"object","properties":{"fileId":{"type":"string"},"requestId":{"type":"string"},"conflictFingerprint":{"type":"string"},"transactionId":{"type":"string"}},"required":["fileId","requestId","conflictFingerprint","transactionId"],"additionalProperties":false},"outputSchema":{}},
     {"key":"conflict-outcome","domainOperationKey":"read","description":"只核对原合并请求，不重新提交。","inputSchema":{"type":"object","properties":{"fileId":{"type":"string"},"requestId":{"type":"string"},"conflictFingerprint":{"type":"string"},"transactionId":{"type":"string"}},"required":["fileId","requestId","conflictFingerprint","transactionId"],"additionalProperties":false},"outputSchema":{}},
     {"key":"asset-open","domainOperationKey":"write","description":"用系统默认应用打开受管附件的只读副本。无界面调用须提供本插件的组件身份。","agent":{"safety":"high-impact","outcome":"asset-open-outcome"},"inputSchema":{"type":"object","properties":{"assetId":{"type":"string"},"revision":{"type":"integer"},"panel":{"type":"object","properties":{"workspaceId":{"type":"string"},"panelId":{"type":"string"},"viewKey":{"type":"string"}},"required":["workspaceId","panelId","viewKey"],"additionalProperties":false},"requestId":{"type":"string"}},"required":["assetId","revision"],"additionalProperties":false},"outputSchema":{"type":"null"}},
@@ -766,8 +766,9 @@
             "type": "integer"
           },
           "offset": {
-            "type": "integer"
+            "oneOf": [{"type":"integer","minimum":0},{"type":"string","minLength":1,"maxLength":19}]
           },
+          "readTicket": {"type":"string","minLength":36,"maxLength":36},
           "includeTitle": {
             "type": "boolean"
           }
@@ -796,9 +797,17 @@
             "type": "integer"
           },
           "totalBytes": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 4194304
+            "oneOf": [{"type":"integer","minimum":0},{"type":"string","minLength":1,"maxLength":19}]
+          },
+          "newNote": {
+            "type": "object",
+            "properties": {
+              "title": {"type":"string","minLength":1,"maxLength":128},
+              "createdAt": {"type":"string","maxLength":40},
+              "parentId": {"type":"string","maxLength":36}
+            },
+            "required": ["title","createdAt"],
+            "additionalProperties": false
           },
           "expectedVersionId": {
             "type": "string"
@@ -813,7 +822,7 @@
         "additionalProperties": false
       },
       "outputSchema": {},
-      "description": "undefined expectedVersionId 可固定原版本身份，避免数字 revision 在恢复后的歧义。"
+      "description": "expectedVersionId 固定原版本身份。仅新建时可传 newNote 生成文首，此时 totalBytes 仅计正文，返回的上传偏移含文首。"
     },
     {
       "key": "source-append",
@@ -829,7 +838,7 @@
             "type": "integer"
           },
           "offset": {
-            "type": "integer"
+            "oneOf": [{"type":"integer","minimum":0},{"type":"string","minLength":1,"maxLength":19}]
           },
           "contentBase64": {
             "type": "string"
@@ -877,7 +886,7 @@
             "type": "integer"
           },
           "offset": {
-            "type": "integer"
+            "oneOf": [{"type":"integer","minimum":0},{"type":"string","minLength":1,"maxLength":19}]
           }
         },
         "required": [
@@ -1006,7 +1015,7 @@
       "key": "asset-begin",
       "agent": {"safety":"routine","useResult":true},
       "domainOperationKey": "write",
-      "description": "导入或按 SHA-256 复用资源。宿主授权导入按可用空间预检，插件自行写入限 1 MiB。图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
+      "description": "导入或按 SHA-256 复用资源。宿主授权导入按可用空间预检，插件写入按分片提交。图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1030,9 +1039,7 @@
           "extension": {
             "type": "string"
           },
-          "totalBytes": {
-            "type": "integer"
-          },
+          "totalBytes": {"oneOf":[{"type":"integer","minimum":1},{"type":"string","minLength":1,"maxLength":19}]},
           "width": {
             "type": "integer"
           },
@@ -1073,9 +1080,7 @@
           "revision": {
             "type": "integer"
           },
-          "offset": {
-            "type": "integer"
-          },
+          "offset": {"oneOf":[{"type":"integer","minimum":0},{"type":"string","minLength":1,"maxLength":19}]},
           "contentBase64": {
             "type": "string"
           },

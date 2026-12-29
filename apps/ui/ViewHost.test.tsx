@@ -311,6 +311,24 @@ test("摘要按服务排序并去重，过期翻页不得串入其他选项",asy
  list.dispose();
 });
 
+test("大文本弹窗跨分片保留代理对和未完成码元",async()=>{
+ const original="A".repeat(24575)+"💡尾\ud83d"+"中".repeat(1048576);
+ const bytes=new Uint8Array(original.length*2);
+ const units=new Uint16Array(bytes.buffer);
+ for(let i=0;i<original.length;i++)units[i]=original.charCodeAt(i);
+ const session=await DialogSession.open(async(action,input)=>{
+  expect(action).toBe("read");
+  if(!input?.part)return {ok:true,result:{revision:2,textEncoding:"utf16le",textBytes:bytes.length,valuesBytes:0,prompt:{kind:"editor"}}};
+  expect(input.revision).toBe(2);
+  const offset=Number(input.offset);
+  const chunk=bytes.subarray(offset,offset+49152);
+  let content="";
+  for(let i=0;i<chunk.length;i+=4096)content+=String.fromCharCode(...chunk.subarray(i,i+4096));
+  return {ok:true,result:{offset,totalBytes:bytes.length,contentBase64:btoa(content)}};
+ });
+ expect(session.saved.text===original).toBe(true);
+});
+
 test("受保护表单按修订拼接跨块中文草稿",async()=>{
  const bytes=new TextEncoder().encode(JSON.stringify({title:"文档"}));
  const session=await DialogSession.open(async(action,input)=>{

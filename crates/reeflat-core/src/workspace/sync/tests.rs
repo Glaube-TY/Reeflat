@@ -2072,7 +2072,7 @@ fn rename_echo_then_create() -> Result<()> {
         fn current(&self) -> bool {
             true
         }
-        fn open(&self, _: &Path, _: &str, _: usize) -> Result<()> {
+        fn open(&self, _: &Path, _: &str, _: u64) -> Result<()> {
             Err(DENY)
         }
         fn field(&self, _: &str, _: &str, _: bool) -> bool {

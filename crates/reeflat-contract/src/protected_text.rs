@@ -112,6 +112,10 @@ impl ProtectedText {
         String::from_utf16(&self.0).map_err(|_| TextFault::InvalidArgument)
     }
 
+    pub fn as_units(&self) -> &[u16] {
+        &self.0
+    }
+
     pub fn units(&self) -> usize {
         self.0.len()
     }

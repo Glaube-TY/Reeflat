@@ -12,7 +12,7 @@ enum Phase {
 pub(super) struct DialogPresentation {
     _slot: Arc<()>,
     id: String,
-    preview: Vec<u8>,
+    preview: Option<DialogEditor>,
     prompt: Value,
     phase: Phase,
 }
@@ -89,12 +89,24 @@ fn protected_chunk(value: &Value) -> Result<Box<RawValue>> {
     )?;
     serde_json::from_slice(&decoded).map_err(|_| INVALID)
 }
-fn required_offset(value: &Value, name: &str) -> Result<usize> {
-    value
-        .get(name)
-        .map_or(Some(0), Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or(INVALID)
+fn required_offset(value: &Value, name: &str) -> Result<u64> {
+    let Some(number) = value.get(name) else {
+        return Ok(0);
+    };
+    match number.as_str() {
+        Some(text) => attachment_length(text).ok_or(INVALID),
+        None => number
+            .as_u64()
+            .filter(|v| *v <= wire::SAFE as u64)
+            .ok_or(INVALID),
+    }
+}
+fn length(value: u64) -> Value {
+    if value > wire::SAFE as u64 {
+        json!(value.to_string())
+    } else {
+        json!(value)
+    }
 }
 impl Host {
     pub fn retained_dialogs(
@@ -186,7 +198,7 @@ impl Host {
             )?;
         }
         let prompt = Prompt::parse(&encode(&input["prompt"])?).ok_or(INVALID)?;
-        let initial = if let Some(source) = prompt.as_value().get("source") {
+        let mut initial = if let Some(source) = prompt.as_value().get("source") {
             let binding = &surface.binding;
             let session = self.root.record_session(
                 binding.key(),
@@ -195,26 +207,25 @@ impl Host {
                 false,
                 binding.as_ref(),
             )?;
-            Some(session.dialog_source(source)?)
+            Some(DialogEditor::create(&self.root, |append| {
+                session.visit_dialog(source, append)
+            })?)
         } else {
             None
         };
         let preview = if string(prompt.as_value(), "kind") == "markdown" {
-            raw(&json!(initial.as_deref().ok_or(INVALID)?))?
-                .get()
-                .as_bytes()
-                .to_vec()
+            initial.take()
         } else {
-            Vec::new()
+            None
         };
         let request = id()?;
-        let draft = DialogDraft::new(
+        let mut draft = DialogDraft::new(
             request.clone(),
             surface.dialog_owner(),
             prompt,
             input,
             read_only,
-            initial.as_deref(),
+            initial,
         )?;
         for confirmed in [true, false] {
             require(result.input.accepts(&draft.callback(confirmed)?), INVALID)?;
@@ -249,6 +260,9 @@ impl Host {
                 surface.dialog_live() && surface.dialog_panel(&stores)?,
                 DENIED,
             )?;
+            if let Some(editor) = &mut draft.editor {
+                editor.retain();
+            }
             tx.commit().map_err(|_| UNKNOWN)?;
         }
         require(surface.allows_dialog(ctx), UNKNOWN)?;
@@ -315,24 +329,47 @@ impl Host {
                 let mut draft = draft?;
                 let revision = input["revision"].as_i64().unwrap_or_default();
                 if action == "read" {
-                    let text = draft.editor.as_ref().map(|editor| editor.wire());
-                    let text = text
-                        .as_ref()
-                        .map_or(presentation.preview.as_slice(), |value| value.as_bytes());
+                    let text = draft.editor.as_ref().or(presentation.preview.as_ref());
                     if part.is_empty() {
                         json!({"requestId":request,"revision":draft.revision,"phase":draft.phase,"prompt":draft.prompt.as_value(),
-                            "readOnly":draft.body.read_only,"textBytes":text.len(),"valuesBytes":draft.values().len(),"completed":false})
+                            "readOnly":draft.body.read_only,"textEncoding":"utf16le","textBytes":length(text.map_or(0,DialogEditor::length)),"valuesBytes":draft.values().len(),"completed":false})
                     } else {
                         require(revision == draft.revision, CONFLICT)?;
-                        let body = match part {
-                            "text" => text,
-                            "values" => draft.values(),
+                        let offset = required_offset(input, "offset")?;
+                        let (total, chunk) = match part {
+                            "text" => {
+                                let editor = text.ok_or(INVALID)?;
+                                let base = stores.path.clone();
+                                drop(stores);
+                                let chunk = editor.wire(&base, offset)?;
+                                let stores = self.root.inner.lock().unwrap();
+                                stores.check()?;
+                                require(
+                                    surface.dialog_live()
+                                        && surface.dialog_panel(&stores)?
+                                        && DialogDraft::read(
+                                            &stores.db[3],
+                                            request,
+                                            &surface.dialog_owner(),
+                                        )?
+                                        .revision
+                                            == revision,
+                                    CONFLICT,
+                                )?;
+                                (editor.length(), chunk)
+                            }
+                            "values" => {
+                                let body = draft.values();
+                                require(offset <= body.len() as u64, INVALID)?;
+                                let start = offset as usize;
+                                (
+                                    body.len() as u64,
+                                    body[start..(start + 49152).min(body.len())].to_vec(),
+                                )
+                            }
                             _ => return Err(INVALID),
                         };
-                        let offset = required_offset(input, "offset")?;
-                        require(offset <= body.len(), INVALID)?;
-                        let end = (offset + 49152).min(body.len());
-                        json!({"offset":offset,"totalBytes":body.len(),"contentBase64":STANDARD.encode(&body[offset..end])})
+                        json!({"offset":length(offset),"totalBytes":length(total),"contentBase64":STANDARD.encode(chunk)})
                     }
                 } else {
                     require(
@@ -341,7 +378,8 @@ impl Host {
                             && revision == draft.revision,
                         CONFLICT,
                     )?;
-                    let tx = store.unchecked_transaction()?;
+                    let base = stores.path.clone();
+                    drop(stores);
                     if action == "edit" {
                         require(!read_only && !draft.body.read_only, DENIED)?;
                         if let Some(encoded) = input.get("valuesBase64") {
@@ -359,12 +397,19 @@ impl Host {
                             let title =
                                 input.get("titleBase64").map(protected_chunk).transpose()?;
                             draft.edit_text(
+                                &base,
                                 required_offset(input, "start")?,
                                 required_offset(input, "end")?,
                                 &insert,
                                 title,
                             )?;
                         }
+                    }
+                    let stores = self.root.inner.lock().unwrap();
+                    stores.check()?;
+                    require(stores.path == base, DENIED)?;
+                    let tx = stores.db[3].unchecked_transaction()?;
+                    if action == "edit" {
                         draft.update(&tx, "waiting", None, true)?;
                     } else {
                         let choice = input["confirmed"].as_bool().ok_or(INVALID)?;
@@ -443,16 +488,24 @@ impl Host {
         let mut draft = DialogDraft::read(db, &callback.request, &callback.surface.dialog_owner())?;
         let tx = db.unchecked_transaction()?;
         draft.update(&tx, phase, None, false)?;
+        let release = phase == "delivered"
+            && draft.body.confirmed == Some(true)
+            && draft.body.completion_operation.is_some();
         if phase == "delivered" {
             require(
                 callback.surface.dialog_live() && callback.surface.dialog_panel(&stores)?,
                 DENIED,
             )?;
-            if draft.body.confirmed == Some(true) && draft.body.completion_operation.is_some() {
+            if release {
                 draft.release(&tx)?;
             }
         }
         tx.commit().map_err(|_| UNKNOWN)?;
+        if release && let Some(editor) = draft.editor {
+            let base = stores.path.clone();
+            drop(stores);
+            editor.remove(&base);
+        }
         Ok(())
     }
     fn deliver_dialog(self: &Arc<Self>, callback: &Arc<DialogDelivery>) -> Result<()> {
@@ -529,7 +582,7 @@ impl Host {
             INVALID,
         )?;
         let owner = surface.dialog_owner();
-        let source = {
+        let (base, source, editor) = {
             let stores = self.root.inner.lock().unwrap();
             stores.check()?;
             let draft = DialogDraft::read(&stores.db[3], &callback.request, &owner)?;
@@ -539,13 +592,20 @@ impl Host {
                     && !draft.body.read_only,
                 DENIED,
             )?;
-            draft
+            let source = draft
                 .prompt
                 .as_value()
                 .get("source")
                 .cloned()
-                .ok_or(DENIED)?
+                .ok_or(DENIED)?;
+            let editor = draft.editor.ok_or(DENIED)?;
+            require(
+                input["input"] == editor.reference(&callback.request),
+                DENIED,
+            )?;
+            (stores.path.clone(), source, editor)
         };
+        let text = editor.plain(&base)?;
         let binding = &actor.binding;
         self.root
             .record_session(
@@ -555,23 +615,17 @@ impl Host {
                 true,
                 binding.as_ref(),
             )?
-            .prepare_dialog_upload(
-                input,
-                &source,
-                |db| {
-                    let draft = DialogDraft::read(db, &callback.request, &owner)?;
-                    let editor = draft.editor.as_ref().ok_or(DENIED)?;
-                    require(
-                        active()
-                            && draft.phase == "submitting"
-                            && draft.body.confirmed == Some(true)
-                            && !draft.body.read_only
-                            && input["input"] == editor.reference(&callback.request),
-                        DENIED,
-                    )?;
-                    editor.plain()
-                },
-                active,
-            )
+            .prepare_dialog_upload(input, &source, text, |db| {
+                let draft = DialogDraft::read(db, &callback.request, &owner)?;
+                let editor = draft.editor.as_ref().ok_or(DENIED)?;
+                require(
+                    active()
+                        && draft.phase == "submitting"
+                        && draft.body.confirmed == Some(true)
+                        && !draft.body.read_only
+                        && input["input"] == editor.reference(&callback.request),
+                    DENIED,
+                )
+            })
     }
 }

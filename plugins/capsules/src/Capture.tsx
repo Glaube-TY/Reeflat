@@ -5,7 +5,7 @@ import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {allocate,pickAttachments,InsufficientSpace} from "../../../apps/ui/view-resources";
 import {AssetImportError,type ImportIdentity,type ImportFile} from "../../../sdk/plugin/assets-client";
 import {isRejected,type CapsuleClient,type CaptureInput,type Locale} from "./client";
-import {attachmentLimit,fitsBody,isSourceUrl} from "./limits";
+import {fitsBody,isSourceUrl} from "./limits";
 
 export type Context={client:CapsuleClient;locale:Locale;t:(key:string,...args:(number|string)[])=>string;touch:boolean;readOnly:boolean;active:boolean};
 type Attachment={file:ImportFile;assetId?:string;transfer?:ImportIdentity};
@@ -36,14 +36,14 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
  }
  function add(list:ImportFile[],invalid=false){
   if(disabled())return;
-  if(invalid||list.some(file=>!file.size)||list.length+files().length>attachmentLimit){error.set(t("upTo8Attachments1MibEach"));return;}
+  if(invalid||list.some(file=>!file.size)){error.set(t("unableToReadAttachment"));return;}
   files.set([...files(),...list.map(file=>({file}))]);error.set("");
  }
  async function pick(){
   if(disabled())return;
   busy.set(true);
   try{const list=await pickAttachments(ctx.locale);busy.set(false);add(list);}
-  catch(reason){error.set(reason instanceof InsufficientSpace?reason.message:t("upTo8Attachments1MibEach"));}finally{busy.set(false);}
+  catch(reason){error.set(reason instanceof InsufficientSpace?reason.message:t("unableToReadAttachment"));}finally{busy.set(false);}
  }
  async function save(){
   if(blocked()||composing()||!attempt()&&(!hasInput()||!valid()))return;
@@ -85,10 +85,10 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
    <Input variant="joined" ref={node=>input=node} accessibilityLabel={t("ideaOrExcerpt")} value={body()} placeholder={t("writeAnIdeaOrPasteAnExcerpt")} multiline readonly={disabled()}
     onFocus={()=>focused.set(true)} onBlur={()=>setTimeout(()=>focused.set(false),160)} onCompositionChange={event=>composing.set(event.composing)}
     onChange={event=>{body.set(event.value);error.set("");}}
-    pasteMaxSize={1048576} onPaste={event=>{
+    onPaste={event=>{
      const {files,uris,tooLarge}=event;
-     if(!files.length&&uris.length){error.set(t("addAttachments"));return;}
-     if(files.length||tooLarge.length)add(files,!!tooLarge.length);
+     if(tooLarge.length||!files.length&&uris.length){void pick();return;}
+     if(files.length)add(files);
     }}
     style={{color:theme().text,placeholderColor:theme()["text-secondary"],padding:4,width:"100%",height:expanded()?72:size(),fontSize:14}}/>
    {expanded()&&<>
@@ -103,7 +103,7 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
      <Button label={t(attempt()?"checkResult":"capture")} variant="primary" height={size()} disabled={blocked()||composing()||!attempt()&&(!valid()||!hasInput())} press={save}/>
     </View>
    </>}
-   {(!valid()||!!error())&&<Text role="alert" style={{...small(),color:theme().danger}}>{error()||t(!fitsBody(body())?"splitThisExcerptIntoShorterCaptures":"enterAnHttpOrHttpsUrl")}</Text>}
+   {(!valid()||!!error())&&<Text role="alert" style={{...small(),color:theme().danger}}>{error()||t(!fitsBody(body())?"checkThisText":"enterAnHttpOrHttpsUrl")}</Text>}
   </View>;
  }
  return {render,leave,dirty:()=>hasInput()||busy()||composing()||!!attempt(),focus:()=>input?.focus()};

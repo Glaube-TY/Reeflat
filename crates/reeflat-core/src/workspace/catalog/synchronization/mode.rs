@@ -46,7 +46,7 @@ pub(in crate::workspace::catalog) fn empty(s: &Stores) -> Result<bool> {
         ),
         (
             &s.db[3],
-            "SELECT (SELECT count(*) FROM sparse_uploads)+(SELECT count(*) FROM sparse_import)+(SELECT count(*) FROM editor_recovery_drafts)+(SELECT count(*) FROM plugin_dialog_drafts)+(SELECT count(*) FROM plugin_data_write_intents)+(SELECT count(*) FROM plugin_file_write_intents)+(SELECT count(*) FROM platform_command_intents)+(SELECT count(*) FROM plugin_file_uploads)",
+            "SELECT (SELECT count(*) FROM sparse_uploads)+(SELECT count(*) FROM sparse_import)+(SELECT count(*) FROM editor_recovery_drafts)+(SELECT count(*) FROM plugin_dialog_drafts)+(SELECT count(*) FROM plugin_data_write_intents)+(SELECT count(*) FROM plugin_file_write_intents)+(SELECT count(*) FROM platform_command_intents)+(SELECT count(*) FROM plugin_file_uploads)+(SELECT count(*) FROM document_stages)",
         ),
     ] {
         if count(db, query)? != 0 {

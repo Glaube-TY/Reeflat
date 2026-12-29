@@ -7,7 +7,28 @@ type Call=<T>(operation:string,input:unknown)=>Promise<T>;
 export function assetDataURL(bytes:Uint8Array,mime:string){const parts:string[]=[];for(let offset=0;offset<bytes.length;offset+=8192)parts.push(String.fromCharCode(...bytes.subarray(offset,offset+8192)));return 'data:'+mime+';base64,'+btoa(parts.join(''));}
 export interface AttachmentSelection {ticket:string;hash:string;size:string;name:string}
 export type ImportFile=File|AttachmentSelection;
-export type AssetRuntime={preview?:(ticket:string,image:boolean)=>Promise<Uint8Array>;allocateId:()=>Promise<string>;paste?:(bytes:Uint8Array)=>Promise<Omit<AttachmentSelection,"name">>};
+type PastePart={upload:string;offset:string;size:string};
+export type PasteReply=Omit<AttachmentSelection,"name">|Pick<PastePart,"upload"|"offset">;
+export type AssetRuntime={preview?:(ticket:string,image:boolean)=>Promise<Uint8Array>;allocateId:()=>Promise<string>;paste?:(bytes:Uint8Array,part:PastePart)=>Promise<PasteReply>};
+async function pasteFile(file:File,send:NonNullable<AssetRuntime["paste"]>):Promise<AttachmentSelection>{
+ if(!Number.isSafeInteger(file.size)||file.size<=0)throw Error("Invalid clipboard resource");
+ let upload="",offset=0;
+ const size=String(file.size);
+ while(offset<file.size){
+  const end=offset+Math.min(file.size-offset,512*1024);
+  const slice=offset===0&&end===file.size?file:file.slice(offset,end);
+  const bytes=new Uint8Array(await slice.arrayBuffer());
+  if(bytes.length!==end-offset)throw Error("Incomplete clipboard resource");
+  const result=await send(bytes,{upload,offset:String(offset),size});
+  if("ticket" in result){
+   if(end!==file.size||result.size!==size)throw Error("Invalid clipboard receipt");
+   return {...result,name:file.name};
+  }
+  if(!result.upload||result.offset!==String(end))throw Error("Invalid clipboard offset");
+  upload=result.upload;offset=end;
+ }
+ throw Error("Missing clipboard receipt");
+}
 export function createAssetClient(call:Call,runtime?:AssetRuntime){
  const allocateId=runtime?.allocateId??newReeflatId;
  async function resolveReference(fileId:string,input:{kind?:'note'|'asset';targetId?:string;href?:string;reference?:string;wiki?:string},signal?:AbortSignal){
@@ -40,12 +61,8 @@ export function createAssetClient(call:Call,runtime?:AssetRuntime){
   const identity=original??{assetId:await allocateId(),metadataId:await allocateId(),requestId:await allocateId(),metadataRequestId:await allocateId()};
   try{
    if(!("ticket" in file)){
-    if(!runtime?.paste||!Number.isSafeInteger(file.size)||file.size<=0||file.size>1048576)throw Error('Invalid clipboard resource');
-    const bytes=new Uint8Array(await file.arrayBuffer());
-    if(bytes.length!==file.size)throw Error("Invalid clipboard resource");
-    const receipt=await runtime.paste(bytes);
-    if(receipt.size!==String(file.size))throw Error("Invalid clipboard receipt");
-    file={...receipt,name:file.name};
+    if(!runtime?.paste)throw Error("Clipboard unavailable");
+    file=await pasteFile(file,runtime.paste);
    }
    if(!file.ticket||!validSize(file.size))throw Error('Invalid attachment');
    const extension=file.name.match(/\.([a-z0-9]{1,16})$/i)?.[1].toLowerCase()??"bin";

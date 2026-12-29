@@ -1,4 +1,5 @@
 import {allocate,assetRuntime} from '../../../apps/ui/view-resources';
+import {frameOffset,textBytes,textFrames} from '../../../apps/ui/text-frames';
 import {OperationError, type Invoke} from '../../../packages/contracts/src/index';
 import {AssetImportError, createAssetClient} from '../../../sdk/plugin/assets-client';
 import {referenceMarkdown} from '../../../packages/markdown/src/reference-title';
@@ -37,10 +38,6 @@ export function sameInput(a: Entry, b: Entry) {
  return a.day === b.day && a.minutes === b.minutes && a.body === b.body && a.mood === b.mood;
 }
 
-const encoder = new TextEncoder();
-export function contentLimit({body}: Pick<Entry, 'body'>) {
- return encoder.encode(body).length > 64 * 1024;
-}
 
 export function isRejected(error: unknown): error is OperationError {
  return error instanceof OperationError && [
@@ -54,53 +51,57 @@ export function journalClient(invoke: Invoke) {
  const entries = (filter: EntryFilter, cursor?: string) =>
   call<Page<Entry>>('entries', {...filter, ...(cursor ? {cursor} : {})});
  async function entry(entryId: string, revision?: number, deleted = false) {
-  const first = await call<(Entry & {nextOffset?: number}) | null>('entry', {
+  const first = await call<(Entry & {nextOffset?: number|string}) | null>('entry', {
    entryId, ...(revision === undefined ? {} : {revision}), ...(deleted ? {deleted} : {}),
   });
   if (!first) return null;
   const {nextOffset, ...head} = first;
+  const chunks = [head.body];
   let offset = nextOffset ?? null;
   while (offset !== null) {
-   const part = await call<{text: string; nextOffset: number | null; versionId: string}>('entry', {
+   const part = await call<{text: string; nextOffset: number | string | null; versionId: string}>('entry', {
     entryId, revision: head.revision, offset, ...(deleted ? {deleted} : {}),
    });
-   if (part.versionId !== head.versionId || part.nextOffset !== null && part.nextOffset <= offset) throw Error('conflict');
-   head.body += part.text;
+   if (part.versionId !== head.versionId || part.nextOffset !== null && frameOffset(part.nextOffset) <= frameOffset(offset)) throw Error('conflict');
+   chunks.push(part.text);
    offset = part.nextOffset;
   }
-  if (contentLimit(head)) throw Error('body_too_large');
-  return head;
+  return {...head,body:chunks.join('')};
  }
 
  async function writeBody<T>(operation: string, input: {body: string} & Record<string, unknown>) {
-  if (encoder.encode(JSON.stringify(input)).length <= 14000) return call<T>(operation, input);
-  const transferId = await allocate();
-  let offset = 0;
-  try {
-   for (const text of input.body.match(/[\s\S]{1,1200}/gu) ?? []) {
-    const next = await call<number>('input-frame', {transferId, offset, text});
-    if (next !== offset + text.length) throw Error('invalid_frame');
-    offset = next;
-   }
-  } catch {
-   throw new OperationError('input_transfer_failed');
+  const {body,...metadata} = input;
+  const totalBytes = textBytes(body);
+  if (!body || totalBytes <= 3500 && textBytes(JSON.stringify(input)) <= 11000) return call<T>(operation,input);
+  const draft = operation === 'protect-draft';
+  const transferId = draft ? await allocate() : input.requestId as string;
+  type Progress = {revision:number;receivedBytes:number|string;ready:boolean};
+  const start = {...metadata,draft,totalBytes:String(totalBytes)};
+  let state = await call<Progress>('input-frame',{transferId,start,offset:0,text:''});
+  const prefix = frameOffset(state.receivedBytes);
+  for (const frame of textFrames(body)) {
+   if (state.ready) throw new OperationError('input_transfer_failed');
+   state = await call<Progress>('input-frame',{transferId,revision:state.revision,offset:state.receivedBytes,text:frame.text});
+   if (frameOffset(state.receivedBytes) !== prefix + frame.end) throw new OperationError('input_transfer_failed');
   }
-  return call<T>(operation, {...input, body: '', transferId});
+  if (!state.ready) throw new OperationError('input_transfer_failed');
+  return call<T>(operation, {...metadata,body:'',transferId});
  }
 
- type DraftPage = Draft & {nextOffset?: number | null; token?: string};
+ type DraftPage = Draft & {nextOffset?: number | string | null; token?: string};
  async function readDraft(operation: 'draft' | 'recover-draft') {
   const first = await call<DraftPage | null>(operation);
   if (!first) return null;
   const {token, nextOffset, ...draft} = first;
+  const chunks = [draft.body];
   let offset = nextOffset ?? null;
   while (offset !== null) {
    const part = await call<DraftPage>('draft', {token, offset});
-   if (part.token !== token || part.nextOffset === undefined || part.nextOffset !== null && part.nextOffset <= offset) throw Error('conflict');
-   draft.body += part.body;
+   if (part.token !== token || part.nextOffset === undefined || part.nextOffset !== null && frameOffset(part.nextOffset) <= frameOffset(offset)) throw Error('conflict');
+   chunks.push(part.body);
    offset = part.nextOffset;
   }
-  return draft;
+  return {...draft,body:chunks.join('')};
  }
  async function monthDays(from: number, until: number) {
   const days = new Set<number>();

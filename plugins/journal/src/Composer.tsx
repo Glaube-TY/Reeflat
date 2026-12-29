@@ -8,7 +8,7 @@ import {Editor,type MarkdownHandle} from "../../../apps/ui/markdown/Editor";
 import {codePoints} from "../../../apps/ui/markdown/revisions";
 import {AttachmentIcon,journalResources} from "./Attachments";
 import {dateInput,timeLabel} from "./dates.js";
-import {AssetImportError,blankEntry,contentLimit,draftFrom,isRejected,sameInput,type Draft,type Entry,type JournalClient,type Translate} from "./client";
+import {AssetImportError,blankEntry,draftFrom,isRejected,sameInput,type Draft,type Entry,type JournalClient,type Translate} from "./client";
 import {MoodPicker} from "./MoodPicker";
 import {Templates} from "./Templates";
 
@@ -109,7 +109,7 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
   const current = item();
   if (!substantive(current) && current.revision === 0 && !current.attempt && !current.conflict) return clearProtection();
   const work = async () => {
-   if (current.conflict || !substantive(current) && !current.attempt || contentLimit(current) && !current.attempt) {
+   if (current.conflict || !substantive(current) && !current.attempt) {
     setState('failed');
     await protect();
     return false;
@@ -282,7 +282,7 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
  function expandButton(){return <Button label={t("journal.expandToEditor")} variant="icon" icon="reeflat-expand" height={bar} width={bar} disabled={blocked()||composing()} press={expand}/>;}
  function picker(){return <MoodPicker value={item().mood} t={t} touch={touch} disabled={blocked()||composing()} change={mood=>change({mood})}/>;}
  const feedback=()=>message()||(uploading()?t("journal.savingAttachment"):state()==="failed"?t(item().conflict?"journal.theOriginalEntryChangedYourInputIsKept":
-  contentLimit(item())&&!item().attempt?"journal.shortenTheEntryTo64KibAndTry":durable()?"journal.saveIncompleteDraftKeptOnThisDevice":"journal.saveIncompleteYourInputIsHere"):
+  durable()?"journal.saveIncompleteDraftKeptOnThisDevice":"journal.saveIncompleteYourInputIsHere"):
   cleanupFailed()?t("journal.theDraftRemainsOnThisDevice"):protectionFailed()?t("journal.draftNotProtectedKeepThisPageOpen"):"");
  function problem(){
   return <>{!!feedback()&&<View class="flex-row items-center" style={{padding:6,gap:8,flexWrap:"wrap"}}>
@@ -345,7 +345,7 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
    <Editor embedded resetToken={item().entryId} bind={value=>editor=value} source={item().body} onChange={body=>{if(item().body!==body)change({body});}} label={t("journal.journalBody")}
     profile="compact" touch={touch} locale={p.locale} readOnly={p.readOnly||!!removalRequest()} onCompositionChange={composition}
     options={{mode:p.readOnly?"preview":"live",toolbar:toolbar(),placeholder:t("journal.captureThisMoment")}}
-    onFiles={(files,uri,large)=>{if(large||uri)message.set(t("journal.chooseAttachmentsUpTo1Mb"));else void importFiles(files);}}
+    onFiles={(files,uri,large)=>{if(large||uri){message.set(t("journal.chooseAttachmentsAgain"));void importFiles();}else void importFiles(files);}}
     onLink={resources.link} image={resources.image}/>
    <View class="flex-row items-center" style={{borderTopWidth:1,borderColor:theme()["border-soft"],paddingTop:6,paddingBottom:12,flexWrap:"wrap",gap:6}}>
     {picker()}<Text role="status" style={{marginLeft:"auto",fontSize:12,color:theme()["text-muted"]}}>{codePoints(item().body)+t("journal.chars")+"  "+(saving()?t("journal.saving"):state()==="saved"&&!dirty()?t("journal.savedLocally"):"")}</Text>

@@ -202,6 +202,12 @@ impl Target {
         let d = self.descriptor(h, op)?;
         let write = d.domain_operation_key == "write";
         require(!write || !ctx.read_only, DENIED)?;
+        if self.key == "journal" && op == "input-frame" && request.is_empty() {
+            require(
+                input.get("start").is_none() && input.get("revision").is_none(),
+                DENIED,
+            )?;
+        }
         let owner = h.clone();
         let key = self.key.clone();
         let name = op.to_owned();

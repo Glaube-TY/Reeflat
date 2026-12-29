@@ -9,7 +9,7 @@ import {Action,muted,type TaskContext} from "./Controls";
 
 export function TaskBody(p:{ctx:TaskContext;id:string;disabled:boolean;bind:(flush:()=>Promise<boolean>)=>void;dirty:(dirty:boolean)=>void}){
  const c=p.ctx,t=c.t,id=p.id,api=c.api,cache=imageCache(api.assets);
- const source=signal(""),ready=signal(false),error=signal(false),tooLarge=signal(false),resourceError=signal(false),saving=signal(false);
+ const source=signal(""),ready=signal(false),error=signal(false),resourceError=signal(false),saving=signal(false);
  let base:Awaited<ReturnType<typeof api.body>>|undefined,flight:Promise<boolean>|undefined,timer:ReturnType<typeof setTimeout>|undefined;
  type Body=NonNullable<typeof base>;
  const review=signal<{before:string;local:string;latest:Body}|undefined>(undefined);
@@ -55,7 +55,6 @@ export function TaskBody(p:{ctx:TaskContext;id:string;disabled:boolean;bind:(flu
   if(composing||review())return false;
   if(!base||base.text===local)return !api.uncertain;
   if(p.disabled||api.uncertain||error()||pending)return false;
-  if(local.length>1048576||new TextEncoder().encode(local).length>1048576){tooLarge.set(true);return false;}
   const submitted=local,before=base;submittedText=submitted;
   sequence++;saving.set(true);
   flight=c.run(()=>api.saveBody(id,before,submitted)).then(saved=>{
@@ -67,7 +66,7 @@ export function TaskBody(p:{ctx:TaskContext;id:string;disabled:boolean;bind:(flu
   try{return await flight;}finally{flight=undefined;saving.set(false);}
  }
  p.bind(flush);
- function change(value:string){tooLarge.set(false);replace(value);clearTimeout(timer);if(!composing)timer=setTimeout(()=>void flush(),700);}
+ function change(value:string){replace(value);clearTimeout(timer);if(!composing)timer=setTimeout(()=>void flush(),700);}
  async function check(){
   if(api.uncertain){
    const saved=await api.reconcile();
@@ -93,7 +92,6 @@ export function TaskBody(p:{ctx:TaskContext;id:string;disabled:boolean;bind:(flu
  return <View accessibilityLabel={t("taskBody")} style={{paddingTop:4,paddingBottom:4,paddingHorizontal:c.touch?0:2,minHeight:c.compact?80:348,flexShrink:0}}>
   {review()?<View style={{height:340}}><TextMergeReview base={review()!.before} local={review()!.local} remote={review()!.latest.text} locale={c.locale} sides={{local:t("unsaved"),remote:t("loadSavedValues")}} canApply={!p.disabled}
     onApply={async text=>{const choice=review();if(!choice)return;base=choice.latest;change(text);review.set(undefined);protect();}}/></View>:ready()?<View style={{height:Math.min(640,Math.max(c.compact?72:340,source().split("\n",25).length*24+40))}}><Editor embedded profile="compact" touch={c.touch} options={{mode:"live",toolbar:false,placeholder:t("addADescription")}} label={t("taskMarkdownBody")} locale={c.locale} resetToken={id} onAdopt={adopt} onDiverge={diverge} source={source()} onChange={change} readOnly={p.disabled||error()} onCompositionChange={value=>{composing=value;protect();if(!value&&base&&base.text!==local&&!pending)change(local);}} image={image} onLink={open}/></View>:!error()&&<Text style={{color:muted()}}>{t("loadingTasks")}</Text>}
-  {tooLarge()&&<Text role="alert" style={{color:muted()}}>{t("shortenDescription")}</Text>}
   {saving()&&<Text style={{color:muted()}}>{t("savingDescription")}</Text>}
   {error()&&<><Text role="alert" style={{color:muted()}}>{t("descriptionSaveOrReadUnconfirmedInputKept")}</Text><Action ctx={c} label={t(api.uncertain?"checkSave":"reload")} press={check}/></>}
   {resourceError()&&<Text role="alert" style={{color:muted()}}>{t("attachmentCouldNotBeOpenedCheckThatThe")}</Text>}

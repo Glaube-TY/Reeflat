@@ -91,7 +91,7 @@ pub trait Platform: Send + Sync {
     fn supports(&self, operation: &str) -> bool;
     fn forget_directory(&self, _authorization: &str) {}
     fn select(&self, plugin: &str, purpose: &str) -> Result<Option<PathBuf>>;
-    fn open_file(&self, path: &Path, hash: &str, size: usize) -> Result<()>;
+    fn open_file(&self, path: &Path, hash: &str, size: u64) -> Result<()>;
     fn resolve(&self, host: &str, deadline: Instant) -> Result<Vec<std::net::IpAddr>> {
         site::resolve(host, deadline)
     }

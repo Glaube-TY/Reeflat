@@ -32,7 +32,7 @@ mod tests {
         fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
             unreachable!()
         }
-        fn open_file(&self, _: &Path, _: &str, _: usize) -> Result<()> {
+        fn open_file(&self, _: &Path, _: &str, _: u64) -> Result<()> {
             unreachable!()
         }
         fn dispatch(&self, _: &str, _: &str, _: &Value) -> Result<Value> {

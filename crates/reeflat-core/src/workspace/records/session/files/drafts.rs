@@ -19,8 +19,8 @@ fn edit(original: &[u8], v: &Value) -> Result<Vec<u8>> {
     let mut bytes = vec![];
     let mut position = 0;
     for edit in edits {
-        let start = edit["start"].as_u64().ok_or(ARG)? as usize;
-        let end = edit["end"].as_u64().ok_or(ARG)? as usize;
+        let start = usize::try_from(attachment_length(&edit["start"])?).map_err(|_| ARG)?;
+        let end = usize::try_from(attachment_length(&edit["end"])?).map_err(|_| ARG)?;
         let text = edit["text"].as_str().ok_or(ARG)?;
         require(
             edit.as_object().is_some_and(|m| m.len() == 3)
@@ -38,120 +38,7 @@ fn edit(original: &[u8], v: &Value) -> Result<Vec<u8>> {
     bytes.extend_from_slice(&original[position..]);
     Ok(bytes)
 }
-fn dialog_file_state(token: &str, module: &str) -> bool {
-    #[derive(Serialize)]
-    struct State<'a> {
-        module: &'a str,
-        fingerprint: &'a str,
-    }
-    if token.len() > 1024 {
-        return false;
-    }
-    let Ok(value) = wire::decode_value(token.as_bytes()) else {
-        return false;
-    };
-    let fingerprint = string(&value, "fingerprint");
-    value["module"] == module
-        && valid_digest(fingerprint)
-        && serde_json::to_string(&State {
-            module,
-            fingerprint,
-        })
-        .is_ok_and(|expected| token == expected)
-}
 impl Session<'_> {
-    pub(in crate::workspace) fn dialog_source(&self, source: &Value) -> Result<String> {
-        self.check(false)?;
-        let stores = self.root.inner.lock().unwrap();
-        stores.check()?;
-        let control = self.file_version(
-            &stores,
-            string(source, "fileId"),
-            Some(number(source, "revision")),
-        )?;
-        require(control.size <= 1 << 20 && !control.content_deleted, LIMIT)?;
-        let bytes = control.bytes(&stores)?;
-        let start = source["offset"].as_u64().unwrap_or_default() as usize;
-        let slice = bytes.get(start..).ok_or(ARG)?;
-        let result = std::str::from_utf8(slice).map_err(|_| ARG)?.to_owned();
-        self.check(false)?;
-        Ok(result)
-    }
-    pub(in crate::workspace) fn prepare_dialog_upload(
-        &self,
-        input: &Value,
-        source: &Value,
-        verify: impl FnOnce(&Connection) -> Result<String>,
-        current: impl Fn() -> bool,
-    ) -> Result<Value> {
-        self.check(false)?;
-        self.check(true)?;
-        require(current(), DENY)?;
-        let stores = self.root.inner.lock().unwrap();
-        stores.check()?;
-        let tx = stores.db[3].unchecked_transaction()?;
-        let text = verify(&tx)?;
-        let file = string(input, "fileId");
-        let request = string(input, "requestId");
-        let expected = number(input, "expectedRevision");
-        require(
-            file == string(source, "fileId") && expected == number(source, "revision"),
-            CONFLICT,
-        )?;
-        require(
-            is_id(request)
-                && input.get("expectedState").is_none_or(|state| {
-                    state
-                        .as_str()
-                        .is_some_and(|token| dialog_file_state(token, &self.module))
-                })
-                && input.get("fileExtension").is_none_or(Value::is_string)
-                && input.get("mime").is_none_or(Value::is_string),
-            ARG,
-        )?;
-        require(
-            self.fence(&stores, request)?.is_none()
-                && self.committed(&stores, request)?.is_none()
-                && self.draft(&stores, request, false)?.is_none()
-                && self.draft(&stores, request, true)?.is_none(),
-            CONFLICT,
-        )?;
-        let mut control = self.file_version(&stores, file, Some(expected))?;
-        require(control.size <= 1 << 20 && !control.content_deleted, LIMIT)?;
-        let original = control.bytes(&stores)?;
-        let offset = source["offset"].as_u64().unwrap_or_default() as usize;
-        let prefix = original.get(..offset).ok_or(CONFLICT)?;
-        let mut bytes = if let Some(edits) = input.get("prefixEdits") {
-            if edits.as_array().is_some_and(Vec::is_empty) {
-                prefix.to_vec()
-            } else {
-                edit(prefix, &json!({"edits":edits}))?
-            }
-        } else {
-            prefix.to_vec()
-        };
-        bytes.extend_from_slice(text.as_bytes());
-        require(bytes.len() <= 1 << 20, LIMIT)?;
-        control.request = request.into();
-        control.version = id()?;
-        control.object = id()?;
-        control.expected_revision = expected;
-        control.expected_state = input["expectedState"].as_str().map(str::to_owned);
-        control.mime = input["mime"].as_str().map(str::to_owned);
-        control.extension = input["fileExtension"].as_str().unwrap_or("txt").into();
-        control.size = bytes.len() as u64;
-        control.content_hash = digest(&bytes);
-        control.verify()?;
-        let revision = i64::from(!bytes.is_empty());
-        self.insert_upload(&tx, &control, revision, &bytes)?;
-        self.check(true)?;
-        require(current(), DENY)?;
-        tx.commit().map_err(|_| UNKNOWN)?;
-        require(current(), UNKNOWN)?;
-        let mut result = progress(&control, revision, control.size as usize);
-        result["contentHash"] = json!(control.content_hash);
-        Ok(result)
-    }
     pub(super) fn draft(&self, s: &Stores, request: &str, upload: bool) -> Result<Option<Draft>> {
         let sql = if upload {
             "SELECT file_id,version_id,object_id,expected_revision,total_bytes,revision,content_hash,file_extension,logical_path,mime,expected_state,received_bytes,0 FROM plugin_file_uploads WHERE request_id=? AND installation_id=? AND module_key=?"
@@ -243,7 +130,10 @@ impl Session<'_> {
             let original = prior.bytes(s)?;
             let bytes = if op == "files.candidate.capture" {
                 require(s.db[3].prepare("SELECT 1 FROM plugin_file_projections WHERE module_key=? AND file_id=? AND phase='ready'")?.exists(params![self.module,file])?,CONFLICT)?;
-                read(&self.base(s).join(location(&s.db[3], &prior)?), 4 << 20)?
+                read(
+                    &self.base(s).join(location(&s.db[3], &prior)?),
+                    inline_budget(&self.module, &prior.extension),
+                )?
             } else {
                 require(
                     number(v, "expectedRevision") == prior.revision()
@@ -264,7 +154,7 @@ impl Session<'_> {
             prior.expected_state = v["expectedState"].as_str().map(str::to_owned);
             (prior, bytes)
         };
-        require(!c.is_attachment() || c.size <= 1 << 20, LIMIT)?;
+        require(!c.external(), ARG)?;
         c.verify()?;
         if let Some(d) = self.draft(s, request, true)? {
             let old = d.control;
@@ -342,7 +232,12 @@ impl Session<'_> {
                 Ok(result)
             }
             "files.upload.commit" => {
-                require(d.received as u64 == c.size, CONFLICT)?;
+                require(
+                    d.received as u64 == c.size
+                        && (v.get("totalBytes").is_none()
+                            || number(v, "totalBytes") as u64 == c.size),
+                    CONFLICT,
+                )?;
                 self.publish(s, c, &d.bytes(s)?)
             }
             "files.upload.discard" => {
@@ -444,11 +339,11 @@ impl Session<'_> {
             "files.outcome" | "files.reconcile" => self.outcome(s, v, op == "files.reconcile"),
             "files.pending" => Ok(json!(ids(
                 &s.db[3],
-                "SELECT request_id FROM (SELECT request_id,created_at FROM plugin_file_write_intents WHERE installation_id=?1 AND module_key=?2 UNION ALL SELECT request_id,created_at FROM plugin_file_uploads WHERE installation_id=?1 AND module_key=?2) GROUP BY request_id ORDER BY min(created_at),request_id LIMIT 129",
+                "SELECT request_id FROM (SELECT request_id,created_at FROM plugin_file_write_intents WHERE installation_id=?1 AND module_key=?2 UNION ALL SELECT request_id,created_at FROM plugin_file_uploads WHERE installation_id=?1 AND module_key=?2 UNION ALL SELECT request_id,created_at FROM document_stages WHERE installation_id=?1 AND module_key=?2) GROUP BY request_id ORDER BY min(created_at),request_id LIMIT 129",
                 params![self.installation, self.module]
             )?)),
             "files.candidate.capture" | "files.edit.prepare" => self.prepare_upload(s, op, v),
-            "files.read" | "files.read.chunk" | "system.files.open" | "files.materialize" => {
+            "files.read" | "files.read.chunk" | "files.materialize" => {
                 if op == "files.materialize" && v["checkOnly"] == true {
                     let name = string(v, "path");
                     require(!name.is_empty(), ARG)?;
@@ -521,99 +416,6 @@ impl Session<'_> {
                     return Ok(result);
                 }
                 require(c.content_deleted == (v["deleted"] == true), MISS)?;
-                if op == "system.files.open" {
-                    self.check(false)?;
-                    let mut name = string(v, "name").to_string();
-                    require(leaf(&name), ARG)?;
-                    if !name.contains('.') {
-                        name.push('.');
-                        name.push_str(&c.extension)
-                    }
-                    require(
-                        leaf(&name)
-                            && c.size <= 1 << 20
-                            && name
-                                .rsplit_once('.')
-                                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(&c.extension))
-                            && matches!(
-                                c.extension.as_str(),
-                                "txt"
-                                    | "md"
-                                    | "markdown"
-                                    | "log"
-                                    | "csv"
-                                    | "tsv"
-                                    | "json"
-                                    | "xml"
-                                    | "yaml"
-                                    | "yml"
-                                    | "toml"
-                                    | "ini"
-                                    | "pdf"
-                                    | "rtf"
-                                    | "doc"
-                                    | "docx"
-                                    | "odt"
-                                    | "xls"
-                                    | "xlsx"
-                                    | "ods"
-                                    | "ppt"
-                                    | "pptx"
-                                    | "odp"
-                                    | "epub"
-                                    | "mobi"
-                                    | "png"
-                                    | "jpg"
-                                    | "jpeg"
-                                    | "gif"
-                                    | "webp"
-                                    | "bmp"
-                                    | "tif"
-                                    | "tiff"
-                                    | "avif"
-                                    | "heic"
-                                    | "mp3"
-                                    | "wav"
-                                    | "flac"
-                                    | "ogg"
-                                    | "m4a"
-                                    | "mp4"
-                                    | "mkv"
-                                    | "mov"
-                                    | "avi"
-                                    | "webm"
-                                    | "zip"
-                                    | "7z"
-                                    | "rar"
-                                    | "tar"
-                                    | "gz"
-                            ),
-                        DENY,
-                    )?;
-                    let folder = s
-                        .path
-                        .join("files/.platform/open")
-                        .join(&c.content_hash[..2])
-                        .join(&c.content_hash);
-                    backup::ensure_dir(&folder)?;
-                    let pin = Pin::new(&folder)?;
-                    let path = folder.join(&name);
-                    if !present(&path)? {
-                        write_new(&path, &bytes)?;
-                        let mut permissions = path.metadata()?.permissions();
-                        permissions.set_readonly(true);
-                        fs::set_permissions(&path, permissions)?;
-                    }
-                    require(
-                        recovery::hash_file(&path)? == (c.size, c.content_hash.clone()),
-                        BAD,
-                    )?;
-                    self.check(true)?;
-                    pin.verify()?;
-                    self.authority
-                        .open(&path, &c.content_hash, c.size as usize)?;
-                    return Ok(Value::Null);
-                }
                 let mut info = c.metadata();
                 if c.module_key == "notes" {
                     note_revisions(&mut info, &bytes);

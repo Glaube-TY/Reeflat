@@ -1,5 +1,5 @@
 import {host,platform,signal,Picker} from "nsh";
-import {assetDataURL,type AttachmentSelection,type AssetRuntime} from "../../sdk/plugin/assets-client";
+import {assetDataURL,type AttachmentSelection,type AssetRuntime,type PasteReply} from "../../sdk/plugin/assets-client";
 import {native} from "./SettingsControls";
 import {allocate,invoke,type Sidebar} from "./workbench";
 
@@ -10,7 +10,7 @@ export const assetRuntime:AssetRuntime={
   const {contentBase64}=await attachmentAction<{contentBase64:string}>("attachment.preview",{ticket,image});
   return Uint8Array.from(atob(contentBase64),c=>c.charCodeAt(0));
  },
- paste:bytes=>attachmentAction<Omit<AttachmentSelection,"name">>("attachment.paste",{contentBase64:base64(bytes)})
+ paste:(bytes,part)=>attachmentAction<PasteReply>("attachment.paste",{...part,contentBase64:base64(bytes)})
 };
 const base64=(bytes:Uint8Array)=>assetDataURL(bytes,"application/octet-stream").split(",")[1];
 export function safeAttachmentName(name:string){
@@ -59,6 +59,13 @@ export function formatCapacity(bytes:string|number){
  return value.toFixed(index?1:0)+" "+units[index];
 }
 export class InsufficientSpace extends Error {}
+export type StagedDocument={requestId:string;fileId:string;title:string;contentHash:string;totalBytes:string|number;revision:number};
+export async function pickDocument(){
+ const selected=await attachmentAction<false|StagedDocument|{error:string}>("document.pick",{});
+ if(!selected)return;
+ if("error" in selected)throw Error(selected.error);
+ return selected;
+}
 export async function pickAttachments(locale:"zh"|"en"){
  const result=await attachmentAction<false|AttachmentSelection|AttachmentSelection[]>("attachment.pick",{});
  const files=result?Array.isArray(result)?result:[result]:[];

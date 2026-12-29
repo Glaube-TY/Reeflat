@@ -191,11 +191,10 @@ fn accounting_imports() -> Result<()> {
         assert_eq!(load(), Err(INVALID));
         write(3, &pack(json!(vec![Value::Null; 20001])))?;
         assert_eq!(load(), Err(INVALID));
-        assert_eq!(
-            write(4, &(valid.clone() + &" ".repeat(1_048_577 - valid.len()))),
-            Err(LARGE)
-        );
-        write(4, &valid)?;
+        let stored = write(4, &(valid.clone() + &" ".repeat(1_048_577 - valid.len())))?;
+        assert_eq!(stored["size"], 1_048_577);
+        assert_eq!(load(), Err(INVALID));
+        write(5, &valid)?;
         assert_eq!(load()?["totalCount"], 1);
         Ok(())
     })

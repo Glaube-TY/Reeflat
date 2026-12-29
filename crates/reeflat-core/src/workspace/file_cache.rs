@@ -62,6 +62,8 @@ struct Entry {
 pub(super) struct Pool {
     entries: VecDeque<Entry>,
     pub prefixes: BTreeMap<String, (String, ring::digest::Context)>,
+    pub active_stages: BTreeSet<String>,
+    pub ranges: BTreeMap<String, (String, String, Instant)>,
 }
 
 impl Pool {
@@ -76,6 +78,7 @@ impl Pool {
         )
     }
     pub fn expire(&mut self) {
+        self.ranges.retain(|_, (_, _, when)| when.elapsed() < IDLE);
         while self
             .entries
             .front()
@@ -94,6 +97,7 @@ impl Pool {
     }
 
     pub fn revoke(&mut self, installation: &str) {
+        self.ranges.retain(|_, (owner, _, _)| owner != installation);
         self.prefixes.retain(|_, (owner, _)| owner != installation);
         self.entries
             .retain(|entry| entry.version.installation != installation);
@@ -125,6 +129,9 @@ impl Reader {
     pub fn detach(&self, installation: Option<&str>) {
         if let Some(pool) = self.pool.upgrade() {
             let mut cache = pool.lock().unwrap();
+            if let Some(id) = installation {
+                cache.ranges.retain(|_, (owner, _, _)| owner != id);
+            }
             cache.entries.retain_mut(|entry| {
                 if installation.is_none_or(|owner| entry.version.installation == owner) {
                     entry.readers.remove(&self.id);
@@ -209,6 +216,9 @@ impl Drop for Reader {
 pub(super) struct Work {
     pub object_reads: usize,
     pub read_hash_bytes: usize,
+    pub seal_bytes: usize,
+    pub projection_bytes: u64,
+    pub stage_bytes: u64,
     pub utf8_bytes: usize,
     pub note_parses: usize,
     pub append_bytes: usize,

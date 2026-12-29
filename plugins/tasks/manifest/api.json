@@ -2304,7 +2304,7 @@
       "key": "asset-begin",
       "agent": {"safety":"routine","useResult":true},
       "domainOperationKey": "write",
-      "description": "导入或按 SHA-256 复用资源。宿主授权导入按可用空间预检，插件自行写入限 1 MiB。图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
+      "description": "导入或按 SHA-256 复用资源。宿主授权导入按可用空间预检，插件写入按分片提交。图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2328,9 +2328,7 @@
           "extension": {
             "type": "string"
           },
-          "totalBytes": {
-            "type": "integer"
-          },
+          "totalBytes": {"oneOf":[{"type":"integer","minimum":1},{"type":"string","minLength":1,"maxLength":19}]},
           "width": {
             "type": "integer"
           },
@@ -2371,9 +2369,7 @@
           "revision": {
             "type": "integer"
           },
-          "offset": {
-            "type": "integer"
-          },
+          "offset": {"oneOf":[{"type":"integer","minimum":0},{"type":"string","minLength":1,"maxLength":19}]},
           "contentBase64": {
             "type": "string"
           },
@@ -2533,9 +2529,7 @@
           "taskId": {
             "type": "string"
           },
-          "offset": {
-            "type": "integer"
-          },
+          "offset": {},
           "revision": {
             "type": "integer"
           }
@@ -2546,7 +2540,7 @@
         "additionalProperties": false
       },
       "outputSchema": {},
-      "description": "Read a task Markdown body as revision-pinned UTF-8 chunks. New body returns fileId:null,revision:0. Body is one file docs/<taskId>.md, <=1 MiB."
+      "description": "Read a task Markdown body as revision-pinned UTF-8 chunks. New body returns fileId:null,revision:0. Body is one file docs/<taskId>.md."
     },
     {
       "key": "body-begin",
@@ -2567,9 +2561,7 @@
           "expectedRevision": {
             "type": "integer"
           },
-          "totalBytes": {
-            "type": "integer"
-          }
+          "totalBytes": {}
         },
         "required": [
           "taskId",
@@ -2581,7 +2573,7 @@
         "additionalProperties": false
       },
       "outputSchema": {},
-      "description": "Begin a CAS task Markdown upload <=1 MiB. Allocate a fileId once for a new body; retain original request for all chunks and outcome checks."
+      "description": "Begin a CAS task Markdown upload. Allocate a fileId once for a new body; retain original request for all chunks and outcome checks."
     },
     {
       "key": "body-append",
@@ -2596,9 +2588,7 @@
           "revision": {
             "type": "integer"
           },
-          "offset": {
-            "type": "integer"
-          },
+          "offset": {},
           "text": {
             "type": "string"
           }
@@ -2643,9 +2633,7 @@
           "requestId": {
             "type": "string"
           },
-          "offset": {
-            "type": "integer"
-          },
+          "offset": {},
           "revision": {
             "type": "integer"
           }

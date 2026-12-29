@@ -112,7 +112,7 @@ impl reeflat_core::workspace::catalog::Platform for NotificationBridge {
     fn select(&self, _plugin: &str, _purpose: &str) -> Result<Option<std::path::PathBuf>> {
         Err(UNAVAILABLE)
     }
-    fn open_file(&self, _path: &Path, _hash: &str, _size: usize) -> Result<()> {
+    fn open_file(&self, _path: &Path, _hash: &str, _size: u64) -> Result<()> {
         Err(UNAVAILABLE)
     }
     fn dispatch(&self, _installation: &str, _operation: &str, _input: &Value) -> Result<Value> {
@@ -235,13 +235,21 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_updateControl(
                 drop(active);
                 Some(reader.preview(input["image"]==true).ok()?.to_string())
             }
-            "attachment"=>{
+            "attachment"|"document"=>{
                 use std::os::fd::BorrowedFd;
                 let request:Value=serde_json::from_str(&payload).ok()?;
                 let fd=i32::try_from(request["descriptor"].as_u64()?).ok()?;
                 let mut file=std::fs::File::from(unsafe{BorrowedFd::borrow_raw(fd)}.try_clone_to_owned().ok()?);
                 let host=mobile.host.clone();
                 drop(active);
+                if operation=="document" {
+                    let length=match request.get("size"){
+                        Some(value)=>Some(reeflat_core::workspace::attachment_length(value.as_str()?)?),
+                        None=>None,
+                    };
+                    return Some(host.stage_note(request["name"].as_str()?,length,file)
+                        .unwrap_or_else(|error|serde_json::json!({"error":error.0})).to_string());
+                }
                 if let Some(ticket)=request["ticket"].as_str(){
                     let mut reader=host.take_attachment(ticket).ok()?;
                     if let Some(name)=request["open"].as_str()&&!reader.can_open(name){return None}

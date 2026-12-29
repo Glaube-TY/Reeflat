@@ -29,6 +29,59 @@
       }
     },
     {
+      "key": "text-frame",
+      "domainOperationKey": "write",
+      "description": "写入一片受管素材正文。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {"type":"string"},
+          "fileId": {"type":"string"},
+          "requestId": {"type":"string"},
+          "revision": {"type":"integer"},
+          "offset": {},
+          "totalBytes": {},
+          "text": {"type":"string"}
+        },
+        "required": ["owner","fileId","requestId"],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "material-page",
+      "domainOperationKey": "write",
+      "description": "保存一页附件或选中素材的关联。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {"type":"string"},
+          "kind": {"type":"string"},
+          "items": {"type":"array","items":{}},
+          "next": {"type":"string"}
+        },
+        "required": ["owner","kind","items"],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
+      "key": "material-read",
+      "domainOperationKey": "read",
+      "description": "读取一页附件或选中素材的关联。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {"type":"string"},
+          "kind": {"type":"string"},
+          "pageId": {"type":"string"}
+        },
+        "required": ["owner","kind","pageId"],
+        "additionalProperties": false
+      },
+      "outputSchema": {}
+    },
+    {
       "key": "capture",
       "agent": {"safety":"routine","outcome":"capture-outcome","allocate":["capsuleId","materialId"]},
       "domainOperationKey": "write",
@@ -40,6 +93,8 @@
           "capsuleId": {"type": "string"},
           "materialId": {"type": "string"},
           "body": {"type": "string"},
+          "bodyId": {"type": "string"},
+          "pageId": {"type": "string"},
           "source": {"type": "string"},
           "sourceUrl": {"type": "string"},
           "sourceTitle": {"type": "string"},
@@ -127,7 +182,8 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "capsuleId": {"type": "string"}
+          "capsuleId": {"type": "string"},
+          "offset": {}
         },
         "required": [
           "capsuleId"
@@ -231,6 +287,8 @@
           },
           "title": {"type": "string"},
           "body": {"type": "string"},
+          "bodyId": {"type": "string"},
+          "pageId": {"type": "string"},
           "parentId": {"type": "string"},
           "fileId": {"type": "string"},
           "revision": {"type": "integer", "minimum": 1},
@@ -246,11 +304,11 @@
         "additionalProperties": false,
         "oneOf": [
           {"properties": {"mode": {"type": "string", "enum": ["only"]}}},
-          {"properties": {"mode": {"type": "string", "enum": ["new"]}, "title": {"type": "string", "minLength": 1}, "body": {"type": "string", "minLength": 1}}},
+          {"properties": {"mode": {"type": "string", "enum": ["new"]}, "title": {"type": "string", "minLength": 1}, "body": {"type": "string"}}},
           {
             "properties": {
               "mode": {"type": "string", "enum": ["append"]},
-              "body": {"type": "string", "minLength": 1},
+              "body": {"type": "string"},
               "fileId": {"type": "string", "minLength": 1},
               "revision": {"type": "integer", "minimum": 1},
               "versionId": {"type": "string", "minLength": 1}
@@ -275,7 +333,8 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "reviewId": {"type": "string"}
+          "reviewId": {"type": "string"},
+          "offset": {}
         },
         "required": [
           "reviewId"
@@ -305,7 +364,7 @@
       "key": "asset-begin",
       "agent": {"safety":"routine","useResult":true},
       "domainOperationKey": "write",
-      "description": "导入或按 SHA-256 复用资源。宿主授权导入按可用空间预检，插件自行写入限 1 MiB。图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
+      "description": "导入或按 SHA-256 复用资源。宿主授权导入按可用空间预检，插件写入按分片提交。图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -317,7 +376,7 @@
           "hash": {"type": "string"},
           "name": {"type": "string"},
           "extension": {"type": "string"},
-          "totalBytes": {"type": "integer"},
+          "totalBytes": {"oneOf":[{"type":"integer","minimum":1},{"type":"string","minLength":1,"maxLength":19}]},
           "width": {"type": "integer"},
           "height": {"type": "integer"},
           "metadataId": {"type": "string"}
@@ -346,7 +405,7 @@
           "assetId": {"type": "string"},
           "requestId": {"type": "string"},
           "revision": {"type": "integer"},
-          "offset": {"type": "integer"},
+          "offset": {"oneOf":[{"type":"integer","minimum":0},{"type":"string","minLength":1,"maxLength":19}]},
           "contentBase64": {"type": "string"},
           "hash": {"type": "string"}
         },
@@ -429,6 +488,9 @@
     {
       "apiContractKey": "capsules",
       "operations": [
+        "text-frame",
+        "material-page",
+        "material-read",
         "capture",
         "capture-outcome",
         "list",

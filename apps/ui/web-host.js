@@ -12,12 +12,15 @@ function protectDraft(event){
   event.preventDefault();
   event.returnValue=true;
 }
-async function attachmentRequest(path,body,media){
+async function attachmentRequest(path,body,media,position){
   await ensureClient();
   const headers={Authorization:"Bearer "+sessionStorage.getItem(sessionKey),"Content-Type":media,"X-Reeflat-View-Client":client,"X-Reeflat-Context":context};
-  if(path==="upload")return new Promise((resolve,reject)=>{
+  if(position)headers["X-Reeflat-Paste"]=position;
+  if(path==="upload"||path==="document")return new Promise((resolve,reject)=>{
     const request=new XMLHttpRequest(),status=document.createElement("output");
-    request.open("POST","/api/attachments/upload");
+    const note=path==="document";
+    if(note)headers["X-Reeflat-Document"]=encodeURIComponent(body.name);
+    request.open("POST",note?"/api/documents/import":"/api/attachments/upload");
     for(const [name,value] of Object.entries(headers))request.setRequestHeader(name,value);
     request.responseType="json";
     status.style.cssText="position:fixed;top:8px;left:50%;transform:translateX(-50%);max-width:85vw;z-index:2147483647;pointer-events:none;border-radius:6px;padding:8px 12px;font:14px system-ui";
@@ -36,7 +39,7 @@ async function attachmentRequest(path,body,media){
     };
     request.onloadend=()=>{
       status.remove();
-      if(request.response&&(request.status===200||request.status===507))resolve(request.response);
+      if(request.response&&(request.status===200||request.status===507||note&&request.status===422))resolve(request.response);
       else reject(Error("attachment_unavailable"));
     };
     request.send(body);
@@ -45,13 +48,19 @@ async function attachmentRequest(path,body,media){
   if(!response.ok&&response.status!==507)throw Error("attachment_unavailable");
   return response.json();
 }
-function chooseAttachments(){
+function chooseAttachments(note=false){
   return new Promise((resolve,reject)=>{
     const input=document.createElement("input");
-    input.type="file";input.multiple=true;
+    input.type="file";input.multiple=!note;
+    if(note)input.accept=".md,.markdown,.txt,.text";
     input.oncancel=()=>resolve("false");
     input.onchange=async()=>{
       try{
+        if(note){
+          const file=input.files[0];
+          if(!file)return resolve("false");
+          return resolve(JSON.stringify(await attachmentRequest("document",file,"application/octet-stream")));
+        }
         const files=[];
         for(const file of input.files){
           if(!Number.isSafeInteger(file.size)||file.size<=0)throw Error("invalid_attachment");
@@ -552,13 +561,13 @@ export async function createHost(player) {
     }
     if(name==="attachment.preview")return JSON.stringify(await attachmentRequest("preview",packet,"application/json"));
     if(name==="attachment.paste"){
-      const content=JSON.parse(packet).contentBase64;
-      if(typeof content!=="string"||!content||content.length>1398104)throw Error("invalid_attachment");
-      const bytes=Uint8Array.from(atob(content),c=>c.charCodeAt(0));
-      if(bytes.length>1048576)throw Error("invalid_attachment");
-      return JSON.stringify(await attachmentRequest("upload",bytes,"application/octet-stream"));
+      const {contentBase64,upload,size,offset}=JSON.parse(packet);
+      if(typeof contentBase64!=="string"||!contentBase64||contentBase64.length>699052)throw Error("invalid_attachment");
+      const bytes=Uint8Array.from(atob(contentBase64),c=>c.charCodeAt(0));
+      return JSON.stringify(await attachmentRequest("paste",bytes,"application/octet-stream",[upload,size,offset].join(":")));
     }
     if(name==="attachment.pick")return chooseAttachments();
+    if(name==="document.pick")return chooseAttachments(true);
     if(name==="application.save")return JSON.parse(packet).ticket?saveAuthorized(packet):downloadAttachment(packet);
     if(name==="navigation.guard"){
       guard=mobile&&packet===true;

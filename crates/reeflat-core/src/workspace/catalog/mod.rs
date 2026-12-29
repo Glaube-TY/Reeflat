@@ -29,8 +29,10 @@ mod background;
 mod bridge;
 mod datasets;
 mod dialog_state;
+mod dialog_text;
 pub use dialog_state::RecoveredDialog;
 mod dialogs;
+mod document;
 mod lifecycle;
 mod notifications;
 mod search;
@@ -171,6 +173,7 @@ pub struct Host {
     preparing_hub: AtomicBool,
     publishing: Mutex<()>,
     transfer_grant: Mutex<Option<(String, std::time::Instant)>>,
+    pastes: Mutex<BTreeMap<String, (Instant, String, u64, u64, AttachmentWriter)>>,
     preview: Mutex<Option<(Value, sync::SyncKey, String)>>,
     difference_export: Mutex<Option<DifferenceExport>>,
     options: Options,
@@ -327,7 +330,7 @@ impl records::Authority for Binding {
             .upgrade()
             .is_some_and(|h| h.reference(self, intent, fields))
     }
-    fn open(&self, path: &Path, hash: &str, size: usize) -> Result<()> {
+    fn open(&self, path: &Path, hash: &str, size: u64) -> Result<()> {
         self.owner
             .upgrade()
             .and_then(|h| h.options.platform.clone())
@@ -342,13 +345,71 @@ impl Host {
     pub fn paste_attachment(&self, input: &Value) -> Result<Value> {
         use base64::Engine;
         let content = input["contentBase64"].as_str().ok_or(INVALID)?;
-        require(!content.is_empty() && content.len() <= 1_398_104, INVALID)?;
+        require(!content.is_empty() && content.len() <= 699_052, INVALID)?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(content)
             .map_err(|_| INVALID)?;
-        require(bytes.len() <= 1 << 20, INVALID)?;
-        self.attachment_writer(Some(bytes.len() as u64))?
-            .import(bytes.as_slice())
+        self.paste_slice(
+            "",
+            input["upload"].as_str().ok_or(INVALID)?,
+            input["size"].as_str().ok_or(INVALID)?,
+            input["offset"].as_str().ok_or(INVALID)?,
+            &bytes,
+        )
+    }
+    pub fn paste_slice(
+        &self,
+        client: &str,
+        upload: &str,
+        size: &str,
+        offset: &str,
+        bytes: &[u8],
+    ) -> Result<Value> {
+        require(!bytes.is_empty() && bytes.len() <= 512 << 10, INVALID)?;
+        let size = attachment_length(size).ok_or(INVALID)?;
+        let offset = attachment_length(offset).ok_or(INVALID)?;
+        let end = offset.checked_add(bytes.len() as u64).ok_or(INVALID)?;
+        require(end <= size && !self.closed.load(Ordering::Acquire), INVALID)?;
+        let mut writer = if offset == 0 {
+            require(upload.is_empty(), INVALID)?;
+            let writer = self.attachment_writer(Some(size))?;
+            if let Some(shortage) = writer.shortage() {
+                return Ok(shortage);
+            }
+            writer
+        } else {
+            let mut pastes = self.pastes.lock().unwrap();
+            let (start, owner, expected, received, _) = pastes.get(upload).ok_or(DENIED)?;
+            require(
+                owner == client
+                    && start.elapsed() < Duration::from_secs(300)
+                    && *expected == size
+                    && *received == offset,
+                DENIED,
+            )?;
+            pastes.remove(upload).ok_or(DENIED)?.4
+        };
+        writer.append(bytes)?;
+        if end == size {
+            return writer.finish();
+        }
+        let token = id()?;
+        let mut pastes = self.pastes.lock().unwrap();
+        pastes.retain(|_, entry| entry.0.elapsed() < Duration::from_secs(300));
+        require(pastes.len() < 32, Error("busy"))?;
+        pastes.insert(
+            token.clone(),
+            (Instant::now(), client.to_owned(), size, end, writer),
+        );
+        Ok(json!({"upload":token,"offset":end.to_string()}))
+    }
+    pub fn open_attachment(
+        &self,
+        ticket: &str,
+        name: &str,
+        launch: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        self.root.open_attachment(ticket, name, launch)
     }
     pub fn take_attachment(&self, ticket: &str) -> Result<AttachmentReader> {
         self.root.take_attachment(ticket)
@@ -420,6 +481,7 @@ impl Host {
             preparing_hub: AtomicBool::new(false),
             publishing: Mutex::default(),
             transfer_grant: Mutex::default(),
+            pastes: Mutex::default(),
             preview: Mutex::default(),
             difference_export: Mutex::default(),
             safety: Mutex::new(safety),

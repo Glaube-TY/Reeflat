@@ -1,4 +1,5 @@
 import {allocate,assetRuntime} from '../../../apps/ui/view-resources';
+import {frameOffset,textBytes,textFrames} from '../../../apps/ui/text-frames';
 import {OperationError, type Invoke} from '../../../packages/contracts/src/index';
 import {createAssetClient} from '../../../sdk/plugin/assets-client';
 
@@ -55,18 +56,103 @@ export type CaptureInput = {
 export type CaptureOutcome = {status: 'confirmed' | 'rejected' | 'unknown'};
 type Page<T> = {items: T[]; nextCursor: string | null};
 
-export function capsuleClient(invoke: Invoke) {
+class StagingError extends Error {}
+
+export function capsuleClient(invoke: Invoke, allocateId=allocate) {
   const call = <T,>(key: string, input: unknown) => invoke(key, input) as Promise<T>;
   const assets = createAssetClient(call, assetRuntime);
+  type Transfer = {receivedBytes:string|number;revision:number;ready:boolean};
+  type Section = {body:string;nextOffset?:string|number|null;pageId?:string|null};
+  async function stage(owner:string,body:string) {
+    const total = textBytes(body);
+    if (total<=1024 && textBytes(JSON.stringify(body))<=1024) return {body};
+    const ids = {owner,fileId:await allocateId(),requestId:await allocateId()};
+    let state = await call<Transfer>('text-frame',{...ids,totalBytes:String(total)});
+    for (const frame of textFrames(body,frameOffset(state.receivedBytes))) {
+      state = await call<Transfer>('text-frame',{...ids,revision:state.revision,offset:frame.offset,text:frame.text});
+      if (frameOffset(state.receivedBytes)!==frame.end) throw Error('Unexpected text offset');
+    }
+    if (!state.ready) throw Error('Incomplete text');
+    const saved = await call<{fileId:string}>('text-frame',{...ids,revision:state.revision});
+    if (saved.fileId!==ids.fileId) throw Error('Unexpected text identity');
+    return {body:'',bodyId:saved.fileId};
+  }
+  async function pages(owner:string,kind:'assets'|'items',entries:unknown[]) {
+    let next:string|undefined;
+    if (entries.length>4) {
+      for (let end=entries.length;end>0;end-=4) {
+        const items = entries.slice(Math.max(0,end-4),end);
+        next = await call<string>('material-page',{owner,kind,items,...(next?{next}:{})});
+        if (!next) throw Error('Incomplete page');
+      }
+    }
+    return next?{pageId:next,[kind==='assets'?'assetIds':'items']:[]}:null;
+  }
+  async function prepare(owner:string,body:string,kind:'assets'|'items',entries:unknown[]) {
+    try { return {...await pages(owner,kind,entries),...await stage(owner,body)}; }
+    catch (cause) { throw new StagingError('Staging failed',{cause}); }
+  }
+  async function expand<T extends (Review|Material)&Section>(result:T):Promise<T> {
+    const card = 'capsuleId' in result;
+    const owner = card?result.capsuleId:result.reviewId;
+    const chunks = [result.body];
+    let offset = result.nextOffset;
+    while (offset!=null) {
+      const part = await call<Section>(card?'read':'review',card?{capsuleId:owner,offset}:{reviewId:owner,offset});
+      if (!part.body || part.nextOffset!=null && frameOffset(part.nextOffset)<=frameOffset(offset)) throw Error('Invalid text cursor');
+      chunks.push(part.body);
+      offset = part.nextOffset;
+    }
+    let pageId = result.pageId;
+    const seen = new Set<string>();
+    while (pageId) {
+      if (seen.has(pageId)) throw Error('Invalid page cursor');
+      seen.add(pageId);
+      if (card) {
+        const page = await call<{items:Material['attachments'];next:string|null}>('material-read',{owner,kind:'assets',pageId});
+        result.attachments.push(...page.items);
+        pageId = page.next;
+      } else {
+        const page = await call<{items:Selection[];next:string|null}>('material-read',{owner,kind:'items',pageId});
+        result.items.push(...page.items);
+        pageId = page.next;
+      }
+    }
+    result.body = chunks.join('');
+    return result;
+  }
+  async function read(capsuleId:string) {
+    return expand(await call<Material&Section>('read',{capsuleId}));
+  }
+  async function review(operation:string, input:{reviewId:string}):Promise<Review|null> {
+    type Step = (Review&Section) | {continuation:string} | null;
+    let result = await call<Step>(operation,input);
+    let previous:string|undefined;
+    while (result && 'continuation' in result) {
+      if (!result.continuation || previous===result.continuation) throw Error('Invalid review cursor');
+      previous = result.continuation;
+      result = await call<Step>('review-reconcile',{reviewId:input.reviewId});
+    }
+    return result && expand(result);
+  }
   return {
-    capture: (input: CaptureInput) => call<CaptureOutcome>('capture', input),
+    async capture(input:CaptureInput) {
+      return call<CaptureOutcome>('capture',{...input,...await prepare(input.capsuleId,input.body,'assets',input.assetIds)});
+    },
     captureOutcome: ({requestId, capsuleId}: CaptureInput) => call<CaptureOutcome>('capture-outcome', {requestId, capsuleId}),
     list: (archived: boolean, cursor?: string) => call<Page<Capsule>>('list', {archived, ...(cursor ? {cursor} : {})}),
     recent: () => call<RecentCapture[]>('recent', {}),
-    read: (capsuleId: string) => call<Material>('read', {capsuleId}),
-    archive: (input: ReviewInput) => call<Review | null>('archive', input),
-    review: (reviewId: string) => call<Review | null>('review', {reviewId}),
-    reconcile: (reviewId: string) => call<Review | null>('review-reconcile', {reviewId}),
+    read,
+    async materials(items:Selection[]) {
+      const result:Material[] = [];
+      for (const item of items) result.push(await read(item.capsuleId));
+      return result;
+    },
+    async archive(input:ReviewInput) {
+      return review('archive',{...input,...await prepare(input.reviewId,input.body,'items',input.items)});
+    },
+    review: (reviewId: string) => review('review', {reviewId}),
+    reconcile: (reviewId: string) => review('review-reconcile', {reviewId}),
     noteTarget: (fileId: string) => call<NoteTarget>('note-target', {fileId}),
     openNote: (capsuleId: string) => call('open-note', {capsuleId}),
     openLink: (uri: string) => call('open-link', {uri}),
@@ -93,6 +179,6 @@ export function capsuleClient(invoke: Invoke) {
 export type CapsuleClient = ReturnType<typeof capsuleClient>;
 
 export function isRejected(error: unknown) {
-  return error instanceof OperationError && ['invalid_argument', 'conflict', 'forbidden', 'not_found',
+  return error instanceof StagingError || error instanceof OperationError && ['invalid_argument', 'conflict', 'forbidden', 'not_found',
     'body_too_large', 'capability_unavailable', 'protected_input_quota_exceeded'].includes(error.code);
 }

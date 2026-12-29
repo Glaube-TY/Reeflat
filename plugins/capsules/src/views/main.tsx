@@ -14,7 +14,6 @@ import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {capture,card,toolbar,field,small,type Context} from "../Capture";
 import {reviewSession,type ReviewStart} from "../Review";
 import {capsuleClient,type Capsule,type Material} from "../client";
-import {selectionLimit} from "../limits";
 
 const domain=(url:string|null)=>url?.replace(/^https?:\/\/([^/?#]+).*$/i,"$1");
 function stamp(value:string,zh:boolean){
@@ -79,7 +78,7 @@ export function CapsulesView(p:ViewProps){
   try{
    const item=await client.read(id);
    if(ticket!==request)return false;
-   if(JSON.stringify(detail())!==JSON.stringify(item))detail.set(item);
+   if(detail()?.capsuleId!==item.capsuleId||detail()?.revision!==item.revision)detail.set(item);
    return true;
   }catch{if(ticket===request)error.set(t("unableToReadTheOriginalMaterial"));return false;}
   finally{if(ticket===request)reading.set(false);}
@@ -124,9 +123,9 @@ export function CapsulesView(p:ViewProps){
     if(!saved||saved.status==="archived")throw Error("conflict");
     draft={items:saved.items,title:saved.title,body:saved.body,saved};
    }else{
-    const originals=await Promise.all(items.map(item=>client.read(item.capsuleId)));
+    const originals=await client.materials(items);
     if(originals.some(item=>item.archivedAt||item.reviewId))throw Error("conflict");
-    const body=originals.map(item=>[item.body.trim(),item.sourceUrl?"<"+item.sourceUrl+">":"",
+    const body=originals.map(item=>[item.body,item.sourceUrl?"<"+item.sourceUrl+">":"",
      item.attachments.length?t("attachments")+item.attachments.map(asset=>asset.name).join("、"):""].filter(Boolean).join("\n\n")).join("\n\n---\n\n");
     draft={items:originals,originals,title:"",body};
    }
@@ -178,11 +177,11 @@ export function CapsulesView(p:ViewProps){
    if(review())return;
    if(!selecting())return void inspect(item.capsuleId);
    if(selected())marked.set(marked().filter(row=>row.capsuleId!==item.capsuleId));
-   else if(!item.reviewId&&marked().length<selectionLimit)marked.set([...marked(),item]);
+   else if(!item.reviewId)marked.set([...marked(),item]);
   }
   return <View style={{...card(),width:cell,borderColor:active()?blend(theme().accent,theme().surface,.5):theme()["border-soft"]}} hoverStyle={{borderColor:theme().border}}>
    <View role={selecting()?"checkbox":"button"} focusable accessibilityLabel={item.preview} accessibilityState={{checked:selected()}} focusVisibleStyle={ring()} onPress={press}
-    disabled={!!review()||selecting()&&(!!item.reviewId||!selected()&&marked().length>=selectionLimit)}
+    disabled={!!review()||selecting()&&!!item.reviewId}
     style={{padding:12,paddingRight:selecting()?36:12,gap:8,flex:1,minHeight:48}}>
     {selecting()&&<View class="absolute items-center justify-center" style={{right:12,top:12,width:15,height:15,borderRadius:3,borderCurve:"continuous",borderWidth:1,borderColor:item.reviewId?theme().border:theme()["text-muted"],backgroundColor:selected()?fill().background:"transparent"}}>
      {selected()&&<Icon name="reeflat-check" size={13} color={fill().color}/>}</View>}

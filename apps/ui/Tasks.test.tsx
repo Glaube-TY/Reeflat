@@ -95,26 +95,32 @@ test("任务同版本返回保留已呈现列表，首次、变化和失败允�
  expect(needsTaskRefresh(2,2,true)).toBe(true);
 });
 
-test("正文拒绝异版分页、保存后回读换版与超限输入",async()=>{
+test("正文拒绝异版分页、保存后回读换版与两兆以上输入",async()=>{
  let reads=0;
  const mixed=createTasksClient(async()=>({fileId:"f",revision:7,versionId:++reads===1?"a":"b",text:"x",nextOffset:reads===1?1:null}));
  expect(await mixed.body("t").then(()=>false,()=>true)).toBe(true);
- const sent:string[]=[],calls:string[]=[],text="a".repeat(1023)+"🌊\ufeff";
+ const sent:string[]=[],text="a".repeat(8191)+"🌊\ufeff"+'"\\中🌊\r\n'.repeat(200000);
+ const total=new TextEncoder().encode(text).length;
+ let received=0;
+ expect(total>2*1024*1024).toBe(true);
  const api=createTasksClient(async(operation,input)=>{
-  calls.push(operation);
+
   if(operation==="body-begin")return null;
   if(operation==="body-state")return {status:"uploading",revision:1,receivedBytes:0,ready:false};
   if(operation==="body-append"){
-   sent.push((input as {text:string}).text);
-   return {status:"uploading",revision:sent.length+1,receivedBytes:new TextEncoder().encode(sent.join("")).length,ready:sent.length===2};
+   const part=input as {text:string;offset:number};
+   expect(part.offset).toBe(received);
+   const bytes=new TextEncoder().encode(part.text).length;
+   expect(bytes<=8192).toBe(true);
+   received+=bytes;
+   sent.push(part.text);
+   return {status:"uploading",revision:sent.length+1,receivedBytes:String(received),ready:received===total};
   }
   if(operation==="body-commit")return {status:"committed",fileId:"f",revision:8};
   if(operation==="body-read")return {fileId:"f",revision:9,text:"其他正文",nextOffset:null};
   throw Error(operation);
  },{allocateId:async()=>"request"});
  const before={fileId:"f",revision:7};
- expect(await api.saveBody("t",before,"🌊".repeat(262144)+"x").then(()=>"",e=>e.code)).toBe("body_too_large");
- expect(calls).toEqual([]);
  const saved=await api.saveBody("t",before,text);
  expect(sent.join("")).toBe(text);
  expect("superseded" in saved&&saved.superseded).toBe(true);

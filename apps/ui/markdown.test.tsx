@@ -276,7 +276,7 @@ test("巨段窗口增删与页首插入保留全部字符与唯一身份",()=>{
  expect(next.at(1).id).toBe(old.at(0).id);
 });
 
-test("删除时收齐组合词，另存超限保稿，缩短后按同一新身份分片重试",async()=>{
+test("删除时收齐组合词，另存遇存储拒绝保稿，按同一新身份原文分片重试",async()=>{
  let allocated=1000;
  const app=await open("./NoteEditorWitness.tsx",{platform:"windows",host:{handlers:{command:(packet:unknown)=>JSON.stringify({ok:true,id:JSON.parse(String(packet)).id,result:"01000000-0000-7000-8000-"+String(++allocated).padStart(12,"0")})}}});
  try{

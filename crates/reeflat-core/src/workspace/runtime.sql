@@ -133,3 +133,22 @@ CREATE TABLE store_generation (
  store_group_id TEXT NOT NULL, core_id TEXT NOT NULL, state_id TEXT NOT NULL,
  committed INTEGER NOT NULL CHECK(committed IN (0,1))
 ) STRICT;
+CREATE TABLE document_stages (
+ request_id TEXT PRIMARY KEY,
+ installation_id TEXT NOT NULL,
+ module_key TEXT NOT NULL,
+ file_id TEXT NOT NULL,
+ object_id TEXT NOT NULL UNIQUE,
+ reserved INTEGER NOT NULL CHECK(reserved>=0),
+ state TEXT NOT NULL,
+ state_hash TEXT NOT NULL,
+ created_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE document_seals (
+ object_id TEXT PRIMARY KEY,
+ version_id TEXT NOT NULL,
+ size INTEGER NOT NULL CHECK(size>=0),
+ content_hash TEXT NOT NULL,
+ signing_key BLOB NOT NULL,
+ revisions TEXT NOT NULL
+) STRICT;

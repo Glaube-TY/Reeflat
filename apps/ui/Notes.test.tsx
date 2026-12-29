@@ -42,6 +42,33 @@ test("宿主附件在资源库保留原始长度并按授权导出",async()=>{
  expect(calls.join(",")).toBe("asset-begin,asset-list,asset-read");
 });
 
+test("大文件粘贴只读取分片，宿主收据核对后再发布",async()=>{
+ let calls=0,received=0,operations=0;
+ const size=2*1024*1024+23;
+ const asset=createAssetClient(async<T,>(operation:string,input:unknown)=>{
+  operations++;
+  expect(operation).toBe("asset-begin");
+  expect((input as {ticket:string}).ticket).toBe("complete");
+  return {status:"reused",asset:{hash:"verified",size:String(size)}} as T;
+ },{allocateId:async()=>newReeflatId(),paste:async(bytes,part)=>{
+  expect(part.upload).toBe(calls?String(calls):"");
+  expect(part.offset).toBe(String(received));
+  expect(part.size).toBe(String(size));
+  expect(bytes.length<=524288).toBe(true);
+  calls++;received+=bytes.length;
+  if(received<size)return {upload:String(calls),offset:String(received)};
+  expect(bytes[bytes.length-1]).toBe(29);
+  return {ticket:"complete",hash:"verified",size:String(size)};
+ }});
+ const source=new Uint8Array(size);
+ source[size-1]=29;
+ const selected=new File([source],"notes.csv");
+ const result=await asset.importAsset(selected);
+ expect(result.size).toBe(String(size));
+ expect(calls).toBe(5);
+ expect(operations).toBe(1);
+});
+
 test("附件复用前核对本地字节摘要",async()=>{
  const expected="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
  const assets=createAssetClient(async<T,>(operation:string,input:unknown)=>{
@@ -121,13 +148,12 @@ test("仅移动卡片的显式交互携带当前代次，拒绝后不重发",asy
  }
 });
 
-test("新身份分片保存跨 UTF-8 边界，超限一字节不提交",async()=>{
- const fileId=newReeflatId(),requestId=newReeflatId(),limit=4194304;
+test("跨 UTF-8 边界分片写入可超过一千零二十四帧",async()=>{
+ const fileId=newReeflatId(),requestId=newReeflatId(),limit=8388609;
  const raw=createNote(fileId,"文档",new Date().toISOString(),"",["标签"],null).source;
  const source=raw+"a".repeat(8191-new TextEncoder().encode(raw).length)+"🌊"+"b".repeat(limit-8195),received=new Uint8Array(limit);
- let offset=0,revision=0,calls=0;
+ let offset=0,revision=0;
  const client=createNotesClient(async(operation,input)=>{
-  calls++;
   const part=input as {revision:number;offset:number;contentBase64:string};
   if(operation==="workspace")return {items:[],totalCount:0,nextCursor:null};
   if(operation==="check-title")return {error:null};
@@ -135,15 +161,38 @@ test("新身份分片保存跨 UTF-8 边界，超限一字节不提交",async()=
   if(operation==="source-commit")return {status:"committed",fileId,requestId,revision:1,versionId:newReeflatId()};
   if(operation==="source-append"){
    const bytes=Uint8Array.from(atob(part.contentBase64),char=>char.charCodeAt(0));
-   if(part.offset!==offset||part.revision!==revision||bytes.length!==8192)throw Error("slice");
+   if(part.offset!==offset||part.revision!==revision||!bytes.length||bytes.length>8192)throw Error("slice");
+   new TextDecoder("utf-8",{fatal:true}).decode(bytes);
    received.set(bytes,offset);offset+=bytes.length;revision++;
    if(revision%16===0)await new Promise(resolve=>setTimeout(resolve,0));
   }else if(operation!=="source-begin")throw Error(operation);
   return {status:"uploading",fileId,requestId,revision,expectedRevision:0,totalBytes:limit,receivedBytes:offset,ready:offset===limit};
  });
  expect((await client.writeSource(fileId,requestId,0,source)).status).toBe("committed");
- expect(revision).toBe(512);expect(new TextDecoder().decode(received)===source).toBe(true);
- const before=calls;
- const failure=await client.writeSource(fileId,newReeflatId(),0,source+"x").catch(error=>error);
- expect(failure.phase).toBe("not-submitted");expect(failure.cause.code).toBe("body_too_large");expect(calls).toBe(before);
+ expect(revision>1024).toBe(true);expect(new TextDecoder().decode(received)===source).toBe(true);
+},60000);
+
+test("原生导入只提交暂存身份，回读跨帧保持授权与外部原文",async()=>{
+ const fileId=newReeflatId(),requestId=newReeflatId(),versionId=newReeflatId(),readTicket=newReeflatId(),contentHash="a".repeat(64);
+ const body="\ufeff---\r\nid: "+newReeflatId()+"\r\n---\r\n"+"🌊".repeat(1100)+"\r\n";
+ const source=createNote(fileId,"Voyage",new Date().toISOString(),body).source;
+ const bytes=new TextEncoder().encode(source),operations:string[]=[];
+ const client=createNotesClient(async(operation,input)=>{
+  operations.push(operation);
+  if(operation==="source-commit"){
+   expect(input).toEqual({requestId,revision:7});
+   return {status:"committed",fileId,requestId,revision:1,versionId,size:bytes.length,contentHash};
+  }
+  if(operation==="publish")return {status:"ready",fileId,revision:1};
+  if(operation!=="read-chunk")throw Error(operation);
+  const part=input as {offset:number;readTicket?:string};
+  if(part.offset&&part.readTicket!==readTicket)throw Error("ticket");
+  const end=Math.min(bytes.length,part.offset+3);
+  return {fileId,revision:1,versionId,fileExtension:"md",mime:"text/markdown",size:String(bytes.length),readTicket,contentHash,
+   offset:String(part.offset),nextOffset:end===bytes.length?null:String(end),contentBase64:btoa(String.fromCharCode(...bytes.subarray(part.offset,end)))};
+ });
+ await client.importDocument({title:"Voyage",fileId,requestId,revision:7,totalBytes:String(bytes.length),contentHash});
+ expect(operations.join(",")).toBe("source-commit,publish");
+ expect((await client.read(fileId)).note.body).toBe(body);
+ expect(operations.length>1026).toBe(true);
 },30000);

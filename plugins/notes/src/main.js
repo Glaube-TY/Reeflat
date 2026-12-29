@@ -3,7 +3,7 @@ import {registerOperation,registerView,registerEntitySource,invokeApi,openEntity
 import {isReeflatId} from '@reeflat/contracts';
 import {mergeNote} from './merge.ts';
 import {isDocumentIcon} from '../../../sdk/plugin/document-icon.js';
-import {notePaths,notePathSteps,proposedPaths,titleKey,validTopicFolder} from './paths.ts';
+import {noteNameError,notePaths,notePathSteps,proposedPaths,titleKey,validTopicFolder} from './paths.ts';
 import {isNoteFile,matchBodyChunk,searchNotePage} from './search.js';
 import {registerResources,repairReferenceFile,referenceLocation,prepareReferenceLocation} from './resources.js';
 import {markdownReferences} from '../../../packages/markdown/src/references.ts';
@@ -209,10 +209,11 @@ registerNotes('calendar-items', async ({from,until,locale,summary,cursor}) => {
 });
 
 async function readNoteHeader(fileId, revision, inspectPrefix, deleted = false) {
-  let pinned = revision;
+  let pinned = revision,ticket;
   const header = await readHeader(async offset => {
-    const chunk = await readTextFileChunk(fileId, { offset, ...(pinned === undefined ? {} : { revision: pinned }), ...(deleted ? {deleted:true} : {}) });
+    const chunk = await readTextFileChunk(fileId, { offset, ...(pinned === undefined ? {} : { revision: pinned }), ...(ticket?{readTicket:ticket}:{}), ...(deleted ? {deleted:true} : {}) });
     pinned ??= chunk.revision;
+    ticket ??= chunk.readTicket;
     return chunk;
   }, inspectPrefix);
   summary(header.file, header.fields);
@@ -884,15 +885,30 @@ registerNotes('set-tags',editMetadata);
 registerNotes('set-icon',editMetadata);
 registerNotes('read',async ({fileId})=>{const file=await readNote(fileId);boundedSource(file.text,fileId);return file;});
 registerNotes('read-chunk',async input=>{
-  const chunk=await readFileChunk(input.fileId,{offset:input.offset??0,...(input.revision===undefined?{}:{revision:input.revision})});
+  const chunk=await readFileChunk(input.fileId,{offset:input.offset??0,...(input.revision===undefined?{}:{revision:input.revision}),...(input.readTicket?{readTicket:input.readTicket}:{})});
   if(!input.includeTitle)return chunk;
   return {...chunk,title:(await noteSummary(chunk)).title};
 });
 registerNotes('source-begin',async input=>{
   const snapshot=await listFiles({limit:1,fileExtension:'md'}),original=input.expectedRevision>0?await readNoteHeader(input.fileId):null;
   if(original&&(original.file.revision!==input.expectedRevision||input.expectedVersionId!==undefined&&input.expectedVersionId!==original.file.versionId))rejectOperation('conflict');
-  const {expectedVersionId,...request}=input;
-  return progress(await beginFileWrite({...request,...(request.expectedRevision===0?{path:'docs/'+request.fileId+'.md'}:{}),expectedState:snapshot.state,fileExtension:'md',mime:'text/markdown'}));
+  const {expectedVersionId,newNote,...request}=input;
+  let prefix='',headerBytes=0;
+  if(newNote){
+    if(original||expectedVersionId!==undefined||noteNameError(newNote.title)||!/^(0|[1-9]\d*)$/.test(String(request.totalBytes)))rejectOperation('invalid_argument');
+    const parentId=newNote.parentId??null;
+    const path=await creationPath(request.fileId,newNote.title,parentId);
+    await materializeFile(request.fileId,{revision:0,path,checkOnly:true});
+    prefix=buildNote(request.fileId,newNote.title,newNote.createdAt,'',[],parentId).source;
+    headerBytes=utf8Length(prefix);
+    request.totalBytes=String(BigInt(request.totalBytes)+BigInt(headerBytes));
+  }
+  const state=progress(await beginFileWrite({...request,...(request.expectedRevision===0?{path:'docs/'+request.fileId+'.md'}:{}),expectedState:snapshot.state,fileExtension:'md',mime:'text/markdown'}));
+  if(!prefix||state.status!=='uploading')return state;
+  if(state.receivedBytes===0)return {...await appendFileWrite({requestId:input.requestId,revision:state.revision,offset:0,text:prefix}),headerBytes};
+  const first=await readFileWriteTextChunk(input.requestId,{offset:0,revision:state.revision,maxTextBytes:headerBytes});
+  if(first.text!==prefix)rejectOperation('conflict');
+  return {...state,headerBytes};
 });
 registerNotes('source-append',input=>appendFileWrite(input));
 registerNotes('source-state',async ({requestId})=>progress(await fileWriteState(requestId)));
@@ -939,14 +955,13 @@ async function readCompleteSource(fileId,revision,versionId){
  if(versionId!==undefined&&first.versionId!==versionId)rejectOperation('conflict');
  const key=first.versionId,cached=completeSources.get(key);if(cached!==undefined)return cached;
  let source='',offset=0;
- for(let step=0;step<2048;step++){
-  const chunk=step===0?first:await readTextFileChunk(fileId,{revision,offset});
+ for(;;){
+  const chunk=offset===0?first:await readTextFileChunk(fileId,{revision,offset,...(first.readTicket?{readTicket:first.readTicket}:{})});
   if(chunk.versionId!==first.versionId||chunk.contentHash!==first.contentHash||chunk.size!==first.size||chunk.fileId!==fileId||chunk.revision!==first.revision||chunk.offset!==offset)rejectOperation('conflict');
   source+=chunk.text;
   if(chunk.nextOffset===null){if(source.length<=131072){let units=[...completeSources.values()].reduce((sum,value)=>sum+value.length,0);while(completeSources.size>=8||units+source.length>262144){const oldest=completeSources.keys().next().value;units-=completeSources.get(oldest).length;completeSources.delete(oldest);}completeSources.set(key,source);}return source;}
-  if(chunk.nextOffset<=offset)rejectOperation('conflict');offset=chunk.nextOffset;
+  if(!Number.isSafeInteger(chunk.nextOffset)||chunk.nextOffset<=offset||chunk.nextOffset>=first.size)rejectOperation('conflict');offset=chunk.nextOffset;
  }
- rejectOperation('body_too_large');
 }
 registerResources(registerNotes,{tree:prepareTree,referenceNodes});
 registerNotes('outline',async({fileId,revision,offset=0})=>{const header=await readNoteHeader(fileId,revision),source=await readCompleteSource(fileId,header.file.revision),body=parseNote(source,fileId).body;if(body.length>65536)rejectOperation('body_too_large');const headings=markdownHeadings(body);if(!Number.isSafeInteger(offset)||offset<0)rejectOperation('invalid_argument');return {revision:header.file.revision,items:headings.slice(offset,offset+5),nextOffset:offset+5<headings.length?offset+5:null};});

@@ -26,10 +26,45 @@ impl<T: Read + std::io::Seek + Send> Source for T {}
 enum Grant {
     Upload(Incoming),
     Download(AttachmentReader),
+    Open { _copy: ReadOnlyCopy },
 }
-#[derive(Default)]
-pub(super) struct Grants(Mutex<BTreeMap<String, (Instant, String, Grant)>>);
+pub(super) struct ReadOnlyCopy {
+    guard: File,
+    path: PathBuf,
+    _pin: Pin,
+    _stage: Staging,
+}
+#[cfg(windows)]
+impl Drop for ReadOnlyCopy {
+    fn drop(&mut self) {
+        if identity(&self.guard).is_ok_and(|key| file_id(&self.path) == Ok(key))
+            && let Ok(metadata) = self.guard.metadata()
+        {
+            let mut permissions = metadata.permissions();
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(&self.path, permissions);
+        }
+    }
+}
+#[derive(Default, Clone)]
+pub(super) struct Grants(Arc<Mutex<BTreeMap<String, (Instant, String, Grant)>>>);
 impl Grants {
+    pub(super) fn dispatch(
+        &self,
+        generation: &str,
+        copy: ReadOnlyCopy,
+        launch: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        copy._pin.verify()?;
+        let path = copy.path.clone();
+        require(identity(&copy.guard)? == file_id(&path)?, CHANGED)?;
+        let ticket = self.put(generation, Grant::Open { _copy: copy })?;
+        if let Err(error) = launch(&path) {
+            self.0.lock().unwrap().remove(&ticket);
+            return Err(error);
+        }
+        Ok(())
+    }
     fn put(&self, generation: &str, grant: Grant) -> Result<String> {
         let mut entries = self.0.lock().unwrap();
         entries.retain(|_, (created, scope, _)| {
@@ -79,6 +114,18 @@ impl Stores {
         hash: String,
         extension: String,
     ) -> Result<String> {
+        let reader = self.attachment_reader(object, relative, size, hash, extension)?;
+        self.attachments
+            .put(&self.g.generation, Grant::Download(reader))
+    }
+    pub(super) fn attachment_reader(
+        &self,
+        object: &str,
+        relative: &str,
+        size: u64,
+        hash: String,
+        extension: String,
+    ) -> Result<AttachmentReader> {
         let packed = database::payload(&self.db[1], object)?;
         let source: Box<dyn Source> = if let Some(bytes) = packed {
             require(bytes.len() as u64 == size && digest(&bytes) == hash, BAD)?;
@@ -88,15 +135,12 @@ impl Stores {
             require(file.metadata()?.len() == size, BAD)?;
             Box::new(file)
         };
-        self.attachments.put(
-            &self.g.generation,
-            Grant::Download(AttachmentReader {
-                source,
-                size,
-                hash,
-                extension,
-            }),
-        )
+        Ok(AttachmentReader {
+            source,
+            size,
+            hash,
+            extension,
+        })
     }
 }
 pub struct AttachmentReader {
@@ -111,6 +155,52 @@ impl Read for AttachmentReader {
     }
 }
 impl AttachmentReader {
+    pub(super) fn read_only_copy(mut self, folder: &Path, name: &str) -> Result<ReadOnlyCopy> {
+        require(leaf(name), DENIED)?;
+        require(
+            self.size <= snapshots::available(folder)?.1.saturating_sub(RESERVE),
+            Error("insufficient_space"),
+        )?;
+        let stage = Staging::new(folder)?;
+        let pin = Pin::new(&stage.path)?;
+        let path = stage.path.join(name);
+        let mut output = File::create_new(&path)?;
+        let key = identity(&output)?;
+        self.copy_verified(&mut output)?;
+        output.sync_all()?;
+        drop(output);
+        pin.verify()?;
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1).custom_flags(0x00200000);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let guard = options.open(&path)?;
+        require(identity(&guard)? == key && file_id(&path)? == key, CHANGED)?;
+        let copy = ReadOnlyCopy {
+            guard,
+            path,
+            _pin: pin,
+            _stage: stage,
+        };
+        let mut permissions = copy.guard.metadata()?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&copy.path, permissions)?;
+        require(
+            copy.guard.metadata()?.permissions().readonly()
+                && copy.guard.metadata()?.len() == self.size
+                && reeflat_contract::sha256(&copy.guard).map_err(|_| BAD)? == self.hash,
+            CHANGED,
+        )?;
+        Ok(copy)
+    }
     pub fn can_open(&self, name: &str) -> bool {
         name.rsplit_once('.')
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(&self.extension))
@@ -227,6 +317,27 @@ impl Root {
             prefix: Vec::new(),
             output: None,
         })
+    }
+    pub(super) fn open_attachment(
+        &self,
+        ticket: &str,
+        name: &str,
+        launch: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let reader = self.take_attachment(ticket)?;
+        require(reader.can_open(name), DENIED)?;
+        let (folder, generation, grants) = {
+            let stores = self.inner.lock().unwrap();
+            stores.check()?;
+            (
+                stores.path.join("files/.platform"),
+                stores.g.generation.clone(),
+                stores.attachments.clone(),
+            )
+        };
+        let copy = reader.read_only_copy(&folder, name)?;
+        require(self.ready_generation()?.generation == generation, CHANGED)?;
+        grants.dispatch(&generation, copy, launch)
     }
     pub(super) fn take_attachment(&self, ticket: &str) -> Result<AttachmentReader> {
         let stores = self.inner.lock().unwrap();

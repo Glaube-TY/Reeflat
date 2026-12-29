@@ -17,6 +17,7 @@ pub(super) const ACTIONS: &[&str] = &[
     "application.open-logs",
     "application.save",
     "attachment.pick",
+    "document.pick",
     "attachment.paste",
     "attachment.preview",
     "attachment.open",
@@ -68,30 +69,25 @@ pub(super) fn filter(operation: &str, reply: &mut Value, scan: &Mutex<Option<Str
 impl Settings {
     fn open_attachment(&self, input: &Value) -> Result<Value, &'static str> {
         let name = attachment_name(input)?;
-        let mut source = self
-            .host
-            .take_attachment(input["ticket"].as_str().ok_or("invalid_argument")?)
+        self.host
+            .open_attachment(
+                input["ticket"].as_str().ok_or("invalid_argument")?,
+                name,
+                |path| crate::system::launch(path.as_os_str()),
+            )
             .map_err(|error| error.0)?;
-        if !source.can_open(name) {
-            return Err("forbidden");
-        }
-        let failure = "storage_error";
-        let folder = self
-            .profile
-            .join("open")
-            .join(reeflat_contract::ordered_id().map_err(|_| failure)?);
-        std::fs::create_dir_all(&folder).map_err(|_| failure)?;
-        let path = folder.join(name);
-        let mut output = std::fs::File::create_new(&path).map_err(|_| failure)?;
-        source.copy_verified(&mut output).map_err(|error| error.0)?;
-        drop(output);
-        crate::system::launch(path.as_os_str()).map_err(|error| error.0)?;
         Ok(json!(true))
     }
-    fn pick_attachment(&self, parent: usize) -> Result<Value, &'static str> {
-        let Some(path) = choose(parent, true, false, Some(""))? else {
+    fn pick_file(&self, parent: usize, document: bool) -> Result<Value, &'static str> {
+        let Some(path) = choose(parent, true, false, Some(""), document)? else {
             return Ok(json!(false));
         };
+        if document {
+            return Ok(self
+                .host
+                .stage_selected_note(&path)
+                .unwrap_or_else(|error| json!({"error":error.0})));
+        }
         use std::os::windows::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -129,6 +125,7 @@ impl Settings {
                 || action == "attachment.preview"
                 || action == "attachment.paste"
                 || action == "attachment.pick"
+                || action == "document.pick"
                 || action == "difference.upload"
                 || action == "application.save"
                     && matches!(v["kind"].as_str(), Some("difference" | "attachment")))
@@ -137,6 +134,7 @@ impl Settings {
             let external = action == "attachment.open";
             let preview = action == "attachment.preview";
             let pick = action == "attachment.pick";
+            let document = action == "document.pick";
             let paste = action == "attachment.paste";
             let attachment = !upload && v["kind"] == "attachment";
             let key = v["id"].as_str().unwrap_or_default().to_owned();
@@ -163,8 +161,8 @@ impl Settings {
                         .host
                         .paste_attachment(input.as_ref().unwrap())
                         .map_err(|error| error.0)
-                } else if pick {
-                    controls.pick_attachment(parent)
+                } else if pick || document {
+                    controls.pick_file(parent, document)
                 } else if attachment {
                     save_attachment(&controls.host, parent, input.as_ref().unwrap())
                 } else {
@@ -189,7 +187,7 @@ impl Settings {
         }
     }
     fn transfer(&self, parent: usize, upload: bool, key: &str) -> Result<Value, &'static str> {
-        let Some(path) = choose(parent, upload, false, None)? else {
+        let Some(path) = choose(parent, upload, false, None, false)? else {
             return Ok(json!(false));
         };
         let progress = |offset: u64, size: u64| {
@@ -330,7 +328,7 @@ impl Settings {
                 if content.len() > 1 << 20 {
                     return Err(invalid);
                 }
-                let Some(path) = choose(parent, false, true, None)? else {
+                let Some(path) = choose(parent, false, true, None, false)? else {
                     return Ok(json!(false));
                 };
                 std::fs::write(path, content).map_err(|_| "storage_error")?;
@@ -404,7 +402,7 @@ fn attachment_content(encoded: &str) -> Result<Vec<u8>, &'static str> {
 }
 fn save_attachment(host: &Host, parent: usize, input: &Value) -> Result<Value, &'static str> {
     let name = attachment_name(input)?;
-    let Some(path) = choose(parent, false, false, Some(name))? else {
+    let Some(path) = choose(parent, false, false, Some(name), false)? else {
         return Ok(json!(false));
     };
     let failure = "storage_error";
@@ -438,6 +436,7 @@ fn choose(
     upload: bool,
     diagnostics: bool,
     attachment: Option<&str>,
+    document: bool,
 ) -> Result<Option<PathBuf>, &'static str> {
     use windows::Win32::UI::Controls::Dialogs::*;
     let invalid = "invalid_argument";
@@ -465,7 +464,9 @@ fn choose(
         }) | OFN_NOCHANGEDIR
             | OFN_DONTADDTORECENT
             | OFN_PATHMUSTEXIST,
-        lpstrFilter: if attachment.is_some() {
+        lpstrFilter: if document {
+            w!("Markdown / Text\0*.md;*.markdown;*.txt;*.text\0")
+        } else if attachment.is_some() {
             w!("*\0*.*\0")
         } else if diagnostics {
             w!("Text\0*.txt\0")

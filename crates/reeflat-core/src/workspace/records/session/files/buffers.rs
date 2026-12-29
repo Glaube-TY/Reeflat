@@ -11,7 +11,7 @@ impl Session<'_> {
         revision: i64,
         bytes: &[u8],
     ) -> Result<()> {
-        require(db.query_row("SELECT count(*)<4096 AND coalesce(sum(total_bytes),0)+?<=41943040 AND count(*) FILTER(WHERE installation_id=? AND module_key=?)<128 FROM plugin_file_uploads",
+        require(db.query_row("SELECT count(*)+(SELECT count(*) FROM document_stages)<4096 AND coalesce(sum(total_bytes),0)+?<=41943040 AND count(*) FILTER(WHERE installation_id=?2 AND module_key=?3)+(SELECT count(*) FROM document_stages WHERE installation_id=?2 AND module_key=?3)<128 FROM plugin_file_uploads",
             params![control.size,self.installation,self.module],|row| row.get(0))?,LIMIT)?;
         require(
             db.execute(

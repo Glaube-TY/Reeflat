@@ -204,6 +204,12 @@ fn ensure_capacity(runtime: &Connection, request: &str, outstanding: i64, free: 
     let mut remaining = free
         .checked_sub(64 << 20)
         .ok_or(Error("insufficient_storage"))?;
+    let mut documents = runtime.prepare_cached("SELECT reserved FROM document_stages")?;
+    for reserved in documents.query_map([], |row| row.get::<_, u64>(0))? {
+        remaining = remaining
+            .checked_sub(reserved?)
+            .ok_or(Error("insufficient_storage"))?;
+    }
     let mut reserved = runtime.prepare_cached(
         "SELECT bytes-received FROM sparse_uploads WHERE request<>? AND received<bytes LIMIT 16",
     )?;

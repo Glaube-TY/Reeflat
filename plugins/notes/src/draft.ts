@@ -142,7 +142,6 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
    const reason=error instanceof WriteAttemptError?error.cause:error;
    status.set(t("unsaved"));
    if(error instanceof NoteMergeError){merge.set(true);problem.set(t("mergeRequired"));}
-   else if(reason instanceof OperationError&&reason.code==="body_too_large")problem.set(t("shortenNote"));
    else if(reason instanceof NoteTitleError)titleError.set(titleErrorText(reason.reason,zh));
    else if(error instanceof WriteAttemptError&&["committed","unknown"].includes(error.phase))watch({before,submitted,requestId,creating:false});
    else if(reason instanceof OperationError&&reason.code==="conflict"&&++conflicts<=3){status.set(t("mergingChanges"));schedule(350);}
@@ -216,7 +215,7 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
   }catch(error){
    if(error instanceof NoteTitleError||error instanceof WriteAttemptError&&["not-submitted","rejected"].includes(error.phase)){
     if(error instanceof NoteTitleError)titleError.set(titleErrorText(error.reason,zh));
-    failedCreation.set(true);problem.set(t(error instanceof WriteAttemptError&&error.cause instanceof OperationError&&error.cause.code==="body_too_large"?"shortenNote":"notSavedYourInputIsKeptRetry"));status.set(t("unsaved"));
+    failedCreation.set(true);problem.set(t("notSavedYourInputIsKeptRetry"));status.set(t("unsaved"));
    }else watch({before:initial,submitted:initial,requestId,creating:true});
    return false;
   }finally{creating.set(false);if(!failedCreation()&&pending())schedule();}

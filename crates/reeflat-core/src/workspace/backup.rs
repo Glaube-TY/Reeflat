@@ -364,6 +364,9 @@ impl Archive<'_> {
                         | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
                 )?;
                 recovery::verify_store(self.path, &image, i, self.g)?;
+                if i == 3 {
+                    recovery::document_stages(self.path, &image, self.g, true)?;
+                }
             }
             add(
                 &format!("{GENERATIONS}/{}/{role}.sqlite", self.g.generation),
@@ -629,6 +632,7 @@ pub(super) fn unpack(
     )?;
     recovery::layout(stage, &g)?;
     recovery::inspect(stage, &g, false)?;
+    recovery::document_stages(stage, &database::read_role(stage, &g, 3)?, &g, true)?;
     if let Some(s) = snapshot
         && !present(&stage.join(RECOVERY))?
     {

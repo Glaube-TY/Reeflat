@@ -34,6 +34,9 @@ impl Cut {
             )?;
             for table in tables.query_map([], |r| r.get::<_, String>(0))? {
                 let name = table?;
+                if name == "document_seals" {
+                    continue;
+                }
                 let name = name.replace('"', "\"\"");
                 let selection = if name == "file_payloads" {
                     "object_id"

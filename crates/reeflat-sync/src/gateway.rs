@@ -22,6 +22,34 @@ mod agent;
 #[cfg(any(windows, target_os = "linux"))]
 mod cache;
 mod runs;
+enum Upload {
+    Attachment(reeflat_core::workspace::AttachmentWriter),
+    Document(String),
+}
+
+struct DocumentBody {
+    chunks: mpsc::Receiver<Option<Vec<u8>>>,
+    current: io::Cursor<Vec<u8>>,
+    complete: bool,
+}
+
+impl io::Read for DocumentBody {
+    fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+        while !self.complete && !destination.is_empty() {
+            let count = io::Read::read(&mut self.current, destination)?;
+            if count != 0 {
+                return Ok(count);
+            }
+            match self.chunks.blocking_recv() {
+                Some(Some(chunk)) => self.current = io::Cursor::new(chunk),
+                Some(None) => self.complete = true,
+                None => return Err(io::ErrorKind::UnexpectedEof.into()),
+            }
+        }
+        Ok(0)
+    }
+}
+
 pub struct Gateway {
     pub host: Option<Arc<Host>>,
     pub hub: Option<Arc<SyncHub>>,
@@ -196,6 +224,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         "mcp-session-id",
         "mcp-protocol-version",
         "x-reeflat-context",
+        "x-reeflat-document",
         "x-reeflat-extension-ticket",
         crate::clients::HEADER,
     ] {
@@ -259,7 +288,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         );
         return response;
     }
-    if path.starts_with("/api/attachments/") {
+    if path.starts_with("/api/attachments/") || path == "/api/documents/import" {
         if parts.method != "POST" || field("origin") != cfg.origin || parts.uri.query().is_some() {
             return reject(403);
         }
@@ -321,6 +350,30 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             || field("x-reeflat-context") != host.context()
         {
             return reject(403);
+        }
+        if path == "/api/attachments/paste" && media == "application/octet-stream" {
+            let mut fields = field("x-reeflat-paste").split(':');
+            let (Some(upload), Some(size), Some(offset), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return reject(400);
+            };
+            let Ok(bytes) = to_bytes(body, 512 << 10).await else {
+                return reject(400);
+            };
+            if !server.authenticated(bearer) || server.bind_client(bearer, client).is_none() {
+                return reject(403);
+            }
+            let client = client.to_owned();
+            let (upload, size, offset) = (upload.to_owned(), size.to_owned(), offset.to_owned());
+            return tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                host.paste_slice(&client, &upload, &size, &offset, &bytes)
+                    .map(|value| Json(value).into_response())
+                    .unwrap_or_else(|_| reject(422))
+            })
+            .await
+            .unwrap_or_else(|_| reject(500));
         }
         if matches!(path, "/api/attachments/grant" | "/api/attachments/preview")
             && media == "application/json"
@@ -395,23 +448,53 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             };
             return Json(writer.shortage().unwrap_or_else(|| json!({}))).into_response();
         }
-        if path != "/api/attachments/upload" || media != "application/octet-stream" {
+        let document = path == "/api/documents/import";
+        if !document && path != "/api/attachments/upload" || media != "application/octet-stream" {
             return reject(415);
         }
         let Some(size) = reeflat_core::workspace::attachment_length(field("content-length")) else {
             return reject(411);
         };
-        let Ok(mut writer) = host.attachment_writer(Some(size)) else {
-            return reject(400);
+        let upload = if document {
+            let Ok(name) =
+                percent_encoding::percent_decode_str(field("x-reeflat-document")).decode_utf8()
+            else {
+                return reject(400);
+            };
+            Upload::Document(name.into_owned())
+        } else {
+            let Ok(writer) = host.attachment_writer(Some(size)) else {
+                return reject(400);
+            };
+            if let Some(detail) = writer.shortage() {
+                return (StatusCode::INSUFFICIENT_STORAGE, Json(detail)).into_response();
+            }
+            Upload::Attachment(writer)
         };
-        if let Some(detail) = writer.shortage() {
-            return (StatusCode::INSUFFICIENT_STORAGE, Json(detail)).into_response();
-        }
         const WRITE_SIZE: usize = 256 * 1024;
         let (tx, mut rx) = mpsc::channel::<Option<Vec<u8>>>(8);
         let mut buffer = Vec::with_capacity(WRITE_SIZE);
         let pending = tokio::task::spawn_blocking(move || {
             let _slot = slot;
+            let mut writer = match upload {
+                Upload::Attachment(writer) => writer,
+                Upload::Document(name) => {
+                    let mut body = DocumentBody {
+                        chunks: rx,
+                        current: io::Cursor::new(Vec::new()),
+                        complete: false,
+                    };
+                    return match host.stage_note(&name, Some(size), &mut body) {
+                        Ok(receipt) if body.complete => Json(receipt).into_response(),
+                        Ok(_) => reject(400),
+                        Err(error) => (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({"error":error.0})),
+                        )
+                            .into_response(),
+                    };
+                }
+            };
             while let Some(part) = rx.blocking_recv() {
                 match part {
                     Some(bytes) => {

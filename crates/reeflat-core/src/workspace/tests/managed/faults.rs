@@ -22,6 +22,7 @@ fn no_staging(root: &Root, plugin: &Session<'_>) -> Result<()> {
     let stores = root.inner.lock().unwrap();
     for table in [
         "plugin_file_uploads",
+        "document_stages",
         "plugin_file_buffers",
         "plugin_file_write_intents",
     ] {
@@ -142,7 +143,12 @@ fn upload_capacity_counts_reserved_bytes_and_releases_slots() -> Result<()> {
             begin_upload(&plugin, request, size)?;
         }
         assert_eq!(begin_upload(&plugin, 600, size)?["receivedBytes"], 0);
-        assert_eq!(begin_upload(&plugin, 800, 1), Err(Error("body_too_large")));
+        if count == 128 {
+            assert_eq!(begin_upload(&plugin, 800, 1), Err(Error("body_too_large")));
+        } else {
+            begin_upload(&plugin, 800, 1)?;
+            discard_upload(&plugin, 800, 0)?;
+        }
         let pending = call(&plugin, "files.pending", Value::Null)?;
         assert_eq!(pending.as_array().unwrap().len(), count as usize);
         discard_upload(&plugin, 600, 0)?;
@@ -157,17 +163,16 @@ fn upload_capacity_counts_reserved_bytes_and_releases_slots() -> Result<()> {
 }
 
 #[test]
-fn upload_size_rejection_keeps_existing_notes_and_other_drafts() -> Result<()> {
+fn upload_spill_preserves_existing_notes_and_other_drafts() -> Result<()> {
     let (_parent, _secrets, root) = create()?;
     for (module, limit) in [("notes", 4 << 20), ("journal", 1 << 20)] {
         let plugin = root.record_session(module, &uid(200), true, true, &Plugin)?;
         begin_upload(&plugin, 810, limit)?;
         let first = json!({"requestId":uid(810),"revision":0,"offset":0,"text":"保留"});
         let saved = call(&plugin, "files.upload.append", first)?;
-        assert_eq!(
-            begin_upload(&plugin, 811, limit + 1),
-            Err(Error("body_too_large"))
-        );
+        let large = begin_upload(&plugin, 811, limit + 1)?;
+        assert_eq!(large["totalBytes"], limit + 1);
+        discard_upload(&plugin, 811, 0)?;
         let request = json!({"requestId":uid(810)});
         assert_eq!(call(&plugin, "files.upload.state", request.clone())?, saved);
         let original = call(&plugin, "files.upload.read", request)?;
@@ -277,6 +282,23 @@ fn file_conflict_slices_distinguish_base_local_and_durable_remote() -> Result<()
     assert_eq!(
         call(&plugin, "files.conflicts.read", changed)?["text"],
         "shore"
+    );
+    let mut wide = set_remote(&format!("{}终", "x".repeat(5 << 20)))?;
+    wide["transactionId"] = json!(remote);
+    let head = call(&plugin, "files.conflicts.read", wide.clone())?;
+    assert_eq!(head["text"], "x".repeat(2048));
+    wide["readTicket"] = head["readTicket"].clone();
+    wide["offset"] = json!("5242880");
+    file_cache::take();
+    assert_eq!(
+        call(&plugin, "files.conflicts.read", wide.clone())?["text"],
+        "终"
+    );
+    assert_eq!(file_cache::take().read_hash_bytes, 3);
+    set_remote("replacement")?;
+    assert_eq!(
+        call(&plugin, "files.conflicts.read", wide),
+        Err(Error("conflict"))
     );
     Ok(())
 }

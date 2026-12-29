@@ -40,6 +40,9 @@ impl Session<'_> {
             .prepare_cached("SELECT 1 FROM file_conflicts WHERE file_id=?")?
             .exists([file])?)
     }
+    pub(super) fn conflict_fingerprint(&self, s: &Stores, c: &Control) -> Result<String> {
+        Ok(self.branches(s, c)?.proof)
+    }
     fn branches(&self, s: &Stores, c: &Control) -> Result<Branches> {
         let db = &s.db[1];
         let (raw,revision):(Vec<u8>,i64)=db.query_row("SELECT conflicts,revision FROM sync_entity_clock WHERE domain='platform' AND type='managed-file' AND entity_id=?",[&c.file],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(CONFLICT)?;
@@ -154,10 +157,7 @@ impl Session<'_> {
         let blob = if let Some(encoded) = v["sourceBase64"].as_str() {
             let bytes = STANDARD.decode(encoded).map_err(|_| ARG)?;
             require(
-                !bytes.is_empty()
-                    && bytes.len() <= 4 << 20
-                    && std::str::from_utf8(&bytes).is_ok()
-                    && !bytes.contains(&0),
+                !bytes.is_empty() && std::str::from_utf8(&bytes).is_ok() && !bytes.contains(&0),
                 ARG,
             )?;
             let sha256 = digest(&bytes);
@@ -167,7 +167,7 @@ impl Session<'_> {
             if !present(&path)? {
                 write_new(&path, &bytes)?
             } else {
-                require(read(&path, 4 << 20)? == bytes, BAD)?
+                require(read(&path, bytes.len() as u64)? == bytes, BAD)?
             }
             Some(Blob {
                 sha256,
@@ -214,7 +214,7 @@ impl Session<'_> {
             }
             return index::page(items, v, &self.file_state(s)?, limit);
         }
-        let mut c = self.current_file(s, string(v, "fileId"))?.ok_or(MISS)?;
+        let c = self.current_file(s, string(v, "fileId"))?.ok_or(MISS)?;
         if matches!(op, "files.conflicts.outcome" | "files.conflicts.resolve") {
             return self.resolution(s, &c, v, op.ends_with("resolve"));
         }
@@ -225,49 +225,71 @@ impl Session<'_> {
             require(limit <= 8, ARG)?;
             return index::page(b.versions, v, &b.proof, limit);
         }
-        let tx = string(v, "transactionId");
-        require((v["base"] == true) == tx.is_empty(), ARG)?;
-        let snapshot = if tx.is_empty() {
-            c = b.base.ok_or(MISS)?;
-            c.published(self, s)?
-        } else if tx == c.request {
-            c.published(self, s)?
-        } else {
-            let hash = b.remote.get(tx).filter(|h| valid_digest(h)).ok_or(MISS)?;
-            let row = b
-                .versions
-                .iter()
-                .find(|v| v["transactionId"] == tx)
-                .ok_or(MISS)?;
-            let length = number(row, "size");
-            require((0..=4 << 20).contains(&length), LIMIT)?;
-            c.version = tx.into();
-            c.request = tx.into();
-            c.content_hash = hash.clone();
-            c.size = length as u64;
-            c.content_deleted = false;
-            c.expected_revision = number(row, "revision") - 1;
+        let (c, remote) = self.conflict_source(s, v, c, b)?;
+        let snapshot = if let Some(path) = remote {
             c.snapshot(self, file_cache::Source::Remote, || {
-                let object:Option<(String,String)>=s.db[1].query_row("SELECT o.object_id,o.relative_path FROM (SELECT object_id FROM managed_file_versions WHERE file_id=?1 UNION ALL SELECT object_id FROM managed_file_branches WHERE file_id=?1) v JOIN file_objects o USING(object_id) WHERE o.content_hash=?2 AND o.size=?3 LIMIT 1",params![c.file,hash,length],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-                let bytes = if let Some((object, relative)) = object {
-                    match database::payload(&s.db[1], &object)? {
-                        Some(bytes) => bytes,
-                        None => {
-                            require(relative.split('/').all(leaf), BAD)?;
-                            read(&s.path.join("files").join(relative), 4 << 20)?
-                        }
-                    }
-                } else {
-                    read(
-                        &s.path.join("files/.platform/sync-blobs/durable").join(hash),
-                        4 << 20,
-                    )?
+                let bytes = match database::payload(&s.db[1], &c.object)? {
+                    Some(bytes) => bytes,
+                    None => read(&path, c.size)?,
                 };
                 c.verify_content(bytes, c.size, EXTERNAL)
             })?
+        } else {
+            c.published(self, s)?
         };
         let mut info = c.metadata();
         chunk(&mut info, snapshot.bytes(), snapshot.text(), v, true, false)?;
         Ok(info)
+    }
+    pub(super) fn conflict_target(
+        &self,
+        s: &Stores,
+        v: &Value,
+    ) -> Result<(Control, Option<PathBuf>)> {
+        let c = self.current_file(s, string(v, "fileId"))?.ok_or(MISS)?;
+        let b = self.branches(s, &c)?;
+        require(v["fingerprint"] == b.proof, CONFLICT)?;
+        self.conflict_source(s, v, c, b)
+    }
+    fn conflict_source(
+        &self,
+        s: &Stores,
+        v: &Value,
+        mut c: Control,
+        b: Branches,
+    ) -> Result<(Control, Option<PathBuf>)> {
+        let tx = string(v, "transactionId");
+        require((v["base"] == true) == tx.is_empty(), ARG)?;
+        if tx.is_empty() {
+            return Ok((b.base.ok_or(MISS)?, None));
+        }
+        if tx == c.request {
+            return Ok((c, None));
+        }
+        let hash = b.remote.get(tx).filter(|h| valid_digest(h)).ok_or(MISS)?;
+        let row = b
+            .versions
+            .iter()
+            .find(|v| v["transactionId"] == tx)
+            .ok_or(MISS)?;
+        let length = number(row, "size");
+        require(length >= 0, ARG)?;
+        c.version = tx.into();
+        c.request = tx.into();
+        c.content_hash = hash.clone();
+        c.size = length as u64;
+        c.content_deleted = false;
+        c.expected_revision = number(row, "revision") - 1;
+
+        let object:Option<(String,String)>=s.db[1].query_row("SELECT o.object_id,o.relative_path FROM (SELECT object_id FROM managed_file_versions WHERE file_id=?1 UNION ALL SELECT object_id FROM managed_file_branches WHERE file_id=?1) v JOIN file_objects o USING(object_id) WHERE o.content_hash=?2 AND o.size=?3 LIMIT 1",params![c.file,hash,length],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let path = if let Some((object, relative)) = object {
+            c.object = object;
+            require(relative == c.relative_object(), BAD)?;
+            s.path.join("files").join(relative)
+        } else {
+            c.object = tx.into();
+            s.path.join("files/.platform/sync-blobs/durable").join(hash)
+        };
+        Ok((c, Some(path)))
     }
 }

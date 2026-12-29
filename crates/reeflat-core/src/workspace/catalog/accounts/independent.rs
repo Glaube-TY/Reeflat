@@ -271,7 +271,7 @@ impl Host {
         let secrets = self.root.inner.lock().unwrap().secrets.clone();
 
         require(
-            !runtime.prepare("SELECT 1 FROM sparse_import UNION ALL SELECT 1 FROM sparse_uploads WHERE received<bytes UNION ALL SELECT 1 FROM plugin_file_uploads UNION ALL SELECT 1 FROM plugin_file_projections WHERE phase<>'ready' UNION ALL SELECT 1 FROM plugin_file_write_intents UNION ALL SELECT 1 FROM plugin_data_write_intents WHERE outcome='unknown' LIMIT 1")?.exists([])?,
+            !runtime.prepare("SELECT 1 FROM sparse_import UNION ALL SELECT 1 FROM sparse_uploads WHERE received<bytes UNION ALL SELECT 1 FROM plugin_file_uploads UNION ALL SELECT 1 FROM document_stages UNION ALL SELECT 1 FROM plugin_file_projections WHERE phase<>'ready' UNION ALL SELECT 1 FROM plugin_file_write_intents UNION ALL SELECT 1 FROM plugin_data_write_intents WHERE outcome='unknown' LIMIT 1")?.exists([])?,
             Error("local_history_pending"),
         )?;
         let parent = path.parent().ok_or(UNSAFE)?;

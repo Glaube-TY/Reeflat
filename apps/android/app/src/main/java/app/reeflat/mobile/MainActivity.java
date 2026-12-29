@@ -216,14 +216,15 @@ public final class MainActivity extends Activity {
                 else reply.resolve(preview);
             });
         }));
-        for (String channel : new String[]{"difference.upload","application.save","attachment.pick"}) {
+        for (String channel : new String[]{"difference.upload","application.save","attachment.pick","document.pick"}) {
             view.handle(channel,(request,reply)->{
                 if (!updateForeground() || preparing || document != null || copying || completeImport != null) { reply.reject("busy");return; }
                 try {
-                    boolean pick = channel.equals("attachment.pick");
+                    boolean note = channel.equals("document.pick");
+                    boolean pick = channel.equals("attachment.pick") || note;
                     boolean upload = pick || channel.equals("difference.upload");
                     JSONObject input = new JSONObject((String)request);
-                    String kind = pick ? "pick" : upload ? "upload" : input.getString("kind");
+                    String kind = note ? "note" : pick ? "pick" : upload ? "upload" : input.getString("kind");
                     boolean report = kind.equals("diagnostics");
                     boolean attachment = kind.equals("attachment");
                     if (!upload && !report && !attachment && !kind.equals("difference")) throw new IOException();
@@ -232,6 +233,7 @@ public final class MainActivity extends Activity {
                     byte[] payload = attachment && !input.has("ticket") ? Attachment.decode(title,input.getString("contentBase64")) : null;
                     Intent picker = new Intent(upload ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT)
                         .addCategory(Intent.CATEGORY_OPENABLE).setType(pick ? "*/*" : attachment ? "application/octet-stream" : report ? "text/plain" : "application/zip");
+                    if (note) picker.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"text/*","application/octet-stream"});
                     if (!upload) picker.putExtra(Intent.EXTRA_TITLE,title);
                     document = uri -> {
                         if (uri == null) { reply.resolve("false");return; }
@@ -254,8 +256,8 @@ public final class MainActivity extends Activity {
     private String transfer(Uri uri, String kind, JSONObject input, byte[] payload) throws Exception {
         if (isDestroyed() || preparing) throw new IOException();
         android.content.ContentResolver resolver = getContentResolver();
-        if (kind.equals("pick") || kind.equals("attachment") && input.has("ticket")) {
-            boolean reading = kind.equals("pick");
+        if (kind.equals("note") || kind.equals("pick") || kind.equals("attachment") && input.has("ticket")) {
+            boolean reading = kind.equals("pick") || kind.equals("note");
             String name = "attachment";
             if (reading) {
                 String column = android.provider.OpenableColumns.DISPLAY_NAME;
@@ -268,6 +270,11 @@ public final class MainActivity extends Activity {
                 JSONObject fields = new JSONObject().put("descriptor",descriptor.getFd());
                 if (reading) fields.put("size",Attachment.size(descriptor.getStatSize()));
                 else fields.put("ticket",input.getString("ticket"));
+                if (kind.equals("note")) {
+                    String staged = updateControl("document",fields.put("name",name).toString());
+                    if (staged == null) throw new IOException();
+                    return staged;
+                }
                 String answer = updateControl("attachment",fields.toString());
                 if (reading) return new JSONObject(answer).put("name",name).toString();
                 if (!"true".equals(answer)) throw new IOException();

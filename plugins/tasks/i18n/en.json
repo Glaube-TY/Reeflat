@@ -74,7 +74,6 @@
   "tasks.deleteThisReminder": "Delete this reminder",
   "tasks.descending": "Descending",
   "tasks.descendingSwitchToAscending": "Descending. Switch to ascending",
-  "tasks.shortenDescription": "Shorten the description to 1 MiB or less. Your input is kept.",
   "tasks.descriptionSaveOrReadUnconfirmedInputKept": "Description save or read unconfirmed. Input kept.",
   "tasks.discardProposedChanges": "Discard proposed changes",
   "tasks.done": "Done",

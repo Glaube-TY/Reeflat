@@ -15,6 +15,9 @@
       "maxInstances": 1,
       "operations": [
         "open-source-capsule",
+        "text-frame",
+        "material-page",
+        "material-read",
         "capture",
         "capture-outcome",
         "recent",

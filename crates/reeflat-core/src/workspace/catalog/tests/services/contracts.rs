@@ -4,6 +4,7 @@ mod calendar;
 mod capsules;
 mod journal;
 mod resources;
+mod tasks;
 
 pub(super) const PLUGINS: [&str; 4] = ["accounting", "calendar", "capsules", "journal"];
 
@@ -25,7 +26,7 @@ fn service_contracts() -> Result<()> {
     with_services(|host, api, _, _| {
         let mut descriptors = BTreeMap::new();
         let mut manifests = BTreeMap::new();
-        for (key, total) in PLUGINS.into_iter().zip([16, 10, 19, 21]) {
+        for (key, total) in PLUGINS.into_iter().zip([16, 10, 22, 21]) {
             let binding = host.binding(key)?;
             let registered = host
                 .scoped(actor(&binding))
@@ -54,7 +55,7 @@ fn service_contracts() -> Result<()> {
                 Err(CONFLICT)
             );
         }
-        assert_eq!(descriptors.len(), 66);
+        assert_eq!(descriptors.len(), 69);
         println!(
             "CONTRACT_DIRECTORY {}",
             json!({"descriptors":descriptors,"manifests":manifests})

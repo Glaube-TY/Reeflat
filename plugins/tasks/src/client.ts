@@ -1,4 +1,5 @@
 import {newReeflatId,OperationError,type Invoke} from '@reeflat/contracts';
+import {frameOffset,textBytes,textFrames} from '../../../apps/ui/text-frames';
 import {taskRecord,validateTaskValues} from './model.ts';
 import type {TaskQuery,TaskCollection} from './collections.ts';
 import {createAssetClient,type AssetRuntime} from '../../../sdk/plugin/assets-client';
@@ -53,10 +54,32 @@ export function createTasksClient(invoke:Invoke,runtime?:AssetRuntime){
  const read=async(taskId:string,includeDeleted=false)=>taskRecord(await call('read',{taskId,includeDeleted}));
  const organization=(kind:OrganizationKind,cursor?:string,query='',projectId?:string,archived=false)=>call<{items:Organization[];nextCursor:string|null;totalCount:number}>('organization-list',{kind,query,archived,...(cursor?{cursor}:{}),...(projectId?{projectId}:{})});
  const history=(taskId:string,cursor?:string)=>call<{items:Activity[];nextCursor:string|null}>('task-history',{taskId,...(cursor?{cursor}:{})});
- async function body(taskId:string){let text='',offset=0,revision:number|undefined,fileId:string|null=null,versionId:string|undefined;for(let step=0;step<1025;step++){const part=await call<{fileId:string|null;revision:number;versionId?:string;text:string;nextOffset:number|null}>('body-read',{taskId,offset,...(revision===undefined?{}:{revision})});if(typeof part.text!=='string'||part.text.length>2048||revision!==undefined&&(part.revision!==revision||part.fileId!==fileId||part.versionId!==versionId))failure();revision??=part.revision;fileId=part.fileId;versionId=part.versionId;text+=part.text;if(part.nextOffset===null)return {text,revision,fileId};if(part.nextOffset<=offset)failure();offset=part.nextOffset;}return failure();}
+ async function readBody(operation:'body-read'|'body-pending-read',input:Record<string,unknown>){
+  let offset=0,revision:number|undefined,fileId:string|null=null,versionId:string|undefined;
+  const chunks:string[]=[];
+  for(;;){
+   const part=await call<{fileId:string|null;revision:number;versionId?:string;text:string;nextOffset:number|string|null}>(operation,{...input,offset,...(operation==='body-read'&&revision!==undefined?{revision}:{})});
+   if(typeof part.text!=='string'||part.text.length>8192||chunks.length&&(part.revision!==revision||part.fileId!==fileId||part.versionId!==versionId))failure();
+   revision=part.revision;fileId=part.fileId;versionId=part.versionId;chunks.push(part.text);
+   if(part.nextOffset===null)return {text:chunks.join(''),revision,fileId};
+   const next=frameOffset(part.nextOffset);
+   if(next<=offset||next-offset!==textBytes(part.text))failure();
+   offset=next;
+  }
+ }
+ const body=(taskId:string)=>readBody('body-read',{taskId});
  async function continueBody(){
   const original=bodyPending!;let state=await call<any>('body-state',{requestId:original.requestId});
-  if(state.status==='uploading'&&!original.commitSent){const bytes=new TextEncoder().encode(original.text);while(!state.ready){const start=state.receivedBytes;let end=Math.min(start+1024,bytes.length);while(end>start&&end<bytes.length&&(bytes[end]&192)===128)end--;const chunk=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes.subarray(start,end));if(!chunk)failure();state=await call('body-append',{requestId:original.requestId,revision:state.revision,offset:state.receivedBytes,text:chunk});}original.commitSent=true;state=await call('body-commit',{taskId:original.taskId,requestId:original.requestId,revision:state.revision});}
+  if(state.status==='uploading'&&!original.commitSent){
+   if(!state.ready)for(const frame of textFrames(original.text,frameOffset(state.receivedBytes))){
+    if(state.ready)failure();
+    state=await call('body-append',{requestId:original.requestId,revision:state.revision,offset:frame.offset,text:frame.text});
+    if(frameOffset(state.receivedBytes)!==frame.end)failure();
+   }
+   if(!state.ready)failure();
+   original.commitSent=true;
+   state=await call('body-commit',{taskId:original.taskId,requestId:original.requestId,revision:state.revision});
+  }
   if(state.status==='superseded'){bodyPending=null;return {...await body(original.taskId),superseded:true};}
   if(state.status!=='committed'||state.fileId!==original.fileId)failure();const saved=await body(original.taskId);bodyPending=null;return saved.fileId===original.fileId&&saved.text===original.text&&saved.revision===state.revision?saved:{...saved,superseded:true};
  }
@@ -70,14 +93,14 @@ export function createTasksClient(invoke:Invoke,runtime?:AssetRuntime){
   async recoverBody(taskId:string){
    const ids=await call<string[]>('pending-files');if(!Array.isArray(ids)||ids.length>128)failure();
    for(const requestId of ids){const state=await call<any>('body-state',{requestId});if(state.path!=='docs/'+taskId+'.md'||state.status==='committed')continue;
-    let text='',offset=0;for(let step=0;step<1025;step++){const part=await call<any>('body-pending-read',{requestId,offset,...(state.status==='uploading'?{revision:state.revision}:{})});if(typeof part.text!=='string'||part.text.length>2048)failure();text+=part.text;if(part.nextOffset===null)break;if(part.nextOffset<=offset)failure();offset=part.nextOffset;}
+    const {text}=await readBody('body-pending-read',{requestId,...(state.status==='uploading'?{revision:state.revision}:{})});
     bodyPending={taskId,fileId:state.fileId,requestId,text,revision:state.expectedRevision,commitSent:state.status!=='uploading'};
     return {fileId:state.fileId as string,revision:state.expectedRevision as number,text};
    }return null;
   },
-  async saveBody(taskId:string,previous:{revision:number;fileId:string|null},text:string){if(pending||flight||bodyPending||bodyFlight)throw new OperationError('conflict');const bytes=new TextEncoder().encode(text);if(bytes.length>1048576)throw new OperationError('body_too_large');const work=(async()=>{
+  async saveBody(taskId:string,previous:{revision:number;fileId:string|null},text:string){if(pending||flight||bodyPending||bodyFlight)throw new OperationError('conflict');const totalBytes=textBytes(text);const work=(async()=>{
    const original={taskId,fileId:previous.fileId??await allocateId(),requestId:await allocateId(),revision:previous.revision,text,commitSent:false};bodyPending=original;
-   try{await call('body-begin',{taskId,fileId:original.fileId,requestId:original.requestId,expectedRevision:previous.revision,totalBytes:bytes.length});return await continueBody();}catch(error){if(known(error)){const state=await call<any>('body-state',{requestId:original.requestId}).catch(()=>null);if(state?.status==='superseded'){bodyPending=null;return {...await body(taskId),superseded:true};}if(!original.commitSent&&(!state||state.status==='unknown'&&!state.fileId))bodyPending=null;}throw error;}})();bodyFlight=work;try{return await work;}finally{bodyFlight=null;}},
+   try{await call('body-begin',{taskId,fileId:original.fileId,requestId:original.requestId,expectedRevision:previous.revision,totalBytes});return await continueBody();}catch(error){if(known(error)){const state=await call<any>('body-state',{requestId:original.requestId}).catch(()=>null);if(state?.status==='superseded'){bodyPending=null;return {...await body(taskId),superseded:true};}if(!original.commitSent&&(!state||state.status==='unknown'&&!state.fileId))bodyPending=null;}throw error;}})();bodyFlight=work;try{return await work;}finally{bodyFlight=null;}},
   async writeOrganization(kind:OrganizationKind,row:Organization|null,values:Record<string,unknown>,action='update'){
    const entityId=row?.[kind==='saved-view'?'viewId':kind==='section'?'sectionId':kind==='tag'?'tagId':'projectId']??await allocateId(),requestId=await allocateId();
    return write('write-organization',{kind,entityId,requestId,expectedRevision:row?.revision??0,action:row?action:'create',values},value=>{if(!object(value)||value.requestId!==requestId||!Array.isArray(value.records)||!value.records.some(a=>object(a)&&Object.values(a).includes(entityId)))failure();},async()=>entityId);

@@ -277,7 +277,7 @@ function EditorDocument(props:SharedEditorProps) {
     }
     return <RichEditor class="flex-1" testID="markdown-input" onContentSizeChange={event=>measure(event.contentSize.height)} ref={node=>focusEditor=node} editor={content} editable={!props.readOnly} accessibilityLabel={props.label} placeholder={props.options?.placeholder}
       styles={{root:{color:tokens()["editor-text"],backgroundColor:tokens()["editor-bg"],fontSize:parseFloat(tokens()["editor-font-size"]),fontFamily:tokens()["type-font-family"]}}}
-      pasteMaxSize={1048576} onPasteFiles={event=>{
+      onPasteFiles={event=>{
        if(!props.onFiles||!editable())return;
        const {files,uris,tooLarge}=event.paste;
        props.onFiles(files.map(item=>new File([new Uint8Array(item.data)],item.name,{type:item.mime})),!files.length&&!!uris.length,!!tooLarge.length);
@@ -524,7 +524,7 @@ function EditorDocument(props:SharedEditorProps) {
    }} onFileDragEnter={()=>dragging.set(!!props.onFiles&&editable())} onFileDragLeave={()=>dragging.set(false)}
    onFileDrop={event=>{
     dragging.set(false);if(!props.onFiles||!editable())return;
-    const files=event.files.flatMap(item=>item.status==="read"&&item.file&&item.file.size>0&&item.file.size<=1048576&&(item.size===0||item.size===item.file.size)?[item.file]:[]);
+    const files=event.files.flatMap(item=>item.status==="read"&&item.file&&item.file.size>0&&(item.size===0||item.size===item.file.size)?[item.file]:[]);
     props.onFiles(files,!files.length&&!!event.uris.length,event.files.length!==files.length);
    }}
    style={{backgroundColor:tokens()["editor-bg"],borderWidth:dragging()?2:props.embedded?0:1,borderColor:dragging()?tokens().accent:tokens().border,borderRadius:props.embedded?0:8,overflow:"hidden"}}>

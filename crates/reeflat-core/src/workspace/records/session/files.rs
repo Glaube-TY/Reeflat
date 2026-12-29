@@ -2,9 +2,12 @@ use super::*;
 mod attachments;
 mod buffers;
 mod conflicts;
+mod dialog;
+mod documents;
 mod drafts;
 mod import;
 mod index;
+mod open;
 mod retire;
 pub(super) const EXTERNAL: Error = Error("external_change");
 const FENCES: &str = "native:file-request-fences";
@@ -54,8 +57,8 @@ pub(super) fn chunk(
 ) -> Result<()> {
     #[cfg(test)]
     file_cache::measure(|work| work.chunk_calls += 1);
-    let start = number(v, "offset") as usize;
-    let max = number(v, "maxTextBytes") as usize;
+    let start = usize::try_from(number(v, "offset")).map_err(|_| ARG)?;
+    let max = usize::try_from(number(v, "maxTextBytes")).map_err(|_| ARG)?;
     let text = v["encoding"] == "utf8" || utf8 && v["encoding"].is_null();
     require(
         start <= bytes.len() && max <= FRAME && (max == 0 || text),
@@ -148,7 +151,7 @@ impl Control {
         self.expected_revision + 1
     }
     fn metadata(&self) -> Value {
-        json!({"fileId":self.file,"versionId":self.version,"requestId":self.request,"revision":self.revision(),"fileExtension":self.extension,"mime":self.mime,"contentHash":self.content_hash,"size":self.size,"deleted":self.content_deleted,"path":self.path()})
+        json!({"fileId":self.file,"versionId":self.version,"requestId":self.request,"revision":self.revision(),"fileExtension":self.extension,"mime":self.mime,"contentHash":self.content_hash,"size":documents::quantity(self.size),"deleted":self.content_deleted,"path":self.path()})
     }
     fn committed(&self) -> Value {
         let mut v = self.metadata();
@@ -197,10 +200,14 @@ impl Control {
         })
     }
     fn bytes(&self, s: &Stores) -> Result<Vec<u8>> {
+        require(!self.external(), LIMIT)?;
         require(is_id(&self.object) && leaf(&self.module_key), BAD)?;
         let bytes = match database::payload(&s.db[1], &self.object)? {
             Some(bytes) => bytes,
-            None => read(&s.path.join("files").join(self.relative_object()), 4 << 20)?,
+            None => read(
+                &s.path.join("files").join(self.relative_object()),
+                self.size,
+            )?,
         };
         self.verify_content(bytes, self.size, BAD)
     }
@@ -234,17 +241,17 @@ impl Control {
             ARG,
         )?;
         valid_path(&self.path())?;
-        require(
-            self.size
-                <= if self.is_attachment() {
-                    i64::MAX as u64
-                } else if self.module_key == "notes" && self.extension == "md" {
-                    4 << 20
-                } else {
-                    1 << 20
-                },
-            LIMIT,
-        )
+        require(self.size <= i64::MAX as u64, LIMIT)
+    }
+    fn external(&self) -> bool {
+        self.size > inline_budget(&self.module_key, &self.extension)
+    }
+}
+fn inline_budget(module: &str, extension: &str) -> u64 {
+    if module == "notes" && extension == "md" {
+        4 << 20
+    } else {
+        1 << 20
     }
 }
 fn location(runtime: &Connection, c: &Control) -> Result<String> {
@@ -369,7 +376,9 @@ impl Session<'_> {
             )?;
             self.settle(s, &c).map_err(|_| UNKNOWN)?;
             let mut result = c.committed();
-            if c.module_key == "notes" && c.extension == "md" {
+            if c.external() {
+                documents::extend_revisions(&s.db[3], &c, &mut result)?;
+            } else if c.module_key == "notes" && c.extension == "md" {
                 note_revisions(&mut result, &c.bytes(s)?);
             }
             if self.has_conflict(s, &c.file)? {
@@ -700,6 +709,9 @@ impl Session<'_> {
         Ok(())
     }
     fn relocate(&self, s: &Stores, c: &Control, name: &str) -> Result<()> {
+        self.move_projection(s, c, name, true)
+    }
+    fn move_projection(&self, s: &Stores, c: &Control, name: &str, verify: bool) -> Result<()> {
         self.check_location(s, &c.file, name)?;
         require(!c.content_deleted, CONFLICT)?;
         let runtime = &s.db[3];
@@ -713,7 +725,8 @@ impl Session<'_> {
         backup::ensure_dir(target.parent().ok_or(UNSAFE)?)?;
         let after = Pin::new(target.parent().ok_or(UNSAFE)?)?;
         require(
-            recovery::hash_file(&source)? == (c.size, c.content_hash.clone()) && !present(&target)?,
+            (!verify || recovery::hash_file(&source)? == (c.size, c.content_hash.clone()))
+                && !present(&target)?,
             EXTERNAL,
         )?;
         let update = |phase: &str, location: &str, next: &str| -> Result<()> {

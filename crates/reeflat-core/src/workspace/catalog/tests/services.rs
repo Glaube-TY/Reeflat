@@ -1395,7 +1395,7 @@ impl Platform for AttachmentViewer {
     fn select(&self, _: &str, _: &str) -> Result<Option<PathBuf>> {
         Err(DENIED)
     }
-    fn open_file(&self, path: &Path, hash: &str, size: usize) -> Result<()> {
+    fn open_file(&self, path: &Path, hash: &str, size: u64) -> Result<()> {
         assert_eq!(size, 8193);
         assert_eq!(path.file_name().unwrap(), "附件.txt");
         assert_eq!(digest(std::fs::read(path)?), hash);
@@ -1411,6 +1411,66 @@ impl Platform for AttachmentViewer {
         }
         Err(DENIED)
     }
+}
+#[test]
+fn clipboard_streaming_receipts_and_offset_guard() -> Result<()> {
+    with_services(|host, api, notes, _| {
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        let mut pixels = vec![0u8; 1024 * 1024 * 3];
+        getrandom::fill(&mut pixels).unwrap();
+        let image = image::RgbImage::from_raw(1024, 1024, pixels).unwrap();
+        image
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        for (extension, source) in [
+            ("png", encoded.into_inner()),
+            ("csv", vec![b'A'; (2 << 20) + 5]),
+        ] {
+            assert!(source.len() > 2 << 20);
+            let length = source.len().to_string();
+            let mut transfer = String::new();
+            let mut offset = 0usize;
+            let mut reply = Value::Null;
+            for chunk in source.chunks(512 << 10) {
+                if offset > 0 {
+                    assert!(
+                        host.paste_slice("other", &transfer, &length, &offset.to_string(), chunk)
+                            .is_err()
+                    );
+                    assert!(
+                        host.paste_slice("", &transfer, &length, "1", chunk)
+                            .is_err()
+                    );
+                }
+                reply=host.paste_attachment(&json!({"size":length,"offset":offset.to_string(),"upload":transfer,"contentBase64":STANDARD.encode(chunk)}))?;
+                offset += chunk.len();
+                if offset < source.len() {
+                    assert_eq!(reply["offset"], offset.to_string());
+                    transfer = reply["upload"].as_str().unwrap().to_string();
+                }
+            }
+            assert_eq!(reply["hash"], digest(&source));
+            let asset = id()?;
+            let request = json!({"assetId":asset,"requestId":id()?,"metadataId":id()?,"metadataRequestId":id()?,"hash":reply["hash"],"name":format!("test.{extension}"),"extension":extension,"length":length,"ticket":reply["ticket"]});
+            let saved = view_call(api, &notes, "notes/asset-begin", request)?;
+            assert_eq!(saved["asset"]["hash"], reply["hash"]);
+            let grant = view_call(
+                api,
+                &notes,
+                "notes/asset-read",
+                json!({"assetId":asset,"attachment":"export"}),
+            )?;
+            let mut output = Vec::new();
+            host.take_attachment(grant["ticket"].as_str().unwrap())?
+                .copy_verified(&mut output)?;
+            assert_eq!(output, source);
+            eprintln!(
+                "clipboard type={extension} bytes={length} sha256={} owner_guard=true offset_guard=true",
+                reply["hash"]
+            );
+        }
+        Ok(())
+    })
 }
 #[test]
 fn native_attachment_receipts() -> Result<()> {
@@ -1504,6 +1564,52 @@ fn attachment_sync_boundary() -> Result<()> {
             let status = synchronization::mode::progress(&host.root.inner.lock().unwrap())?;
             assert!(status.get("attachmentLimit").is_none());
         }
+        Ok(())
+    })
+}
+#[test]
+fn attachment_without_ticket_streams_binary() -> Result<()> {
+    with_platform(None, |host, api, notes, _| {
+        let invoke =
+            |key: &str, input: Value| view_call(api, &notes, &format!("notes/{key}"), input);
+        let source = vec![0xff; (1 << 20) + 9];
+        let asset = id()?;
+        let request = id()?;
+        let hash = digest(&source);
+        let start = invoke(
+            "asset-begin",
+            json!({
+                "assetId":asset,"requestId":request,"metadataId":id()?,"metadataRequestId":id()?,
+                "hash":hash,"name":"samples.bin","extension":"bin","totalBytes":source.len().to_string()
+            }),
+        )?;
+        let mut revision = start["progress"]["revision"].clone();
+        let mut offset = 0usize;
+        for bytes in source.chunks(8192) {
+            let next = invoke(
+                "asset-append",
+                json!({
+                    "assetId":asset,"requestId":request,"hash":hash,"revision":revision,
+                    "offset":offset.to_string(),"contentBase64":STANDARD.encode(bytes)
+                }),
+            )?;
+            offset += bytes.len();
+            assert_eq!(next["receivedBytes"], offset);
+            revision = next["revision"].clone();
+        }
+        let saved = invoke(
+            "asset-commit",
+            json!({
+                "assetId":asset,"requestId":request,"hash":hash,"revision":revision
+            }),
+        )?;
+        assert_eq!(saved["asset"]["hash"], hash);
+        let grant = invoke("asset-read", json!({"assetId":asset,"attachment":"export"}))?;
+        let mut output = Vec::new();
+        host.take_attachment(grant["ticket"].as_str().unwrap())?
+            .copy_verified(&mut output)?;
+        assert!(output == source);
+        eprintln!("binary_non_ticket bytes={offset} sha256={hash}");
         Ok(())
     })
 }

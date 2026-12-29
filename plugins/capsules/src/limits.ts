@@ -1,7 +1,3 @@
-export const attachmentLimit = 8;
-export const selectionLimit = 10;
-export const reviewBudget = 5200;
-
 export function utf8Bytes(value: string) {
   let bytes = 0;
   for (const character of value) {
@@ -11,9 +7,8 @@ export function utf8Bytes(value: string) {
   return bytes;
 }
 
-export function fitsBody(value: string, budget = 6500) {
-  return !/[\uD800-\uDFFF]/u.test(value) && !value.includes('\0') && value.length <= 4096 &&
-    utf8Bytes(JSON.stringify(value)) <= budget;
+export function fitsBody(value: string) {
+  return typeof value === 'string' && !/[\uD800-\uDFFF]/u.test(value) && !value.includes('\0');
 }
 
 export function isSourceUrl(value: string) {

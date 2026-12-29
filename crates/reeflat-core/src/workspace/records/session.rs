@@ -32,7 +32,7 @@ pub trait Authority: Send + Sync {
     fn field(&self, _collection: &str, _field: &str, _write: bool) -> bool {
         true
     }
-    fn open(&self, _path: &Path, _hash: &str, _size: usize) -> Result<()> {
+    fn open(&self, _path: &Path, _hash: &str, _size: u64) -> Result<()> {
         Err(UNAVAILABLE)
     }
 }
@@ -116,7 +116,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         "files.conflicts.versions" => (false, "fileId fingerprint ?limit ?cursor"),
         "files.conflicts.read" => (
             false,
-            "fileId fingerprint ?transactionId ?base ?offset ?encoding",
+            "fileId fingerprint ?transactionId ?base ?offset ?encoding ?readTicket",
         ),
         "files.conflicts.resolve" => (
             true,
@@ -137,12 +137,12 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         ),
         "files.upload.begin" => (
             true,
-            "fileId requestId expectedRevision totalBytes ?expectedState ?fileExtension ?path ?mime ?attachment",
+            "fileId requestId expectedRevision ?totalBytes ?expectedState ?fileExtension ?path ?mime ?attachment",
         ),
         "files.upload.append" => (true, "requestId revision offset ?text ?contentBase64"),
         "files.upload.state" => (true, "requestId"),
         "files.upload.read" => (true, "requestId ?offset ?revision ?encoding ?maxTextBytes"),
-        "files.upload.commit" => (true, "requestId revision"),
+        "files.upload.commit" => (true, "requestId revision ?totalBytes"),
         "files.upload.discard" => (true, "requestId fileId revision"),
         "files.list" => (
             false,
@@ -166,7 +166,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         "files.read" => (false, "fileId ?revision ?encoding ?deleted"),
         "files.read.chunk" => (
             false,
-            "fileId ?revision ?encoding ?deleted ?seek ?offset ?maxTextBytes ?attachment ?reuseTicket",
+            "fileId ?revision ?encoding ?deleted ?seek ?offset ?maxTextBytes ?attachment ?reuseTicket ?readTicket",
         ),
         "files.write" => (
             true,
@@ -243,6 +243,20 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
                 | "attachmentId" | "transactionId" | "expectedVersionId" | "predecessor" => {
                     item.as_str().is_some_and(is_id)
                 }
+                "readTicket" => item.as_str().is_some_and(is_id),
+                "offset" | "totalBytes"
+                    if matches!(
+                        operation,
+                        "files.read.chunk"
+                            | "files.conflicts.read"
+                            | "files.upload.read"
+                            | "files.upload.append"
+                            | "files.upload.begin"
+                            | "files.upload.commit"
+                    ) =>
+                {
+                    attachment_length(item).is_ok()
+                }
                 "offset" if operation.starts_with("data.attachment.") => {
                     attachment_length(item).is_ok()
                 }
@@ -286,6 +300,9 @@ fn attachment_length(value: &Value) -> Result<i64> {
         .ok_or(ARG)
 }
 fn number(v: &Value, k: &str) -> i64 {
+    if matches!(k, "offset" | "totalBytes") && v[k].is_string() {
+        return attachment_length(&v[k]).unwrap_or_default();
+    }
     v[k].as_i64().unwrap_or_default()
 }
 fn stamp(seconds: i64) -> Result<String> {
@@ -348,6 +365,9 @@ impl Session<'_> {
         ) {
             return self.read_page(&request, operation, true);
         }
+        if operation == "system.files.open" {
+            return self.open_external(&request);
+        }
         if operation.starts_with("data.attachment.") {
             return self.asset(&request, write);
         }
@@ -370,6 +390,15 @@ impl Session<'_> {
         } else if operation.starts_with("files.scoped.") || operation == "files.grants.list" {
             self.scoped(&stores, operation, &request)
         } else {
+            if let Some(plan) = self.document_plan(&stores, operation, &request)? {
+                drop(stores);
+                #[cfg(test)]
+                drop(_held);
+                let result = self.execute_document(plan, operation, &request);
+                self.check(write)
+                    .map_err(|denied| if write { UNKNOWN } else { denied })?;
+                return result;
+            }
             self.files(&stores, operation, &request)
         };
         if write && !matches!(operation, "files.upload.read" | "files.pending") {

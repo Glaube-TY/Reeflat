@@ -16,7 +16,7 @@ import type {Point} from "../../../../apps/ui/layers";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {createNotesClient,type NoteRow,type OpenNote} from "../client";
 import {noteDraft} from "../draft";
-import {assetRuntime} from "../../../../apps/ui/view-resources";
+import {assetRuntime,pickDocument} from "../../../../apps/ui/view-resources";
 import {noteResources,NoteReferences} from "../Resources";
 import {NoteAction} from "../Actions";
 import {NotesSidebar} from "../Sidebar";
@@ -28,6 +28,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  const api=createNotesClient(p.session.operation,p.syncPolicy??"local",assetRuntime);
  const width=signal(0),sidebar=signal(244),navigation=signal(false),documentWidth=signal(0),version=signal(0);
  const action=signal<"move"|"delete"|null>(null),merging=signal(false),tagging=signal(false),tag=signal(""),tagError=signal("");
+ const importing=signal(false),importError=signal(""),imported=signal<string|null>(null);
  const tagHover=signal(false),modes=signal<(()=>JSX.Element)|undefined>(undefined),outline=signal<(()=>JSX.Element)|undefined>(undefined),query=signal("");
  const refresh=()=>version.set(untracked(version)+1),writable=()=>p.available&&!p.readOnly;
  const draft=noteDraft(api,writable,t,zh,refresh),current=draft.current;
@@ -82,6 +83,20 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
   const created=await draft.create(parent,source?String(source.note.fields.title):t("untitled"),source);
   if(created&&alive)titleInput?.focus();
   return created;
+ }
+ async function importNote(){
+  if(importing()||!writable()||!await ready())return;
+  importing.set(true);importError.set("");imported.set(null);
+  try{
+   const staged=await pickDocument();
+   if(!staged||!alive||!writable())return;
+   requested=true;
+   const result=await api.importDocument(staged);
+   if(alive){refresh();imported.set(result.fileId);}
+  }catch(error){
+   const code=error instanceof Error?error.message:"";
+   if(alive)importError.set(t(code==="invalid_utf8"?"noteEncodingRequired":code==="insufficient_storage"?"noteImportSpace":code==="unsupported_format"?"noteFileRequired":"noteImportFailed"));
+  }finally{if(alive)importing.set(false);}
  }
  async function back(){
   if(compact)return false;
@@ -208,6 +223,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  return <View class="flex-1 flex-row" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>width.set(event.bounds.size.width)}>
   <View style={{width:single()?width():sidebarWidth(),display:showTree()?"flex":"none"}}>
    <NotesSidebar api={api} locale={p.locale} touch={touch()} single={single()} visible={visible()} id={id()} version={version()+"/"+p.contentRevision}
+    importing={importing()} importError={importError()} importNote={importNote} imported={!!imported()} openImported={()=>{const file=imported();if(file){imported.set(null);void select(file);}}}
     disabled={!writable()||!!action()||draft.creating()||merging()} bind={value=>tree=value} query={query.set} outline={()=>outline()?.()??<Text style={{color:theme()["text-muted"]}}>{t("selectANote")}</Text>}
     fold={folded=>editor()?.foldOutline(folded)} create={()=>void create()} addTag={addTag} back={()=>navigation.set(false)} first={first} select={row=>void select(row.fileId)} menu={menu}/>
    {!single()&&<View class="absolute" style={{right:-4,top:0,bottom:0}}><SidebarSeparator name={t("resizeNotesSidebar")} width={sidebarWidth()} container={width()} min={160} max={640} onResize={sidebar.set} onCommit={resize}/></View>}

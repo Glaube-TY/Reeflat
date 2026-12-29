@@ -43,7 +43,6 @@ export function formatTimestamp(value: string) {
 let previousHeader: Readonly<{raw: string; document: ReturnType<typeof parseDocument>}> | undefined;
 
 export function parseNote(source: string, expectedId?:string): Note {
-  if (source.length > 8 * 1024 * 1024) invalid();
   wellFormed(source);
   const opening = /^(?:\uFEFF)?---\r?\n/.exec(source);
   if (!opening) invalid();

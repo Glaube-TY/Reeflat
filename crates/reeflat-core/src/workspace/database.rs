@@ -19,7 +19,7 @@ const HASHES: [&str; 4] = [
     "d11fd5480aefcef46f6742427819a4843db0e7f83f4c610068ca0f4a8ea778ec",
     "ab3c30b6f3d88dbb03e8223cf3b762ed22de2fc187fc8246425f1eba6d19005c",
     "3e1c1fde3aa6e6b0c989cc606b622bf4a9c228ae6eb325af7dcd69b2a9f77e6b",
-    "879698a60d1d74dcd6b7d5be4c31446e045ab88d42ece89b2bcfc4200b443584",
+    "59bfcd620df27af5989727f2fce887e507f44f9b4207bf26bfdc889657a167a4",
 ];
 pub(super) const STATE: &str = "ab3c30b6f3d88dbb03e8223cf3b762ed22de2fc187fc8246425f1eba6d19005c";
 pub(super) const PREVIOUS_STATE: &str =
@@ -27,6 +27,7 @@ pub(super) const PREVIOUS_STATE: &str =
 const BOUNDED_STATE: &str = "80b8f4a0adb62cff99883d28de3db23bda4e109c9452cad74ef92a9c03a390df";
 const PREVIOUS_RUNTIME: &str = "d5613596dc8122dd922d0bdbfa71d7c0d0e43d7d7375131add9972209f3e4df1";
 const BOUNDED_RUNTIME: &str = "d7bddc085565951f45314f0624251bf576016b0a0d8aa5f6f0138cf88583697d";
+const BLOCK_RUNTIME: &str = "879698a60d1d74dcd6b7d5be4c31446e045ab88d42ece89b2bcfc4200b443584";
 const HISTORY_START: &str = "CREATE TABLE local_commits (";
 const PREVIOUS_INDEX: &str = "234a7214aea1cd6a5828d132fb5ed40e730730a10a565f59e5b72ebb866dd512";
 pub(super) fn previous_index_sql() -> &'static str {
@@ -362,6 +363,7 @@ fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> R
     require(
         version == 1
             && (previous_runtime
+                || previous && i == 3 && fingerprint == BLOCK_RUNTIME
                 || previous && i == 2 && fingerprint == PREVIOUS_INDEX
                 || fingerprint == if i == 1 { state } else { HASHES[i] }),
         BAD,
@@ -406,7 +408,7 @@ fn verify_schema(db: &Connection, i: usize, g: &Generation, previous: bool) -> R
     if i == 3 {
         verify_uploads(db, previous_runtime)?;
     }
-    Ok(state != STATE || index_state != STATE || previous_runtime)
+    Ok(state != STATE || index_state != STATE || previous_runtime || fingerprint == BLOCK_RUNTIME)
 }
 
 pub(super) fn verify_merge_projection(db: &Connection) -> Result<()> {
@@ -428,6 +430,12 @@ fn upload_schema(sql: &str) -> &str {
     &sql[start..end]
 }
 
+pub(super) fn block_runtime_sql() -> &'static str {
+    SQL[3]
+        .split_once("CREATE TABLE document_stages (")
+        .expect("document storage")
+        .0
+}
 pub(super) fn previous_runtime_sql() -> String {
     let schema = upload_schema(SQL[3]);
     let (parent, _) = schema
@@ -437,7 +445,7 @@ pub(super) fn previous_runtime_sql() -> String {
         "  created_at INTEGER NOT NULL",
         "  body BLOB NOT NULL CHECK (typeof(body) = 'blob' AND length(body) = received_bytes),\n  created_at INTEGER NOT NULL",
     );
-    SQL[3].replace(schema, &previous)
+    block_runtime_sql().replace(schema, &previous)
 }
 
 pub(super) const UPLOAD_BLOCK: usize = 65536;
@@ -555,7 +563,7 @@ pub(super) fn create_previous_upload_table(db: &Connection) -> Result<()> {
             .exists([])?,
         BAD,
     )?;
-    db.execute_batch("DROP TABLE plugin_file_buffers; DROP TABLE plugin_file_uploads;")?;
+    db.execute_batch("DROP TABLE document_seals; DROP TABLE document_stages; DROP TABLE plugin_file_buffers; DROP TABLE plugin_file_uploads;")?;
     db.execute_batch(upload_schema(&previous_runtime_sql()))?;
     Ok(())
 }
@@ -716,7 +724,10 @@ pub(super) fn upgrade_connections(
         if digest(canonical(&shape(&tx)?)?) == BOUNDED_RUNTIME {
             replace_attachment_table(&tx, 3, SQL[3])?;
         }
-        migrate_uploads(&tx)?;
+        if digest(canonical(&shape(&tx)?)?) != BLOCK_RUNTIME {
+            migrate_uploads(&tx)?;
+        }
+        tx.execute_batch(&SQL[3][block_runtime_sql().len()..])?;
         verify(&tx, 3, g)?;
         tx.commit()?;
     }

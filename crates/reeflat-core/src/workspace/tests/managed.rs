@@ -1,5 +1,6 @@
 use super::super::records::{Authority, FRAME, OBJECT_BLOCK, Session};
 use super::replay::uid;
+mod documents;
 mod faults;
 mod linear;
 mod pages;
@@ -35,9 +36,9 @@ impl Authority for Plugin {
     fn current(&self) -> bool {
         true
     }
-    fn open(&self, path: &Path, hash: &str, size: usize) -> Result<()> {
+    fn open(&self, path: &Path, hash: &str, size: u64) -> Result<()> {
         assert_eq!(path.file_name().unwrap(), "example.txt");
-        let content = read(path, size as u64)?;
+        let content = read(path, size)?;
         assert_eq!(digest(&content), hash);
         assert_eq!(content, b"hello");
         Ok(())
@@ -1096,6 +1097,127 @@ fn packed_file_growth() -> Result<()> {
         stores.db[1].query_row("SELECT count(*) FROM file_payloads", [], |r| r
             .get::<_, i64>(0))?,
         20000
+    );
+    Ok(())
+}
+#[test]
+fn external_open_streams_readonly_copy_and_cleans_on_release() -> Result<()> {
+    struct Viewer<'a> {
+        root: &'a Root,
+        opened: Mutex<Vec<PathBuf>>,
+    }
+    impl Authority for Viewer<'_> {
+        fn current(&self) -> bool {
+            true
+        }
+        fn open(&self, path: &Path, hash: &str, size: u64) -> Result<()> {
+            assert!(self.root.inner.try_lock().is_ok());
+            assert!(path.metadata()?.permissions().readonly());
+            assert!(size > 4 << 20);
+            assert_eq!(recovery::hash_file(path)?, (size, hash.to_string()));
+            self.opened.lock().unwrap().push(path.to_owned());
+            Ok(())
+        }
+    }
+    let (_parent, _proof, root) = create()?;
+    let root = Arc::new(root);
+    let viewer = Viewer {
+        root: &root,
+        opened: Mutex::default(),
+    };
+    let installation = id()?;
+    let service = root.record_session("notes", &installation, true, true, &viewer)?;
+    let size = (4u64 << 20) + 9;
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut xref = String::from("xref\n0 5\n0000000000 65535 f \n");
+    for (index, body) in [
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids [3 0 R]/Count 1>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox [0 0 100 100]/Resources <<>>/Contents 4 0 R>>",
+        &format!("<</Length {size}>>\nstream"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{body}\n", index + 1));
+        if index != 3 {
+            pdf.push_str("endobj\n");
+        }
+    }
+    let end = "\nendstream\nendobj\n";
+    let tail = format!(
+        "{end}{xref}trailer\n<</Size 5/Root 1 0 R>>\nstartxref\n{}\n%%EOF\n",
+        pdf.len() as u64 + size + end.len() as u64
+    );
+    for (ext, mime, start, finish) in [
+        ("pdf", "application/pdf", pdf.as_str(), tail.as_str()),
+        ("md", "text/markdown", "# Large document\n\n", "\n"),
+    ] {
+        let file = id()?;
+        let request = id()?;
+        let source = start
+            .as_bytes()
+            .chain(std::io::repeat(b' ').take(size))
+            .chain(finish.as_bytes());
+        let total = size + start.len() as u64 + finish.len() as u64;
+        let staged=service.stage_document(&json!({"fileId":file,"requestId":request,"expectedRevision":0,"fileExtension":ext,"mime":mime,"totalBytes":total.to_string()}), source)?;
+        call(
+            &service,
+            "files.upload.commit",
+            json!({"requestId":request,"revision":staged["revision"]}),
+        )?;
+        let open = |name: &str, revision: i64| {
+            service.execute(
+                "system.files.open",
+                &encode(&json!({"fileId":file,"name":name,"revision":revision}))?,
+            )
+        };
+        let name = format!("document.{ext}");
+        let opened = viewer.opened.lock().unwrap().len();
+        assert!(open("private.exe", 1).is_err());
+        assert!(open(&format!("../{name}"), 1).is_err());
+        assert!(open(&name, 2).is_err());
+        assert_eq!(viewer.opened.lock().unwrap().len(), opened);
+        open(&name, 1)?;
+        eprintln!("external_open ext={ext} bytes={total} readonly=true unlocked=true rejected=3");
+    }
+    let mut pixels = vec![0u8; 1536 * 1024 * 3];
+    getrandom::fill(&mut pixels).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_raw(1536, 1024, pixels)
+        .unwrap()
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let bytes = png.into_inner();
+    let receipt = root
+        .attachment_writer(Some(bytes.len() as u64))?
+        .import(bytes.as_slice())?;
+    let file = id()?;
+    let hash = digest(&bytes);
+    call(
+        &service,
+        "files.upload.begin",
+        json!({
+            "fileId":file,"requestId":id()?,"expectedRevision":0,"fileExtension":"png","mime":"image/png","totalBytes":receipt["size"],
+            "path":format!("images/{}/{}.png",&hash[..2],file),
+            "attachment":{"ticket":receipt["ticket"],"hash":hash,"name":"picture.png","metadataId":id()?,"metadataRequestId":id()?}
+        }),
+    )?;
+    call(
+        &service,
+        "system.files.open",
+        json!({"fileId":file,"revision":1,"name":"picture.png"}),
+    )?;
+    drop(service);
+    let paths = viewer.opened.into_inner().unwrap();
+    assert_eq!(paths.len(), 3);
+    assert!(paths.iter().all(|p| p.exists()));
+    drop(root);
+    assert!(paths.iter().all(|p| !p.exists()));
+    eprintln!(
+        "external_open ext=png bytes={} readonly=true unlocked=true cleanup=3/3",
+        bytes.len()
     );
     Ok(())
 }

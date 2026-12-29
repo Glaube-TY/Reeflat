@@ -24,23 +24,25 @@ fn journal_entries_and_device_draft() -> Result<()> {
         assert!(host.content_revision("journal") > revision);
         assert!(send("draft", json!({}))?.is_null());
         assert!(!path.exists());
-        let transfer = id()?;
-        let frame = |offset, text: &str| {
-            send(
-                "input-frame",
-                json!({"transferId":transfer,"offset":offset,"text":text}),
-            )
-        };
-        let chunk = "a".repeat(2498) + "🌊";
-        for i in 0..4 {
-            assert_eq!(frame(i * 2500, &chunk)?, (i + 1) * 2500);
-        }
-        assert_eq!(frame(9999, "x"), Err(CONFLICT));
         let request = id()?;
-        let first = send(
-            "save-entry",
-            json!({"entryId":entry,"revision":0,"requestId":request,"versionId":null,"day":20260228,"minutes":640,"mood":"good","body":"","transferId":transfer}),
+        let sample = "引号\"\\海岸🌊\r\n".repeat(300);
+        let body = sample.repeat(64);
+        assert!(body.len() > 256 * 1024);
+        let input = json!({"entryId":entry,"revision":0,"requestId":request,"versionId":null,"day":20260228,"minutes":640,"mood":"good","body":"","transferId":request});
+        let mut start = input.clone();
+        start["totalBytes"] = json!(body.len().to_string());
+        let mut state = send(
+            "input-frame",
+            json!({"transferId":request,"start":start,"offset":0,"text":""}),
         )?;
+        for _ in 0..64 {
+            state = send(
+                "input-frame",
+                json!({"transferId":request,"offset":state["receivedBytes"],"revision":state["revision"],"text":sample}),
+            )?;
+        }
+        assert_eq!(state["ready"], true);
+        let first = send("save-entry", input)?;
         assert_eq!(
             send(
                 "entry-outcome",
@@ -50,13 +52,21 @@ fn journal_entries_and_device_draft() -> Result<()> {
         );
         let page = send("entry", json!({"entryId":entry}))?;
         assert_eq!(page["mood"], "good");
-        let tail = send(
-            "entry",
-            json!({"entryId":entry,"revision":1,"offset":page["nextOffset"]}),
-        )?;
-        assert_eq!(
-            string(&page, "body").to_owned() + string(&tail, "text"),
-            chunk.repeat(4)
+        let mut actual = string(&page, "body").to_owned();
+        let mut offset = page["nextOffset"].clone();
+        while !offset.is_null() {
+            let next = send(
+                "entry",
+                json!({"entryId":entry,"revision":1,"offset":offset}),
+            )?;
+            assert_eq!(next["versionId"], first["versionId"]);
+            actual.push_str(string(&next, "text"));
+            offset = next["nextOffset"].clone();
+        }
+        assert_eq!(actual, body);
+        eprintln!(
+            "JOURNAL_STREAM {}",
+            json!({"bytes":body.len(),"verified":true})
         );
         assert_eq!(send("open-source-entry", json!({"id":entry}))?["id"], entry);
         assert_eq!(send("open-source-entry", json!({"id":"bad"})), Err(MISSING));

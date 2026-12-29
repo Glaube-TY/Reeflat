@@ -119,8 +119,7 @@ pub(super) fn propose(
         "assetId",
         "metadataId",
         "uploadRequestId",
-        "metadataRequestId",
-        "transferId"
+        "metadataRequestId"
     ]);
     Ok(Output::Propose(vec![a]))
 }
@@ -151,26 +150,13 @@ pub(super) fn attach(
         message.role == "user" && bytes.len() == file.size && drafts::valid(&message.attachments),
         BAD,
     )?;
-    let mut read = json!({"entryId":target["entryId"]});
-    let mut entry = t.invoke(h, ctx, "entry", &read, "")?;
-    let mut body = string(&entry, "body").to_owned();
-    loop {
-        require(
-            entry["entryId"] == target["entryId"]
-                && entry["versionId"] == target["versionId"]
-                && entry["revision"] == target["revision"]
-                && body.len() + 2 * file.name.len() + 110 <= 65536,
-            CONFLICT,
-        )?;
-        let Some(next) = entry["nextOffset"].as_i64() else {
-            break;
-        };
-        require(next > number(&read, "offset"), BAD)?;
-        read["revision"] = target["revision"].clone();
-        read["offset"] = json!(next);
-        entry = t.invoke(h, ctx, "entry", &read, "")?;
-        body.push_str(string(&entry, "text"))
-    }
+    let entry = t.invoke(h, ctx, "entry", &json!({"entryId":target["entryId"]}), "")?;
+    require(
+        entry["entryId"] == target["entryId"]
+            && entry["versionId"] == target["versionId"]
+            && entry["revision"] == target["revision"],
+        CONFLICT,
+    )?;
     let upload = string(ids, "uploadRequestId");
     let call = |op: &str, args: &Value| t.invoke(h, ctx, op, args, upload);
     let ext = match file.mime.as_str() {
@@ -248,30 +234,58 @@ pub(super) fn attach(
         ""
     };
     let key = string(&asset, "assetId");
-    body.push_str(&format!(
+    let suffix = format!(
         "\n\n{image}[{caption}](attachments/{key}.{} \"rf-asset:{key}\")\n",
         string(&asset, "extension")
-    ));
-    let mut input = json!({"entryId":target["entryId"],"requestId":request,"revision":target["revision"],"versionId":target["versionId"],"day":entry["day"],"minutes":entry["minutes"],"mood":entry["mood"],"body":""});
-    if body.len() > 1800 {
-        let mut offset = 0;
-        let mut tail = body.as_str();
-        while !tail.is_empty() {
-            let chunk = clip(tail, 1200);
-            let result = t.invoke(
-                h,
-                ctx,
-                "input-frame",
-                &json!({"transferId":ids["transferId"],"offset":offset,"text":chunk}),
-                request,
-            )?;
-            offset += chunk.encode_utf16().count();
-            require(result == offset, UNKNOWN)?;
-            tail = &tail[chunk.len()..]
-        }
-        input["transferId"] = ids["transferId"].clone()
+    );
+    let body_size = if entry["nextOffset"].is_null() {
+        string(&entry, "body").len() as u64
     } else {
-        input["body"] = json!(body)
+        string(&entry, "bodyBytes")
+            .parse::<u64>()
+            .map_err(|_| BAD)?
+    };
+    let total = body_size.checked_add(suffix.len() as u64).ok_or(BAD)?;
+    let mut input = json!({"entryId":target["entryId"],"requestId":request,"revision":target["revision"],"versionId":target["versionId"],"day":entry["day"],"minutes":entry["minutes"],"mood":entry["mood"],"body":""});
+    let mut begin = input.clone();
+    begin["totalBytes"] = json!(total.to_string());
+    let mut progress = t.invoke(
+        h,
+        ctx,
+        "input-frame",
+        &json!({"transferId":request,"offset":0,"text":"","start":begin}),
+        request,
+    )?;
+    let mut part = entry;
+    let mut used = 0_u64;
+    loop {
+        let text = part["body"]
+            .as_str()
+            .or_else(|| part["text"].as_str())
+            .ok_or(BAD)?;
+        if !text.is_empty() {
+            progress = t.invoke(
+                h, ctx, "input-frame",
+                &json!({"transferId":request,"revision":progress["revision"],"offset":progress["receivedBytes"],"text":text}), request,
+            )?;
+            used = used.checked_add(text.len() as u64).ok_or(BAD)?;
+        }
+        if part["nextOffset"].is_null() {
+            break;
+        }
+        require(!text.is_empty() && used < body_size, BAD)?;
+        part = t.invoke(
+            h, ctx, "entry",
+            &json!({"entryId":target["entryId"],"revision":target["revision"],"offset":part["nextOffset"]}), "",
+        )?;
+        require(part["versionId"] == target["versionId"], CONFLICT)?;
     }
+    require(used == body_size, BAD)?;
+    let final_frame = t.invoke(
+        h, ctx, "input-frame",
+        &json!({"transferId":request,"revision":progress["revision"],"offset":progress["receivedBytes"],"text":suffix}), request,
+    )?;
+    require(final_frame["ready"] == true, UNKNOWN)?;
+    input["transferId"] = json!(request);
     t.invoke(h, ctx, "save-entry", &input, request)
 }

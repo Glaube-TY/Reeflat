@@ -698,7 +698,69 @@ pub(super) fn verify_store(path: &Path, db: &Connection, i: usize, g: &Generatio
         closure(path, db, g)?
     }
     if i == 3 {
-        runtime(db)?
+        runtime(db)?;
+        document_stages(path, db, g, false)?;
+    }
+    Ok(())
+}
+pub(super) fn document_stages(
+    path: &Path,
+    db: &Connection,
+    g: &Generation,
+    verify_bytes: bool,
+) -> Result<()> {
+    if db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE name='document_stages'")?
+        .exists([])?
+    {
+        let mut pending=db.prepare("SELECT request_id,installation_id,module_key,file_id,object_id,state,state_hash FROM document_stages")?;
+        let mut cursor = pending.query([])?;
+        while let Some(row) = cursor.next()? {
+            let text = row.get::<_, String>(5)?;
+            require(digest(&text) == row.get::<_, String>(6)?, BAD)?;
+            let state: Value = serde_json::from_str(&text)?;
+            let object = row.get::<_, String>(4)?;
+            let owner = row.get::<_, String>(2)?;
+            let control = &state["control"];
+            require(
+                is_id(&object)
+                    && leaf(&owner)
+                    && is_id(&row.get::<_, String>(1)?)
+                    && control["ObjectID"] == object
+                    && control["ModuleKey"] == owner
+                    && control["RequestID"] == row.get::<_, String>(0)?
+                    && control["FileID"] == row.get::<_, String>(3)?
+                    && state["generation"] == g.generation,
+                BAD,
+            )?;
+            let mut source = path.join("files/.platform/document-staging").join(&object);
+            if state["intent"] == true && !present(&source)? {
+                source = path
+                    .join("files")
+                    .join(owner)
+                    .join(".reeflat/versions")
+                    .join(object);
+            }
+            let confirmed = state["received"].as_u64().ok_or(BAD)?;
+            require(
+                open_file(&source)?.metadata()?.len() >= confirmed
+                    && confirmed <= i64::MAX as u64
+                    && control["Size"] == confirmed
+                    && control["ContentHash"].as_str().is_some_and(valid_digest),
+                BAD,
+            )?;
+            if verify_bytes {
+                let mut original = open_file(&source)?;
+                let mut limited = (&mut original).take(confirmed);
+                let hash = reeflat_contract::sha256(&mut limited).map_err(|_| BAD)?;
+                require(
+                    limited.limit() == 0
+                        && hash == control["ContentHash"]
+                        && file_id(&source)? == identity(&original)?,
+                    BAD,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -765,6 +827,17 @@ fn clean_proof(path: &Path, secrets: &dyn SecretProtector, sealed: &[u8]) -> Res
     let raw = secrets
         .unprotect(&scope(path, false), sealed)
         .or_else(|_| secrets.unprotect(&scope(path, true), sealed))
+        .or_else(|_| {
+            secrets.unprotect(
+                &scope_with_state(
+                    path,
+                    include_str!("state.sql"),
+                    include_str!("index.sql"),
+                    database::block_runtime_sql(),
+                ),
+                sealed,
+            )
+        })
         .or_else(|_| {
             let runtime = database::previous_runtime_sql();
             let previous = |index: &str| {

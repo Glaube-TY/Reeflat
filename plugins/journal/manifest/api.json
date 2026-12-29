@@ -31,22 +31,21 @@
     {
       "key": "entry",
       "domainOperationKey": "read",
-      "description": "读取一条日记。较长正文按原 revision 和 nextOffset 继续读取。",
+      "description": "读取一条日记。较长正文按原 revision、versionId 和 nextOffset 继续读取。",
       "inputSchema": {
         "type": "object",
         "properties": {
           "entryId": {
             "type": "string"
           },
+          "versionId": {"type":"string"},
           "revision": {
             "type": "integer"
           },
           "deleted": {
             "type": "boolean"
           },
-          "offset": {
-            "type": "integer"
-          }
+          "offset": {}
         },
         "required": [
           "entryId"
@@ -181,7 +180,7 @@
       "key": "save-entry",
       "agent": {"safety":"routine","outcome":"entry-outcome","allocate":["entryId"]},
       "domainOperationKey": "write",
-      "description": "使用原请求和版本在本地保存正文、日期与心情。正文上限 64 KiB，长正文通过 input-frame 分帧。",
+      "description": "使用原请求和版本在本地保存正文、日期与心情。长正文使用 input-frame，按已确认的 UTF-8 字节位置继续。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -326,9 +325,7 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "offset": {
-            "type": "integer"
-          },
+          "offset": {},
           "token": {
             "type": "string"
           }
@@ -444,7 +441,7 @@
       "key": "asset-begin",
       "agent": {"safety":"routine","useResult":true},
       "domainOperationKey": "write",
-      "description": "导入或按 SHA-256 复用资源。宿主授权导入按可用空间预检，插件自行写入限 1 MiB。图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
+      "description": "导入或按 SHA-256 复用资源。宿主授权导入按可用空间预检，插件写入按分片提交。图片支持 PNG/JPEG/GIF/WebP，其余作为附件。分配 UUIDv7 assetId、metadataId、requestId、metadataRequestId，保留原请求。重复原文件可查询已确认的上传进度并继续。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -468,9 +465,7 @@
           "extension": {
             "type": "string"
           },
-          "totalBytes": {
-            "type": "integer"
-          },
+          "totalBytes": {"oneOf":[{"type":"integer","minimum":1},{"type":"string","minLength":1,"maxLength":19}]},
           "width": {
             "type": "integer"
           },
@@ -511,9 +506,7 @@
           "revision": {
             "type": "integer"
           },
-          "offset": {
-            "type": "integer"
-          },
+          "offset": {"oneOf":[{"type":"integer","minimum":0},{"type":"string","minLength":1,"maxLength":19}]},
           "contentBase64": {
             "type": "string"
           },
@@ -687,16 +680,16 @@
       "key": "input-frame",
       "agent": {"safety":"routine","useResult":true,"staging":true},
       "domainOperationKey": "write",
-      "description": "暂存长正文的有序传输帧，返回已接收的 UTF-16 位置。",
+      "description": "长正文先用 start 指定条目、父版本和正文总字节数，再用返回的 revision 与 receivedBytes 分帧续写。",
       "inputSchema": {
         "type": "object",
         "properties": {
           "transferId": {
             "type": "string"
           },
-          "offset": {
-            "type": "integer"
-          },
+          "offset": {},
+          "start": {},
+          "revision": {"type":"integer"},
           "text": {
             "type": "string"
           }
@@ -708,9 +701,7 @@
         ],
         "additionalProperties": false
       },
-      "outputSchema": {
-        "type": "integer"
-      }
+      "outputSchema": {}
     }
   ],
   "providedApis": [

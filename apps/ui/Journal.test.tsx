@@ -12,9 +12,10 @@ test("attachment lengths cross the host boundary without numeric coercion",()=>{
  for(const invalid of [1,"","0","01","1.0","-1","+1"," 1","9223372036854775808"])expect(validAttachmentLength(invalid)).toBe(false);
 });
 import {emptyDay,monthEntries} from "../../plugins/journal/src/month-entries";
-import {fitsBody,reviewBudget} from "../../plugins/capsules/src/limits";
-import {contentLimit,type Entry} from "../../plugins/journal/src/client";
+import {fitsBody} from "../../plugins/capsules/src/limits";
+import {journalClient,type Entry} from "../../plugins/journal/src/client";
 import {captureSource} from "../../plugins/capsules/src/Capture";
+import {capsuleClient} from "../../plugins/capsules/src/client";
 
 test("MonthGrid 从周一开始，紧凑模式固定六周，越界留空",()=>{
  expect(monthWeeks(10101)[0][0]).toBe(10101);
@@ -85,16 +86,68 @@ test("捕获区分纯链接与正文，附件下载规避设备名和路径",()=
  expect(captureSource("文本","").sourceUrl).toBe("");
  for(const name of ["COM0.txt","lpt²","CONIN$","aux .png"])expect(safeAttachmentName(name)).toBe("_"+name);
  expect(safeAttachmentName("a../b?. ")).toBe("a--b-");
- expect(contentLimit({body:"字".repeat(21845)+"a"})).toBe(false);
- expect(contentLimit({body:"字".repeat(21846)})).toBe(true);
 });
 
-test("日记与胶囊独立检查 UTF-8、码元及转义预算",()=>{
- const entry="🌊".repeat(16384),body="中".repeat(1732)+"\n";
- expect(contentLimit({body:entry})).toBe(false);
- expect(contentLimit({body:entry+"a"})).toBe(true);
- expect(fitsBody("a".repeat(4096),reviewBudget)).toBe(true);
- expect(fitsBody("a".repeat(4097),reviewBudget)).toBe(false);
- expect(fitsBody(body,reviewBudget)).toBe(true);
- expect(fitsBody(body+"a",reviewBudget)).toBe(false);
+test("日记与胶囊分帧保留引号、中文、换行和表情",async()=>{
+ const body='"海岸🌊\\笔记\r\n'.repeat(20000);
+ const bytes=new TextEncoder().encode(body).length;
+ expect(bytes>256*1024).toBe(true);
+ expect(fitsBody(body)).toBe(true);
+ expect(fitsBody("\ud800")).toBe(false);
+ expect(fitsBody("a\0b")).toBe(false);
+ const chunks:string[]=[];
+ let received=0;
+ const client=journalClient(async(op,input)=>{
+  const part=input as {text:string;offset:number;start?:{totalBytes:string};transferId:string};
+  expect(new TextEncoder().encode(JSON.stringify(input)).length<16384).toBe(true);
+  if(op==="save-entry")return {revision:1,versionId:"published"};
+  if(op!=="input-frame")throw Error(op);
+  if(part.start)expect(part.start.totalBytes).toBe(String(bytes));
+  else{
+   expect(part.offset).toBe(received);
+   received+=new TextEncoder().encode(part.text).length;
+   chunks.push(part.text);
+  }
+  return {receivedBytes:received,revision:chunks.length,ready:received===bytes};
+ });
+ const result=await client.save({entryId:"entry",revision:0,versionId:null,mood:null,body,day:20261229,minutes:600},"request");
+ expect(result.versionId).toBe("published");
+ expect(chunks.join("")).toBe(body);
+});
+
+test("胶囊正文与关联独立分帧，归档断点原号续办",async()=>{
+ const body='  粘贴"海岸🌊\\笔记\r\n'.repeat(900);
+ const assets=Array.from({length:13},(_,i)=>"asset"+i);
+ const items=Array.from({length:17},(_,i)=>({capsuleId:"card"+i,revision:i+1}));
+ const chunks:string[]=[],pages:unknown[]=[];
+ const length=(value:string)=>new TextEncoder().encode(value).length;
+ let cursor=0,ids=0,round=0;
+ const client=capsuleClient(async(key,input)=>{
+  const part=input as {items:unknown[];fileId:string;totalBytes?:string;offset:number;text:string;reviewId:string;body:string;bodyId:string;pageId:string};
+  expect(length(JSON.stringify(input))<16384).toBe(true);
+  if(key==="text-frame"){
+   if(part.totalBytes){chunks.length=cursor=0;expect(part.totalBytes).toBe(String(length(body)));}
+   else if(part.text){
+    expect(part.offset).toBe(cursor);
+    chunks.push(part.text);cursor+=length(part.text);
+   }else return {fileId:part.fileId};
+   return {receivedBytes:cursor,revision:chunks.length,ready:cursor===length(body)};
+  }
+  if(key==="material-page"){expect(part.items.length<=4).toBe(true);pages.unshift(...part.items);return "page"+pages.length;}
+  if(key==="capture"||key==="archive"){
+   expect(part.body).toBe("");expect(!!part.bodyId).toBe(true);
+   expect(chunks.join("")).toBe(body);
+   expect(pages).toEqual(key==="capture"?assets:items);
+   pages.length=0;
+   return key==="capture"?{status:"confirmed"}:{continuation:"reserve"};
+  }
+  if(key==="review-reconcile"){
+   expect(part.reviewId).toBe("r");
+   return ++round===1?{continuation:"finish"}:{reviewId:"r",status:"archived",body:"",items:[]};
+  }
+  throw Error(key);
+ },async()=>"id"+ ++ids);
+ expect((await client.capture({capsuleId:"c",materialId:"m",requestId:"req",body,source:"field",sourceUrl:"",assetIds:assets})).status).toBe("confirmed");
+ expect((await client.archive({reviewId:"r",mode:"new",title:"title",items,body}))?.status).toBe("archived");
+ expect(round).toBe(2);
 });
