@@ -16,7 +16,8 @@ async function attachmentRequest(path,body,media,position){
   await ensureClient();
   const headers={Authorization:"Bearer "+sessionStorage.getItem(sessionKey),"Content-Type":media,"X-Reeflat-View-Client":client,"X-Reeflat-Context":context};
   if(position)headers["X-Reeflat-Paste"]=position;
-  if(path==="upload"||path==="document"||path==="difference")return new Promise((resolve,reject)=>{
+  if(path==="extension")await authorizeExtension(headers);
+  if(path==="upload"||path==="document"||path==="difference"||path==="extension")return new Promise((resolve,reject)=>{
     const request=new XMLHttpRequest(),status=document.createElement("output");
     const note=path==="document";
     if(note)headers["X-Reeflat-Document"]=encodeURIComponent(body.name);
@@ -39,7 +40,10 @@ async function attachmentRequest(path,body,media,position){
     };
     request.onloadend=()=>{
       status.remove();
-      if(request.response&&(request.status===200||request.status===507||note&&request.status===422))resolve(request.response);
+      if(request.status===403&&path==="extension"){
+        extensionGrant=undefined;
+        reject(Error("forbidden"));
+      }else if(request.response&&(request.status===200||request.status===507||(note||path==="extension")&&request.status===422))resolve(request.response);
       else reject(Error("attachment_unavailable"));
     };
     request.send(body);
@@ -53,14 +57,15 @@ function chooseAttachments(kind="upload"){
     const input=document.createElement("input");
     input.type="file";input.multiple=kind==="upload";
     if(kind==="document")input.accept=".md,.markdown,.txt,.text";
-    if(kind==="difference")input.accept=".zip";
+    const archive=kind==="difference"||kind==="extension";
+    if(archive)input.accept=".zip";
     input.oncancel=()=>resolve("false");
     input.onchange=async()=>{
       try{
         if(kind!=="upload"){
           const file=input.files[0];
           if(!file)return resolve("false");
-          if(kind==="difference"&&(!file.name.toLowerCase().endsWith(".zip")||!Number.isSafeInteger(file.size)||file.size<=0))throw Error("invalid_argument");
+          if(archive&&(!file.name.toLowerCase().endsWith(".zip")||!Number.isSafeInteger(file.size)||file.size<=0))throw Error("invalid_argument");
           const result=await attachmentRequest(kind,file,"application/octet-stream");
           if(kind==="difference"){
             if(!result.id||result.size!==file.size)throw Error("invalid_argument");
@@ -464,6 +469,17 @@ button,input,select,textarea,output { font:inherit; color:inherit; }
   });
 }
 
+async function authorizeExtension(headers){
+  const foreground=()=>active&&!document.hidden&&document.hasFocus()&&client===headers["X-Reeflat-View-Client"]&&headers.Authorization==="Bearer "+sessionStorage.getItem(sessionKey);
+  if(!foreground())throw Error("forbidden");
+  if(extensionGrant?.client!==client||performance.now()>=extensionGrant.until){
+    const ticket=await login({...headers,"Content-Type":"application/json"});
+    if(!foreground())throw Error("forbidden");
+    extensionGrant={client,ticket,until:performance.now()+110000};
+  }
+  headers["X-Reeflat-Extension-Ticket"]=extensionGrant.ticket;
+}
+
 function retire() {
   extensionGrant=undefined;
   const token = sessionStorage.getItem(sessionKey);
@@ -575,6 +591,7 @@ export async function createHost(player) {
     }
     if(name==="attachment.pick")return chooseAttachments();
     if(name==="document.pick")return chooseAttachments("document");
+    if(name==="extension.upload")return chooseAttachments("extension");
     if(name==="difference.upload")return chooseAttachments("difference");
     if(name==="application.save"){
       const {kind,id,ticket}=JSON.parse(packet);
@@ -661,16 +678,7 @@ if(name==="application.link"){
     await ensureClient();
     const headers={Authorization:"Bearer "+sessionStorage.getItem(sessionKey),"Content-Type":"application/json","X-Reeflat-View-Client":client,"X-Reeflat-Context":context};
     const {operationId,id,input}=JSON.parse(packet);
-    if(["platform.extensions.trust.set","platform.extensions.rescue","platform.plugins.install","platform.marketplace.install","platform.plugins.enable","platform.plugins.uninstall"].includes(operationId)){
-      const foreground=()=>active&&!document.hidden&&document.hasFocus()&&client===headers["X-Reeflat-View-Client"]&&headers.Authorization==="Bearer "+sessionStorage.getItem(sessionKey);
-      if(!foreground())throw Error("forbidden");
-      if(extensionGrant?.client!==client||performance.now()>=extensionGrant.until){
-        const ticket=await login(headers);
-        if(!foreground())throw Error("forbidden");
-        extensionGrant={client,ticket,until:performance.now()+110000};
-      }
-      headers["X-Reeflat-Extension-Ticket"]=extensionGrant.ticket;
-    }
+    if(["platform.extensions.trust.set","platform.extensions.rescue","platform.plugins.inspect","platform.plugins.install","platform.marketplace.install","platform.plugins.enable","platform.plugins.uninstall"].includes(operationId))await authorizeExtension(headers);
     const issue=operationId==="platform.views.invoke"&&input?.operationId==="launcher/launch"&&ready()&&gesture!==used?{client,surfaceId:input.surfaceId,gesture}:undefined;
     if(issue)used=gesture;
     if(operationId==="platform.views.close"||issue)pendingLink=undefined;

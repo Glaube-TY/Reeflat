@@ -1,4 +1,37 @@
 use super::*;
+mod pages;
+use pages::{PAGE, PAGED, WINDOW, length};
+pub(super) use pages::{Partial, WAITING, receive, write};
+
+#[derive(Default)]
+pub(in crate::workspace::catalog) struct PendingSelections {
+    pub(in crate::workspace::catalog) full: bool,
+    pub(in crate::workspace::catalog) files: BTreeSet<String>,
+}
+impl PendingSelections {
+    pub(in crate::workspace::catalog) fn queue(&mut self, changes: &[Value]) {
+        for change in changes {
+            if change["domain"] != "platform" {
+                continue;
+            }
+            match string(change, "type") {
+                "generation" => self.full = true,
+                "managed-file" => {
+                    let file = string(change, "entityId");
+                    if !is_id(file) || self.files.len() >= 1024 {
+                        self.full = true;
+                    } else if !self.full {
+                        self.files.insert(file.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.full {
+            self.files.clear()
+        }
+    }
+}
 
 const FUTURE: Error = Error("unsupported_extension_selection");
 const ORIGIN: Error = Error("extension_origin_conflict");
@@ -6,12 +39,18 @@ const PROOF: Error = Error("unverified_marketplace_release");
 
 fn validate(v: &Value, key: &str) -> Result<()> {
     require(
-        v["format"] == 1
+        (v["format"] == 1
             && shape(
                 v,
                 "format key sha256 installed enabled chunks origin",
                 "proof",
-            ),
+            ))
+            || (v["format"] == PAGED
+                && shape(
+                    v,
+                    "format key sha256 installed enabled bytes pages firstPage origin",
+                    "proof",
+                )),
         FUTURE,
     )?;
     match string(v, "origin") {
@@ -49,9 +88,22 @@ fn validate(v: &Value, key: &str) -> Result<()> {
             && v["installed"].is_boolean()
             && v["enabled"].is_boolean()
             && (v["installed"] == true || v["enabled"] == false)
-            && (1..=4).contains(&chunks.len()),
+            && (v["format"] == PAGED || !chunks.is_empty() && chunks.len() <= PAGE),
         BAD,
     )?;
+    if v["format"] == PAGED {
+        let length = length(v)?;
+        require(
+            length > WINDOW * PAGE as u64 && v["pages"] == length.div_ceil(WINDOW * PAGE as u64),
+            BAD,
+        )?;
+        require(valid_digest(string(v, "firstPage")), BAD)?;
+        return Ok(());
+    }
+    validate_chunks(chunks)
+}
+
+fn validate_chunks(chunks: &[Value]) -> Result<()> {
     for (i, c) in chunks.iter().enumerate() {
         require(shape(c, "fileId hash size", ""), FUTURE)?;
         require(

@@ -25,6 +25,7 @@ mod runs;
 enum Upload {
     Attachment(reeflat_core::workspace::AttachmentWriter),
     Document(String),
+    Extension(String),
     Difference,
 }
 
@@ -188,6 +189,15 @@ impl Server {
             .unwrap()
             .get(bearer)
             .is_some_and(|time| time.elapsed() < Duration::from_secs(43200))
+    }
+    fn extension_access(&self, owner: &str, key: &str, id: Option<&str>, ticket: &str) -> bool {
+        ticket.len() == 64
+            && self.authenticated(owner)
+            && self.clients.lock().unwrap().get(key).is_some_and(|lease| {
+                lease.owner == owner
+                    && Some(lease.id.as_str()) == id
+                    && current_ticket(&lease.extension_ticket, ticket)
+            })
     }
     async fn acquire(&self, path: &str) -> Option<OwnedSemaphorePermit> {
         let pool = match path {
@@ -364,12 +374,12 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                 .unwrap();
         }
         let client = field(crate::clients::HEADER);
-        if !server.authenticated(bearer)
-            || server.bind_client(bearer, client).is_none()
-            || field("x-reeflat-context") != host.context()
-        {
+        if !server.authenticated(bearer) || field("x-reeflat-context") != host.context() {
             return reject(403);
         }
+        let Some((client_id, _)) = server.bind_client(bearer, client) else {
+            return reject(403);
+        };
         if path == "/api/attachments/paste" && media == "application/octet-stream" {
             let mut fields = field("x-reeflat-paste").split(':');
             let (Some(upload), Some(size), Some(offset), None) =
@@ -476,7 +486,8 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         }
         let document = path == "/api/documents/import";
         let difference = path == "/api/attachments/difference";
-        if !document && !difference && path != "/api/attachments/upload"
+        let extension = path == "/api/attachments/extension";
+        if !document && !difference && !extension && path != "/api/attachments/upload"
             || media != "application/octet-stream"
         {
             return reject(415);
@@ -484,7 +495,20 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         let Some(size) = reeflat_core::workspace::attachment_length(field("content-length")) else {
             return reject(411);
         };
-        let upload = if difference {
+        let authorized = || {
+            server.extension_access(
+                bearer,
+                client,
+                Some(&client_id),
+                field("x-reeflat-extension-ticket"),
+            )
+        };
+        let upload = if extension {
+            if !authorized() {
+                return reject(403);
+            }
+            Upload::Extension(client_id.clone())
+        } else if difference {
             Upload::Difference
         } else if document {
             let Ok(name) =
@@ -517,11 +541,14 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                     };
                     let staged = match transfer {
                         Upload::Document(name) => host.stage_note(&name, Some(size), &mut body),
+                        Upload::Extension(id) => host.stage_extension(&id, Some(size), &mut body),
                         Upload::Difference => host.receive_difference(&mut body, size, |_, _| true),
                         Upload::Attachment(_) => unreachable!(),
                     };
                     return match staged {
-                        Ok(receipt) if body.complete => Json(receipt).into_response(),
+                        Ok(receipt) if body.complete => {
+                            ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response()
+                        }
                         Ok(_) => reject(400),
                         Err(error) => (
                             StatusCode::UNPROCESSABLE_ENTITY,
@@ -570,7 +597,9 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                     if !buffer.is_empty() && tx.send(Some(buffer)).await.is_err() {
                         break;
                     }
-                    if !server.authenticated(bearer) || server.bind_client(bearer, client).is_none()
+                    if !server.authenticated(bearer)
+                        || server.bind_client(bearer, client).is_none()
+                        || extension && !authorized()
                     {
                         return reject(403);
                     }
@@ -580,7 +609,11 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
                 _ => return reject(400),
             }
         }
-        return pending.await.unwrap_or_else(|_| reject(500));
+        let response = pending.await.unwrap_or_else(|_| reject(500));
+        if extension && !authorized() {
+            return reject(403);
+        }
+        return response;
     }
     let stream = path == "/api/agent/events";
     let client_path = path == "/api/views/client";
@@ -702,7 +735,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     } else if sync {
         reeflat_core::workspace::sync::WIRE_LIMIT
     } else {
-        6 << 20
+        wire::FRAME
     };
     let raw = match tokio::time::timeout(Duration::from_secs(30), to_bytes(body, limit)).await {
         Ok(Ok(bytes)) => bytes,
@@ -856,18 +889,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             let token = ticket.to_owned();
             let service = server.clone();
             ctx.extension_admin = Some(Arc::new(move |ctx| {
-                if service.authenticated(&owner)
-                    && service
-                        .clients
-                        .lock()
-                        .unwrap()
-                        .get(&key)
-                        .is_some_and(|lease| {
-                            lease.owner == owner
-                                && Some(&lease.id) == ctx.view_client.as_ref()
-                                && current_ticket(&lease.extension_ticket, &token)
-                        })
-                {
+                if service.extension_access(&owner, &key, ctx.view_client.as_deref(), &token) {
                     Ok(())
                 } else {
                     Err(reeflat_contract::broker::Failure::Storage("forbidden"))

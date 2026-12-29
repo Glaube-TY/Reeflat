@@ -107,6 +107,7 @@ impl Host {
                             if let Ok(mut pool) = host.root.file_cache.try_lock() {
                                 pool.expire();
                             }
+                            host.archives.expire();
                             let _ = host.notification_tick();
                             next = Instant::now() + Duration::from_secs(1);
                         }
@@ -121,8 +122,11 @@ impl Host {
         Ok(())
     }
     fn tick(self: &Arc<Self>) -> bool {
-        if self.selections_pending.swap(false, Ordering::AcqRel) {
+        let pending = std::mem::take(&mut *self.selections_pending.lock().unwrap());
+        if pending.full {
             let _ = self.shared_applied();
+        } else if !pending.files.is_empty() {
+            let _ = self.reconcile_changes(pending.files);
         }
         if self.dialog_tick() {
             return true;
@@ -617,7 +621,7 @@ impl Root {
                 .iter()
                 .any(|change| change["domain"] == "platform" && change["type"] == "generation");
             if selections || generation {
-                host.selections_pending.store(true, Ordering::Release);
+                host.selections_pending.lock().unwrap().queue(changes);
                 host.wake.notify_all();
             }
             if generation {

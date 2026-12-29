@@ -1,8 +1,12 @@
 use super::*;
 mod market;
 pub(super) use market::Market;
+mod archives;
 mod safety;
 mod selection;
+pub(super) use archives::Archives;
+use archives::Verified;
+pub(super) use selection::PendingSelections;
 pub(super) enum Source {
     Market(Value),
     Bundled,
@@ -14,10 +18,6 @@ struct PlatformFiles;
 impl Package {
     pub fn supported_features() -> &'static [&'static str] {
         &FEATURES
-    }
-
-    pub fn resource(&self, path: &str) -> Option<&[u8]> {
-        self.files.get(path).map(Vec::as_slice)
     }
 
     pub fn check_installation(&self, previous: Option<&Package>) -> Result<()> {
@@ -60,6 +60,13 @@ impl Package {
 }
 
 impl Source {
+    fn proof(&self) -> Option<&Value> {
+        if let Self::Market(proof) = self {
+            Some(proof)
+        } else {
+            None
+        }
+    }
     fn name(&self) -> &'static str {
         if matches!(self, Self::Bundled) {
             "bundled"
@@ -258,10 +265,7 @@ impl Host {
                 .cloned()
                 .ok_or(UNAVAILABLE)?
         } else {
-            Arc::new(Package::inspect(&read(
-                &self.archive(m, string(record, "digest"))?,
-                4 << 20,
-            )?)?)
+            self.indexed_package(record)?
         };
         require(
             package.digest == record["digest"] && package.manifest == *m,
@@ -273,6 +277,40 @@ impl Host {
         self.root
             .record_session("platform", &self.device, true, true, &PlatformFiles)
     }
+    fn prepare_selection(
+        &self,
+        p: &Package,
+        installed: bool,
+        enabled: bool,
+        previous: Option<&Value>,
+        proof: Option<&Value>,
+    ) -> Result<(String, i64, Vec<u8>)> {
+        let s = self.platform_files()?;
+        let key = p.key();
+        let path = format!("extensions/{key}/selection.json");
+        let old = s.extension_file(&path, None)?;
+        let revision = old.as_ref().map_or(0, |s| s.1);
+        if let Some((_, _, body)) = &old {
+            let mut current = selection::current(body, key, previous.ok_or(CONFLICT)?)?;
+            if current["installed"] == true
+                && current["sha256"] == p.digest
+                && current.get("proof") == proof
+            {
+                current["installed"] = json!(installed);
+                current["enabled"] = json!(enabled);
+                return Ok((path, revision, encode(&current)?));
+            }
+        } else {
+            require(previous.is_none(), CONFLICT)?
+        }
+        let selection = selection::write(&s, p, installed, enabled, proof)?;
+        Ok((path, revision, encode(&selection)?))
+    }
+    fn commit_selection(&self, (path, revision, body): (String, i64, Vec<u8>)) -> Result<()> {
+        self.platform_files()?
+            .extension_file(&path, Some((&body, revision)))?;
+        Ok(())
+    }
     pub(super) fn publish(
         &self,
         p: &Package,
@@ -281,34 +319,7 @@ impl Host {
         previous: Option<&Value>,
         proof: Option<&Value>,
     ) -> Result<()> {
-        let s = self.platform_files()?;
-        let key = p.key();
-        let path = format!("extensions/{key}/selection.json");
-        let old = s.extension_file(&path, None)?;
-        let revision = old.as_ref().map_or(0, |s| s.1);
-        if let Some((_, _, body)) = &old {
-            selection::current(body, key, previous.ok_or(CONFLICT)?)?;
-        } else {
-            require(previous.is_none(), CONFLICT)?
-        }
-        let mut chunks = vec![];
-        for (i, part) in p.source.chunks(1 << 20).enumerate() {
-            let path = format!("extensions/{key}/{}/{i}.bin", p.digest);
-            let (file, _, content) = match s.extension_file(&path, None)? {
-                Some(file) => file,
-                None => s.extension_file(&path, Some((part, 0)))?.ok_or(UNKNOWN)?,
-            };
-            require(content == part, CHANGED)?;
-            chunks.push(json!({"fileId":file,"hash":digest(part),"size":part.len()}));
-        }
-        let mut selection = json!({"format":1,"origin":"local","key":key,"sha256":p.digest,"installed":installed,"enabled":enabled,"chunks":chunks});
-        if let Some(proof) = proof {
-            selection["origin"] = json!("marketplace");
-            selection["proof"] = proof.clone();
-        }
-        let body = encode(&selection)?;
-        s.extension_file(&path, Some((&body, revision)))?;
-        Ok(())
+        self.commit_selection(self.prepare_selection(p, installed, enabled, previous, proof)?)
     }
     fn upgrade(r: &Value, p: &Package) -> Result<()> {
         let m = &r["descriptor"];
@@ -422,6 +433,9 @@ impl Host {
         } else {
             self.registry.lock().unwrap().remove(key);
         }
+        if let Some(prior) = old {
+            self.release_archive(prior, &value)?;
+        }
         if value["descriptor"]["runtime"] == "static" {
             self.theme_revision.fetch_add(1, Ordering::Release);
         }
@@ -433,13 +447,14 @@ impl Host {
     }
     pub(super) fn stage(
         &self,
-        p: &Package,
+        verified: &Verified,
         old: Option<&Value>,
         enabled: bool,
         origin: Source,
     ) -> Result<Value> {
+        let p = &verified.package;
         let record = self.candidate(p, origin, old, true, enabled)?;
-        self.cache(p)?;
+        self.persist_package(verified, &record)?;
         self.save("extension-intent",self.setting("extension-intent")?.as_ref(),&json!({"key":p.key(),"digest":p.digest,"revision":record["revision"],"enabled":enabled}))?;
         Ok(record)
     }
@@ -451,18 +466,7 @@ impl Host {
         }
         Ok(())
     }
-    fn cache(&self, p: &Package) -> Result<()> {
-        let path = self.archive(&p.manifest, &p.digest)?;
-        backup::ensure_dir(path.parent().ok_or(BAD)?)?;
-        if present(&path)? {
-            if read(&path, 4 << 20)? != p.source {
-                replace(&path, &p.source)?
-            }
-        } else {
-            write_new(&path, &p.source)?
-        }
-        require(read(&path, 4 << 20)? == p.source, CHANGED)
-    }
+
     fn validate_record(key: &str, record: &Value) -> Result<()> {
         require(
             shape(
@@ -571,20 +575,69 @@ impl Host {
             }
             for path in paths {
                 after.clone_from(&path);
-                if let Err(error) = self.receive_selection(&path) {
-                    let key = path.split('/').nth(1).unwrap_or("");
-                    if !plugin_key(key) || reserved(key) || self.builtins.contains_key(key) {
-                        continue;
-                    }
-                    self.hub
-                        .lock()
-                        .unwrap()
-                        .issues
-                        .insert(key.into(), error.0.into());
-                }
+                self.reconcile_path(&path);
             }
         }
         self.finish_intent()
+    }
+    fn reconcile_path(&self, path: &str) {
+        let key = path.split('/').nth(1).unwrap_or("");
+        if !plugin_key(key) || reserved(key) || self.builtins.contains_key(key) {
+            return;
+        }
+        match self.receive_selection(path) {
+            Err(error)
+                if matches!(
+                    error,
+                    selection::WAITING | CHANGED | Error("insufficient_space")
+                ) =>
+            {
+                self.archives
+                    .waiting
+                    .lock()
+                    .unwrap()
+                    .insert(key.into(), error.0.into());
+            }
+            Err(error) => {
+                self.hub
+                    .lock()
+                    .unwrap()
+                    .issues
+                    .insert(key.into(), error.0.into());
+            }
+            Ok(()) => {
+                self.archives.waiting.lock().unwrap().remove(key);
+                self.archives.resumes.lock().unwrap().remove(key);
+                self.hub.lock().unwrap().issues.remove(key);
+            }
+        }
+    }
+    pub(super) fn reconcile_changes(self: &Arc<Self>, files: BTreeSet<String>) -> Result<()> {
+        let mut roots = BTreeSet::new();
+        {
+            let stores = self.root.inner.lock().unwrap();
+            let mut stmt=stores.db[1].prepare("SELECT logical_path FROM managed_files WHERE module_key='platform' AND file_id=? AND deleted_at IS NULL")?;
+            for id in files {
+                if let Some(path) = stmt.query_row([id], |r| r.get::<_, String>(0)).optional()?
+                    && let Some((key, rest)) = path
+                        .strip_prefix("extensions/")
+                        .and_then(|s| s.split_once('/'))
+                    && plugin_key(key)
+                    && (rest == "selection.json"
+                        || self.archives.waiting.lock().unwrap().contains_key(key))
+                {
+                    roots.insert(format!("extensions/{key}/selection.json"));
+                }
+            }
+        }
+        if !roots.is_empty() {
+            let _guard = self.mutation.lock().unwrap();
+            for path in roots {
+                self.reconcile_path(&path);
+            }
+            self.refresh();
+        }
+        Ok(())
     }
     fn receive_selection(&self, path: &str) -> Result<()> {
         let s = self.platform_files()?;
@@ -610,51 +663,33 @@ impl Host {
             self.hub.lock().unwrap().issues.remove(key);
             return Ok(());
         }
-        let mut source = vec![];
-        for (i, c) in array(&v, "chunks").iter().enumerate() {
-            let (file, _, bytes) = s
-                .extension_file(&format!("extensions/{key}/{hash}/{i}.bin"), None)?
-                .ok_or(BAD)?;
-            require(
-                c["fileId"] == file
-                    && c["hash"] == digest(&bytes)
-                    && c["size"] == bytes.len()
-                    && !bytes.is_empty()
-                    && bytes.len() <= 1 << 20
-                    && (i + 1 == array(&v, "chunks").len() || bytes.len() == 1 << 20),
-                BAD,
-            )?;
-            source.extend(bytes);
-        }
-        require(
-            digest(&source) == hash
-                && s.extension_file(path, None)?
-                    .is_some_and(|v| v.1 == revision),
-            CHANGED,
-        )?;
-        let package = Package::inspect(&source)?;
-        require(package.key() == key, BAD)?;
-        self.cache_after_admission(&package, &v, previous.as_ref())?;
-        self.hub.lock().unwrap().issues.remove(key);
-        Ok(())
-    }
-    fn cache_after_admission(
-        &self,
-        package: &Package,
-        v: &Value,
-        previous: Option<&Value>,
-    ) -> Result<()> {
-        let same = previous.is_some_and(|r| {
+        let same = previous.as_ref().is_some_and(|r| {
             r["installed"] == v["installed"]
                 && r["enabled"] == v["enabled"]
                 && r["digest"] == v["sha256"]
                 && r["proof"] == v["proof"]
                 && r["origin"] == v["origin"]
         });
-        if same {
-            require(previous.unwrap()["descriptor"] == package.manifest, PACKAGE)?;
-            return self.cache(package);
+        if same && self.package(previous.as_ref().ok_or(BAD)?).is_ok() {
+            return Ok(());
         }
+        let verified = selection::receive(self, &s, &v)?;
+        let package = &verified.package;
+        require(
+            package.key() == key
+                && s.extension_file(path, None)?
+                    .is_some_and(|row| row.1 == revision),
+            CHANGED,
+        )?;
+        if same {
+            let record = previous.as_ref().ok_or(BAD)?;
+            require(record["descriptor"] == package.manifest, PACKAGE)?;
+            return self.persist_package(&verified, record);
+        }
+        if v["installed"] == true && self.permitted() {
+            package.service(false)?;
+        }
+        let previous = previous.as_ref();
         let record = self.candidate(
             package,
             if v["origin"] == "marketplace" {
@@ -666,8 +701,11 @@ impl Host {
             v["installed"] == true,
             v["enabled"] == true,
         )?;
-        self.cache(package)?;
+        if v["installed"] == true {
+            self.persist_package(&verified, &record)?;
+        }
         self.store(previous, record)?;
+        self.hub.lock().unwrap().issues.remove(key);
         Ok(())
     }
     pub(super) fn previous(&self, key: &str) -> Option<Value> {
@@ -696,11 +734,7 @@ impl Host {
         {
             return false;
         }
-        b.builtin
-            || self
-                .archive(&b.package.manifest, &b.package.digest)
-                .and_then(|p| read(&p, 4 << 20))
-                .is_ok_and(|bytes| digest(&bytes) == b.package.digest)
+        b.builtin || self.archive_current(&record)
     }
     pub(super) fn providers(&self, p: &Package) -> Result<Vec<Weak<Binding>>> {
         let mut result = vec![];
@@ -1019,6 +1053,9 @@ impl Host {
                 item["pendingTrust"] = json!(true)
             }
             let hub = self.hub.lock().unwrap();
+            if let Some(issue) = self.archives.waiting.lock().unwrap().get(&k) {
+                item["syncError"] = json!(issue);
+            }
             if let Some(issue) = hub.issues.get(&k) {
                 item["syncError"] = json!(issue);
                 item["issue"] = json!(issue);
@@ -1044,45 +1081,16 @@ impl Host {
         };
         Ok(json!({"items":items[offset..end],"nextCursor":next}))
     }
-    fn install_package(self: &Arc<Self>, v: &Value, inspect: bool) -> Result<Value> {
-        require(
-            shape(
-                v,
-                "packageBase64",
-                "kind context key expectedRevision enable",
-            ) && matches!(string(v, "kind"), "" | "plugin" | "theme")
-                && v.get("key")
-                    .is_none_or(|k| k.as_str().is_some_and(plugin_key))
-                && v.get("enable").is_none_or(Value::is_boolean)
-                && v.get("expectedRevision")
-                    .is_none_or(|v| v.is_null() || v.is_i64()),
-            INVALID,
-        )?;
-        require(
-            string(v, "context").is_empty() || v["context"] == self.context,
-            CONFLICT,
-        )?;
-        require(
-            !inspect || v["expectedRevision"].is_null() && v["enable"] != true,
-            INVALID,
-        )?;
-        require(
-            string(v, "packageBase64").len() <= ((4usize << 20).div_ceil(3)) * 4,
-            LARGE,
-        )?;
-        let bytes = STANDARD
-            .decode(string(v, "packageBase64"))
-            .map_err(|_| INVALID)?;
-        require(STANDARD.encode(&bytes) == v["packageBase64"], INVALID)?;
-        self.apply_package(Package::inspect(&bytes)?, v, inspect, Source::Local)
-    }
+
     fn apply_package(
         self: &Arc<Self>,
-        p: Package,
+        verified: &Verified,
+        ctx: &Context,
         v: &Value,
         inspect: bool,
         origin: Source,
     ) -> Result<Value> {
+        let p = &verified.package;
         let m = &p.manifest;
         let key = p.key();
         let kind = if m["runtime"] == "static" {
@@ -1127,8 +1135,20 @@ impl Host {
             drop(safety);
             self.providers(&p)?;
         }
-        let record = self.stage(&p, old.as_ref(), enable, origin)?;
-        self.publish(&p, true, enable, old.as_ref(), record.get("proof"))?;
+        p.service(false)?;
+        p.copy_to(&mut std::io::sink())?;
+        let plan = self.prepare_selection(p, true, enable, old.as_ref(), origin.proof())?;
+        let _guard = self.mutation.lock().unwrap();
+        require(
+            allowed(ctx, self.options.backend == "docker", true) && self.permitted(),
+            DENIED,
+        )?;
+        verified.check(self)?;
+        if let Source::Market(proof) = &origin {
+            self.confirm_catalog(key, proof, &v["floor"])?;
+        }
+        let record = self.stage(verified, old.as_ref(), enable, origin)?;
+        self.commit_selection(plan)?;
         let record = self.store(old.as_ref(), record).map_err(|_| UNKNOWN)?;
         self.finish_intent().map_err(|_| UNKNOWN)?;
         self.hub.lock().unwrap().issues.remove(key);
@@ -1238,13 +1258,16 @@ impl Host {
                 | "platform.plugins.sync-status"
         ))
         .then(|| self.extension_control.lock().unwrap());
-        let _guard = self.mutation.lock().unwrap();
         if management_write(op) {
             require(
                 !ctx.read_only && allowed(ctx, self.options.backend == "docker", true),
                 DENIED,
             )?;
         }
+        if matches!(op, "platform.plugins.inspect" | "platform.plugins.install") {
+            return self.install_package(ctx, v, op.ends_with("inspect"));
+        }
+        let _guard = self.mutation.lock().unwrap();
         match op {
             "platform.plugins.list" => self.list(v),
             "platform.plugins.compatibility" => {
@@ -1262,9 +1285,7 @@ impl Host {
                     )
                 }
             }
-            "platform.plugins.inspect" | "platform.plugins.install" => {
-                self.install_package(v, op.ends_with("inspect"))
-            }
+
             "platform.plugins.enable"
             | "platform.plugins.uninstall"
             | "platform.extensions.rescue" => self.switch(op, v),
@@ -1285,7 +1306,10 @@ impl Host {
             "platform.plugins.sync-status" => {
                 require(shape(v, "", ""), INVALID)?;
                 let pending = self.platform_files()?.execute("files.pending", b"null")?;
-                Ok(json!({"pendingRequests":pending,"issues":self.hub.lock().unwrap().issues}))
+                let issues = self.hub.lock().unwrap().issues.clone();
+                Ok(
+                    json!({"pendingRequests":pending,"issues":issues,"pendingSelections":self.archives.waiting.lock().unwrap().clone()}),
+                )
             }
             "platform.plugins.report-failure" => {
                 require(

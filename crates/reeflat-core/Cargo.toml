@@ -32,6 +32,7 @@ rusqlite = { version = "0.37", features = ["bundled", "backup", "functions", "bl
 serde_json.workspace = true
 zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
+tempfile.workspace = true
 regex = "1"
 image = { version = "0.25", default-features = false, features = ["png", "ico", "gif", "jpeg", "webp"] }
 url = "2"
@@ -48,4 +49,3 @@ libc = "0.2"
 [dev-dependencies]
 rusqlite = { version = "0.37", features = ["trace"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-tempfile.workspace = true

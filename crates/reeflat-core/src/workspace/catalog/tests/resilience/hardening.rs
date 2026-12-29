@@ -5,7 +5,9 @@ fn sample(key: &str) -> Value {
 }
 fn submit(host: &Arc<Host>, m: &Value, script: &str, enable: bool) -> Result<Value> {
     let key = string(m, "key");
-    host.manage(&Context::default(),"platform.plugins.install",&json!({"packageBase64":STANDARD.encode(archive(m,script)),"context":host.context,"key":key,"expectedRevision":host.previous(key).unwrap_or_default()["revision"],"enable":enable}))
+    let ticket = host.stage_extension("", None, archive(m, script).as_slice())?;
+    let plan = host.manage(&Context::default(), "platform.plugins.inspect", &ticket)?;
+    host.manage(&Context::default(),"platform.plugins.install",&json!({"ticket":plan["ticket"],"context":host.context,"key":key,"expectedRevision":plan["expectedRevision"],"enable":enable}))
 }
 fn selected(host: &Host, key: &str) -> Result<Option<Value>> {
     host.platform_files()?
@@ -51,7 +53,7 @@ fn wrapper_budget_precedes_selection() -> Result<()> {
         Ok(())
     })
 }
-fn reopen_after(
+pub(super) fn reopen_after(
     seed: impl FnOnce(&Arc<Host>) -> Result<()>,
     verify: impl FnOnce(&Arc<Host>) -> Result<()>,
 ) -> Result<()> {
@@ -97,8 +99,9 @@ fn interrupted_publication_reopens_authoritative_package() -> Result<()> {
                 let mut m = sample("alpha");
                 let old = submit(h, &m, SCRIPT, true)?;
                 m["version"] = json!("1.2.0");
-                let p = Package::inspect(&archive(&m, SCRIPT))?;
-                h.stage(&p, Some(&old), true, lifecycle::Source::Local)?;
+                let verified = h.fixture_package(&archive(&m, SCRIPT))?;
+                let p = &verified.package;
+                h.stage(&verified, Some(&old), true, lifecycle::Source::Local)?;
                 if published {
                     h.publish(&p, true, true, Some(&old), None)?;
                     let path = h
@@ -139,14 +142,16 @@ fn interrupted_publication_reopens_authoritative_package() -> Result<()> {
 fn failed_activation_is_visible_and_can_be_isolated() -> Result<()> {
     reopen_after(
         |h| {
-            submit(h, &sample("alpha"), SCRIPT, true)?;
+            let prior = submit(h, &sample("alpha"), SCRIPT, true)?;
             let broken = "throw new Error('start')";
-            submit(
-                h,
-                &manifest("alpha", broken, &[("read", "read")]),
-                broken,
-                true,
-            )?;
+            let declaration = manifest("alpha", broken, &[("read", "read")]);
+            assert_eq!(submit(h, &declaration, broken, true), Err(UNAVAILABLE));
+            assert_eq!(h.previous("alpha").as_ref(), Some(&prior));
+            assert!(h.binding("alpha").is_ok());
+            let verified = h.fixture_package(&archive(&declaration, broken))?;
+            let replacement = h.stage(&verified, Some(&prior), true, lifecycle::Source::Local)?;
+            h.publish(&verified.package, true, true, Some(&prior), None)?;
+            h.save("plugin-installation:alpha", Some(&prior), &replacement)?;
             Ok(())
         },
         |h| {

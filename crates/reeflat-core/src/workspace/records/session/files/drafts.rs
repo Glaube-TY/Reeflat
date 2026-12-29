@@ -455,18 +455,38 @@ impl Session<'_> {
             .map(|key| self.file_version(&s, key, None))
             .transpose()?;
         let Some((bytes, expected)) = change else {
-            return prior
-                .map(|c| Ok((c.file.clone(), c.revision(), c.bytes(&s)?)))
-                .transpose();
+            let Some(control) = prior else {
+                return Ok(None);
+            };
+            require(
+                control.size <= 1 << 20
+                    && is_id(&control.object)
+                    && control.module_key == "platform",
+                BAD,
+            )?;
+            let packed = database::payload(&s.db[1], &control.object)?;
+            let path = s.path.join("files").join(control.relative_object());
+            let generation = s.g.generation.clone();
+            drop(s);
+            let content = match packed {
+                Some(bytes) => bytes,
+                None => read(&path, control.size)?,
+            };
+            let content = control.verify_content(content, control.size, BAD)?;
+            require(self.root.generation().generation == generation, CONFLICT)?;
+            return Ok(Some((control.file.clone(), control.revision(), content)));
         };
+        require(!bytes.is_empty() && bytes.len() <= 1 << 20, LIMIT)?;
         require(
             prior.as_ref().map_or(0, Control::revision) == expected,
             CONFLICT,
         )?;
         if let Some(c) = prior
-            && c.bytes(&s)? == bytes
+            && c.size == bytes.len() as u64
+            && c.content_hash == digest(bytes)
         {
-            return Ok(Some((c.file.clone(), c.revision(), bytes.to_vec())));
+            drop(s);
+            return self.extension_file(name, None);
         }
         let file = existing.unwrap_or(id()?);
         let mut c=self.new_control(&s,&json!({"requestId":id()?,"fileId":file,"expectedRevision":expected,"fileExtension":name.rsplit('.').next(),"path":logical,"totalBytes":bytes.len()}))?;

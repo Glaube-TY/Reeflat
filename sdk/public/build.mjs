@@ -35,12 +35,13 @@ const methods=name=>[...(functions.get(name)||'').matchAll(/globalThis\.reeflat\
 const source=read('../plugin/collection.js').replace(/^import .*;\n/,'').replace('export function','function')+
   '\nconst errorCodes = new Set('+JSON.stringify(codes)+');\n'+
   'export function isReeflatError(value) { return value !== null && typeof value === "object" && errorCodes.has(value.code); }\n'+
+  'export function readPackageResource(key,offset=0,length=8192) { return globalThis.reeflat.readPackageResource(key,offset,length); }\n'+
   names.map(name=>{
     assert(functions.has(name),name);
     for(const method of methods(name))assert(new RegExp('^    '+method+'(?:\\(|[:,])','m').test(runner),method);
     return functions.get(name);
   }).join('\n')+'\n';
-const expected=[...names,'isReeflatError'].sort();
+const expected=[...names,'readPackageResource','isReeflatError'].sort();
 assert.deepEqual([...new Set([...types.matchAll(/^export function (\w+)/gm)].map(m=>m[1]))].sort(),expected);
 assert(!/assets-client|resource-client|syncDependencies|keepAlive|accountId|openProgram|selectPrograms|listDesktopItems|listApplications|selectResourceDirectory/.test(source+types));
 const tokens=Object.fromEntries(Object.keys(light).map(key=>['--rf-'+key,{light:light[key],dark:dark[key]}]));

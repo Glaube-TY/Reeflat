@@ -2,7 +2,7 @@ import {Image,View,Text,cleanup,fontScale,signal} from "nsh";
 import {touch} from "./FormControls";
 import {Button,Icon} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
-import {closeDialog,compact,dialog,Field,Label,localTime,Pill,type Page} from "./SettingsControls";
+import {closeDialog,compact,dialog,Field,Label,localTime,message,Pill,type Page} from "./SettingsControls";
 import {invoke,type Names} from "./workbench";
 import {MarketReadme,visitMarketLink} from "./MarketReadme";
 
@@ -78,9 +78,10 @@ export function Marketplace(p:Page&{kind:string;safe:boolean;trusted:(action:()=
      await invoke("platform.marketplace.install",{context:current.context,key:row.key,sha256:row.sha256,expectedRevision:row.expectedRevision});
      await p.reload();
      await load(false);
-    }catch{
+    }catch(error){
      page.set(undefined);
-     problem.set(zh()?"安装结果未确认，请刷新核对":"Refresh to check the installation");
+     const code=error instanceof Error?error.message:"";
+     problem.set(code==="market_package_quota"?message(scope)("extension.marketQuota"):code==="entry_script_too_large"?message(scope)("extension.scriptTooLarge"):zh()?"安装结果未确认，请刷新核对":"Refresh to check the installation");
     }finally{busy.set(false);}
    });
   }

@@ -7,16 +7,16 @@ fn offline_author_samples() -> Result<()> {
     with_extensions(|host, api| {
         let load = |kind: &str, archive: &str| {
             let bytes = std::fs::read(directory.join(kind).join(archive)).unwrap();
-            let encoded = STANDARD.encode(&bytes);
+            let ticket = host.stage_extension("", None, bytes.as_slice()).unwrap();
             let info = call(
                 api,
                 "platform.plugins.inspect",
-                json!({"packageBase64":encoded,"kind":kind}),
+                json!({"ticket":ticket["ticket"],"kind":kind}),
             );
             let record = call(
                 api,
                 "platform.plugins.install",
-                json!({"packageBase64":encoded,"kind":kind,"key":info["key"],"context":info["context"],"expectedRevision":info["expectedRevision"],"enable":true}),
+                json!({"ticket":info["ticket"],"kind":kind,"key":info["key"],"context":info["context"],"expectedRevision":info["expectedRevision"],"enable":true}),
             );
             assert_eq!(record["digest"], digest(bytes));
             assert_eq!(record["source"], "user");

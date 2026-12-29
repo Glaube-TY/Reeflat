@@ -54,18 +54,13 @@ pub(in crate::workspace) fn call(api: &Broker, op: &str, v: Value) -> Value {
 fn install(h: &Host, m: &Value, code: &str, enable: bool) -> Value {
     let bytes = archive(m, code);
     Package::inspect(&bytes).unwrap();
-    let package = STANDARD.encode(bytes);
-    println!("PACKAGE {} {package}", m["key"]);
+    let package = h.stage_extension("", None, bytes.as_slice()).unwrap();
     let api = h.api();
-    let info = call(
-        &api,
-        "platform.plugins.inspect",
-        json!({"packageBase64":package}),
-    );
+    let info = call(&api, "platform.plugins.inspect", package);
     call(
         &api,
         "platform.plugins.install",
-        json!({"packageBase64":package,"context":h.context,"key":m["key"],"expectedRevision":info["expectedRevision"],"enable":enable}),
+        json!({"ticket":info["ticket"],"context":h.context,"key":m["key"],"expectedRevision":info["expectedRevision"],"enable":enable}),
     )
 }
 fn bundled() -> Package {

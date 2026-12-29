@@ -95,7 +95,12 @@ fn fault(e: Error) -> Failure {
         | CHANGED
         | UNSAFE
         | Error("system_action_pending" | "upgrade_required") => Failure::Storage(e.0),
-        PACKAGE | DECL | UNSUP | Error("invalid_operation_schema") => Failure::Contract(e.0),
+        PACKAGE
+        | DECL
+        | UNSUP
+        | Error("invalid_operation_schema" | "market_package_quota" | "entry_script_too_large") => {
+            Failure::Contract(e.0)
+        }
         _ => Failure::Cause(e.0.to_owned()),
     }
 }
@@ -186,7 +191,8 @@ pub struct Host {
     extension_control: Mutex<()>,
     market: lifecycle::Market,
     registry: Mutex<BTreeMap<String, Value>>,
-    selections_pending: AtomicBool,
+    selections_pending: Mutex<lifecycle::PendingSelections>,
+    archives: lifecycle::Archives,
     builtins: BTreeMap<String, Arc<Package>>,
     trusted: AtomicBool,
     closed: AtomicBool,
@@ -467,7 +473,8 @@ impl Host {
             registry: Mutex::default(),
             builtins: bundled,
             trusted: AtomicBool::new(false),
-            selections_pending: AtomicBool::new(false),
+            selections_pending: Default::default(),
+            archives: Default::default(),
             closed: AtomicBool::new(false),
             authority: Mutex::default(),
             lan: Default::default(),
@@ -897,11 +904,7 @@ impl Host {
             }
             .call(ctx, op, bytes);
         }
-        let v: Value = if matches!(op, "platform.plugins.install" | "platform.plugins.inspect") {
-            wire::decode_package_control(bytes).map_err(|_| INVALID)?
-        } else {
-            argument(bytes)?
-        };
+        let v = argument(bytes)?;
         let result = match op {
             "identity.allocate" => {
                 require(matches!(bytes, b"null" | b"{}"), INVALID)?;
@@ -929,6 +932,7 @@ impl Host {
             op if op.starts_with("platform.views.") => return self.view(ctx, op, &v),
             op if op.starts_with("system.")
                 || op.starts_with("platform.system.")
+                || op == "package.resources.read"
                 || op == "platform.plugins.resources.read"
                 || op.starts_with("platform.plugins.api-access.") =>
             {

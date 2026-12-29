@@ -3,7 +3,7 @@ use regex::Regex;
 use std::{collections::BTreeSet, sync::LazyLock};
 
 static TOKENS: LazyLock<BTreeSet<&str>> = LazyLock::new(|| {
-    include_str!("../../../../../themes/kestrel-web/tokens.css")
+    include_str!("../../../../../../themes/kestrel-web/tokens.css")
         .lines()
         .filter_map(|line| {
             line.trim()
@@ -85,57 +85,42 @@ fn svg(source: &str) -> bool {
         && roxmltree::Document::parse(source.trim())
             .is_ok_and(|doc| doc.root_element().tag_name().name() == "svg")
 }
-pub(super) fn validate(p: &Package) -> Checked<()> {
+pub(super) fn keys(appearance: &Value) -> Result<()> {
     let catalog: Value = serde_json::from_str(include_str!(
-        "../../../../../themes/kestrel-web/icons/catalog.json"
+        "../../../../../../themes/kestrel-web/icons/catalog.json"
     ))
     .unwrap();
-    let a = &p.descriptor()["appearance"];
-    let mut loaded = a["entry"]
-        .as_str()
-        .and_then(|path| p.resource(path))
-        .map_or(0, <[u8]>::len);
-    for (key, path) in a["icons"].as_object().unwrap() {
-        check(
+    for key in appearance["icons"].as_object().ok_or(DECL)?.keys() {
+        require(
             catalog["icons"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|icon| icon["name"] == *key),
-            "unknown_icon",
-            key,
+            Error("unknown_icon"),
         )?;
-        loaded += p.resource(path.as_str().unwrap()).unwrap().len();
-        check(loaded <= 4 << 20, "appearance_budget", key)?;
-    }
-    for path in a["resources"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-    {
-        let bytes = p.resource(path).unwrap();
-        match path.rsplit('.').next().unwrap() {
-            "css" => check(
-                std::str::from_utf8(bytes).is_ok_and(css),
-                "invalid_style",
-                path,
-            )?,
-            "svg" => check(
-                std::str::from_utf8(bytes).is_ok_and(svg),
-                "invalid_svg",
-                path,
-            )?,
-            "woff2" => {}
-            _ => {
-                check(
-                    image::guess_format(bytes).ok() == image::ImageFormat::from_path(path).ok(),
-                    "invalid_image",
-                    path,
-                )?;
-                picture::dimensions(bytes, false).map_err(|code| (code, path.to_owned()))?;
-            }
-        }
     }
     Ok(())
+}
+
+pub(super) fn validate(path: &str, bytes: &[u8]) -> Result<()> {
+    match path.rsplit('.').next().unwrap() {
+        "css" => require(
+            std::str::from_utf8(bytes).is_ok_and(css),
+            Error("invalid_style"),
+        ),
+        "svg" => require(
+            std::str::from_utf8(bytes).is_ok_and(svg),
+            Error("invalid_svg"),
+        ),
+        "woff2" => Ok(()),
+        _ => {
+            require(
+                image::guess_format(bytes).ok() == image::ImageFormat::from_path(path).ok(),
+                Error("invalid_image"),
+            )?;
+            picture::dimensions(bytes, false).map_err(Error)?;
+            Ok(())
+        }
+    }
 }

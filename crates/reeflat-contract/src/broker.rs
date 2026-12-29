@@ -1,7 +1,7 @@
 use crate::{
     identity::{is_id, ordered_id},
     schema::{AgentOperationPolicy, EnvironmentSupport, operation_id},
-    wire::{self, FRAME, INVALID, PACKAGE},
+    wire::{self, FRAME, INVALID},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -779,7 +779,7 @@ impl Broker {
         response
     }
     fn frame(&self, context: &Context, source: &[u8]) -> Result<Response, Box<Response>> {
-        if source.len() > PACKAGE {
+        if source.len() > 3 * FRAME {
             return Err(Box::new(Response::error(String::new(), "body_too_large")));
         }
         if source.len() > FRAME {
@@ -787,12 +787,7 @@ impl Broker {
             if header.id.len() > 64 || header.operation_id.len() > 128 {
                 return Err(invalid());
             }
-            if !matches!(
-                header.operation_id.as_str(),
-                "platform.plugins.install" | "platform.plugins.inspect"
-            ) {
-                return Err(Box::new(Response::error(header.id, "body_too_large")));
-            }
+            return Err(Box::new(Response::error(header.id, "body_too_large")));
         }
         let request = Request::read(source, false)?;
         let id = request.id;
@@ -897,7 +892,7 @@ impl<'de> Deserialize<'de> for Request {
 impl Request {
     fn read(source: &[u8], header: bool) -> Result<Self, Box<Response>> {
         if !header {
-            wire::check_frame(source, PACKAGE, 65536).map_err(|_| invalid())?;
+            wire::check_frame(source, FRAME, 65536).map_err(|_| invalid())?;
         }
         let mut decoder = serde_json::Deserializer::from_slice(source);
         let (request, valid) =

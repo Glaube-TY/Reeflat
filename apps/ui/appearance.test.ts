@@ -52,17 +52,21 @@ test("本机资源桥锁住同一修订并逐个回退图标与样式",async()=>
    appearance:{entry:"colors.css",resources:["colors.css","custom.png","broken.png"],icons:{"reeflat-close":"custom.png","reeflat-add":"broken.png"}}},
    async(operation,input)=>{
     requests.push({operation,revision:input.installationRevision,path:input.path});
-    if(input.path==="colors.css")return {ok:true,result:{mime:"text/css",base64:btoa(css)}};
-    if(input.path==="custom.png")return {ok:true,result:{mime:"image/png",base64:"iVBORw0KGgo="}};
+    if(input.path==="colors.css")return {ok:true,result:{mime:"text/css",base64:btoa(css),totalBytes:css.length,sha256:"a".repeat(64)}};
+    if(input.path==="custom.png")return {ok:true,result:{mime:"image/png",base64:input.length?"iVBORw0KGgo=":"",totalBytes:8,sha256:"b".repeat(64)}};
     return {ok:false,code:"not_found"};
    });
  await apply("theme",[theme],"dark","light",false);
  const mounted=snapshots.at(-1)!;
  expect(mounted.tokens.accent).toBe("#224466");expect(mounted.tokens["surface-soft"]).toBe(dark["surface-soft"]);
+ expect(requests.map(request=>request.path)).toEqual(["colors.css","custom.png"]);
+ expect(mounted.icons["reeflat-close"]).toEqual(icons["reeflat-close"]);
  expect(mounted.icons["reeflat-add"]).toEqual(icons["reeflat-add"]);
+ for(let step=0;step<16;step++)await Promise.resolve();
  expect(mounted.icons["reeflat-close"]).not.toEqual(icons["reeflat-close"]);
- expect(requests).toEqual(["colors.css","custom.png","broken.png"].map(path=>({path,revision:7,operation:"platform.plugins.resources.read"})));
+ expect(requests).toEqual(["colors.css","custom.png","custom.png","broken.png","custom.png"].map(path=>({path,revision:7,operation:"platform.plugins.resources.read"})));
  await apply("theme",[theme],"dark","light",true);
- expect(requests.length).toBe(3);expect(snapshots.at(-1)?.selected).toBe("theme");
+ expect(requests.length).toBe(5);expect(snapshots.at(-1)?.selected).toBe("theme");
+ expect(mounted.icons["reeflat-close"]).toEqual(icons["reeflat-close"]);
  expect(snapshots.at(-1)?.icons["reeflat-close"]).toEqual(icons["reeflat-close"]);
 });

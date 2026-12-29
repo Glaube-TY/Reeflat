@@ -1,24 +1,41 @@
 use super::*;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
+mod archive;
 mod manifest;
+mod picture;
+mod stream;
+#[cfg(test)]
+mod tests;
+mod theme;
 pub(super) use manifest::*;
-const LIMIT: usize = 4 << 20;
+use stream::Store;
+
+#[cfg(test)]
+thread_local! {
+    static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXPANDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn counts() -> (usize, usize) {
+    (OPENED.get(), EXPANDED.get())
+}
+
 pub(super) const PACKAGE: Error = Error("invalid_plugin_package");
 pub(super) const DECL: Error = Error("invalid_plugin_declaration");
 pub(super) const UNSUP: Error = Error("unsupported_plugin_declaration");
+const BUNDLED_JSON_LIMIT: usize = 4 << 20;
 pub struct Package {
     pub(super) manifest: Value,
     pub(super) digest: String,
     pub(super) files: BTreeMap<String, Vec<u8>>,
     pub(super) operations: BTreeMap<String, Operation>,
-    pub(super) source: Vec<u8>,
+    store: Store,
+    display: Value,
+    positions: Value,
+    pub appearance_bytes: u64,
 }
-fn small(b: &[u8], i: usize) -> usize {
-    u16::from_le_bytes([b[i], b[i + 1]]) as usize
-}
-fn word(b: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
-}
+
 fn valid_path(name: &str) -> bool {
     (1..=240).contains(&name.len())
         && name.split('/').all(|p| {
@@ -34,118 +51,224 @@ fn valid_path(name: &str) -> bool {
                 })
         })
 }
-fn directory(bytes: &[u8]) -> Result<usize> {
-    require((22..=LIMIT).contains(&bytes.len()), PACKAGE)?;
-    let end = &bytes[bytes.len() - 22..];
-    let count = small(end, 10);
-    let start = word(end, 16) as usize;
+
+fn declared_files(manifest: &Value, count: usize) -> Result<()> {
     require(
-        word(end, 0) == 0x06054b50
-            && word(end, 4) == 0
-            && small(end, 8) == count
-            && (2..=257).contains(&count)
-            && small(end, 20) == 0
-            && start as u64 + word(end, 12) as u64 == (bytes.len() - 22) as u64,
+        canonical(manifest)?.len() <= 131072
+            && manifest["files"]
+                .as_object()
+                .is_some_and(|files| files.len() == count)
+            && count > 0
+            && count
+                <= if manifest["runtime"] == "static" {
+                    256
+                } else {
+                    128
+                },
         PACKAGE,
-    )?;
-    let mut entries = &bytes[start..bytes.len() - 22];
-    let mut offset = 0;
-    for _ in 0..count {
-        require(
-            entries.len() >= 46
-                && word(entries, 0) == 0x02014b50
-                && small(entries, 6) <= 20
-                && small(entries, 8) & !0x808 == 0
-                && word(entries, 30) == 0
-                && small(entries, 34) == 0
-                && word(entries, 42) as usize == offset,
-            PACKAGE,
-        )?;
-        let n = small(entries, 28);
-        let mode = word(entries, 38);
-        require(
-            (1..=240).contains(&n)
-                && entries.len() >= 46 + n
-                && offset + 30 + n <= start
-                && matches!(mode >> 28, 0 | 8)
-                && mode & 0x58 == 0,
-            PACKAGE,
-        )?;
-        let header = &bytes[offset..offset + 30 + n];
-        let compressed = word(entries, 20) as usize;
-        let size = word(entries, 24) as usize;
-        require(
-            word(header, 0) == 0x04034b50
-                && header[4..14] == entries[6..16]
-                && small(header, 26) == n
-                && small(header, 28) == 0
-                && header[30..] == entries[46..46 + n]
-                && size <= LIMIT
-                && compressed <= LIMIT
-                && size <= compressed * 100,
-            PACKAGE,
-        )?;
-        offset += 30 + n + compressed;
-        require(offset <= start, PACKAGE)?;
-        if header[6] & 8 != 0 {
-            require(
-                offset + 16 <= start
-                    && word(bytes, offset) == 0x08074b50
-                    && bytes[offset + 4..offset + 16] == entries[16..28]
-                    && header[14..26] == [0; 12],
-                PACKAGE,
-            )?;
-            offset += 16;
-        } else {
-            require(header[14..26] == entries[16..28], PACKAGE)?
-        }
-        entries = &entries[46 + n..];
-    }
-    require(entries.is_empty() && offset == start, PACKAGE)?;
-    Ok(count)
+    )
 }
-fn files(bytes: &[u8]) -> Result<(Value, BTreeMap<String, Vec<u8>>)> {
-    let count = directory(bytes)?;
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| PACKAGE)?;
-    require(zip.len() == count, PACKAGE)?;
-    let mut all = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    let mut total = 0;
-    for index in 0..count {
-        let mut file = zip.by_index(index).map_err(|_| PACKAGE)?;
-        let name = file.name().to_owned();
-        require(
-            matches!(
-                file.compression(),
-                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
-            ) && file.is_file()
-                && valid_path(&name)
-                && seen.insert(name.to_ascii_lowercase())
-                && file.size() <= (LIMIT - total) as u64
-                && (name != "plugin.json" || file.size() <= 131072),
-            PACKAGE,
-        )?;
-        let mut content = vec![];
-        let size = file.size();
-        (&mut file)
-            .take(size + 1)
-            .read_to_end(&mut content)
-            .map_err(|_| PACKAGE)?;
-        require(content.len() as u64 == file.size(), PACKAGE)?;
-        total += content.len();
-        all.insert(name, content);
-    }
-    require(total <= bytes.len() * 100, PACKAGE)?;
-    let body = all.remove("plugin.json").ok_or(PACKAGE)?;
-    Ok((wire::decode_value(&body).map_err(|_| PACKAGE)?, all))
+
+fn member(manifest: &Value, name: &str, length: u64) -> Result<()> {
+    let info = &manifest["files"][name];
+    require(
+        valid_path(name) && shape(info, "size sha256", "") && info["size"] == length,
+        PACKAGE,
+    )
 }
+
+fn inline(manifest: &Value, path: &str, length: u64) -> Result<bool> {
+    if manifest["runtime"] == "ecmascript" && manifest["entry"] == path {
+        require(length <= 1 << 20, Error("entry_script_too_large"))?;
+        return Ok(true);
+    }
+    let limit = if manifest["appIcon"] == path {
+        256 << 10
+    } else if manifest["preview"] == path {
+        768 << 10
+    } else if ["default", "en", "zh"]
+        .iter()
+        .any(|key| manifest["readme"][key] == path)
+    {
+        65536
+    } else {
+        return Ok(false);
+    };
+    require(length <= limit, DECL)?;
+    Ok(true)
+}
+
 impl Package {
-    pub fn inspect(source: &[u8]) -> Result<Self> {
-        let (manifest, files) = files(source)?;
-        Self::verify(source, manifest, files)
+    pub const MARKET_LIMIT: u64 = 64 << 20;
+
+    pub fn open(path: &Path, market: bool) -> Result<Self> {
+        Self::open_report(path, market, &mut None)
     }
+
+    pub fn open_report(path: &Path, market: bool, hash: &mut Option<String>) -> Result<Self> {
+        #[cfg(test)]
+        OPENED.set(OPENED.get() + 1);
+        let path = std::path::absolute(path).map_err(|_| Error("unreadable_package"))?;
+        let file = open_file(&path).map_err(|_| Error("unreadable_package"))?;
+        let original = file.metadata()?;
+        let store = Store::new(file, path.parent().map(Path::to_owned), market, hash)?;
+        #[cfg(test)]
+        EXPANDED.set(EXPANDED.get() + 1);
+        let package = Self::parse(store, hash.clone().ok_or(PACKAGE)?, market)?;
+        let current = path.symlink_metadata()?;
+        require(
+            current.is_file()
+                && current.len() == original.len()
+                && current.modified()? == original.modified()?,
+            CHANGED,
+        )?;
+        Ok(package)
+    }
+
+    #[cfg(test)]
+    pub fn inspect(source: &[u8]) -> Result<Self> {
+        let mut hash = None;
+        let store = Store::new(
+            Cursor::new(source.to_owned()),
+            Some(std::env::temp_dir()),
+            false,
+            &mut hash,
+        )?;
+        Self::parse(store, hash.ok_or(PACKAGE)?, false)
+    }
+
+    fn parse(mut store: Store, hash: String, market: bool) -> Result<Self> {
+        let length = store.length;
+        let source = store.source();
+        let mut entries = archive::index(source, length)?;
+        let mut declaration = entries.remove("plugin.json").ok_or(PACKAGE)?;
+        require(declaration.length <= 131072, PACKAGE)?;
+        let body = declaration.inspect(source.as_mut(), true)?.0;
+        let manifest = wire::decode_value(&body).map_err(|_| PACKAGE)?;
+        declared_files(&manifest, entries.len())?;
+        let mut files = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut checked = BTreeSet::new();
+        let mut appearance_bytes = 0u64;
+        let theme = manifest["runtime"] == "static";
+        for (path, entry) in &mut entries {
+            member(&manifest, path, entry.length)?;
+            let retain = inline(&manifest, path, entry.length)?;
+            let appearance = theme && !retain;
+            let resource_format = path.rsplit('.').next().unwrap();
+            let decode = appearance && resource_format != "woff2";
+            if decode {
+                let limit = match resource_format {
+                    "css" => 1 << 20,
+                    "svg" => 4 << 20,
+                    _ => 16 << 20,
+                };
+                require(entry.length <= limit, Error("appearance_budget"))?;
+            }
+            let (bytes, digest) = entry.inspect(source.as_mut(), retain || decode)?;
+            require(manifest["files"][path]["sha256"] == digest, PACKAGE)?;
+            if retain {
+                files.insert(path.clone(), bytes);
+            } else if appearance {
+                if checked.insert((digest.clone(), resource_format)) {
+                    theme::validate(path, &bytes)?;
+                }
+                if seen.insert(digest) {
+                    appearance_bytes = appearance_bytes.checked_add(entry.length).ok_or(PACKAGE)?;
+                }
+            }
+        }
+        store.entries = entries;
+        let operations = admit(&manifest, &files)?;
+        if theme {
+            theme::keys(&manifest["appearance"])?;
+        }
+        let mut package = Self {
+            manifest,
+            digest: hash,
+            files,
+            operations,
+            store,
+            display: json!({}),
+            positions: json!({}),
+            appearance_bytes,
+        };
+        package.validate_display(market)?;
+        Ok(package)
+    }
+
+    fn validate_display(&mut self, market: bool) -> Result<()> {
+        let manifest = &self.manifest;
+        if market {
+            for key in ["url", "author", "description", "readme", "appIcon"] {
+                require(!manifest[key].is_null(), Error("missing_metadata"))?;
+            }
+            require(
+                manifest["author"]
+                    .as_str()
+                    .is_some_and(|author| author.chars().count() <= 80),
+                Error("invalid_author"),
+            )?;
+            for language in ["en", "zh"] {
+                require(
+                    string(&manifest["description"], language).len() <= 512,
+                    Error("description_too_long"),
+                )?;
+            }
+            require(
+                semver::Version::parse(string(manifest, "version"))
+                    .is_ok_and(|v| v != semver::Version::new(0, 0, 0)),
+                Error("invalid_version"),
+            )?;
+            require(
+                array(manifest, "views").is_empty(),
+                Error("unsupported_view"),
+            )?;
+        }
+        for path in manifest["readme"]
+            .as_object()
+            .into_iter()
+            .flat_map(|names| names.values())
+            .filter_map(Value::as_str)
+        {
+            self.display[path] = manifest["files"][path].clone();
+        }
+        for field in ["appIcon", "preview"] {
+            if let Some(path) = manifest[field].as_str() {
+                let icon = field == "appIcon";
+                require(
+                    !market || !icon || path.ends_with(".png") || path.ends_with(".webp"),
+                    Error("invalid_icon"),
+                )?;
+                let bytes = self.files.get(path).ok_or(DECL)?;
+                self.display[path] = manifest["files"][path].clone();
+                if path.ends_with(".svg") {
+                    theme::validate(path, bytes)?;
+                } else {
+                    let (width, height) =
+                        picture::dimensions(bytes, market && icon).map_err(Error)?;
+                    self.display[path]["width"] = json!(width);
+                    self.display[path]["height"] = json!(height);
+                }
+            }
+        }
+        for path in self.display.as_object().ok_or(PACKAGE)?.keys() {
+            let entry = self.store.entries.get(path).ok_or(PACKAGE)?;
+            self.positions[path] = json!({"offset":entry.offset,"compressedSize":entry.packed,"method":entry.method,"crc32":entry.crc});
+        }
+        Ok(())
+    }
+
+    pub fn display(&self) -> &Value {
+        &self.display
+    }
+
+    pub fn positions(&self) -> &Value {
+        &self.positions
+    }
+
     pub fn builtin(source: &[u8]) -> Result<Self> {
-        require(source.len() <= LIMIT, PACKAGE)?;
+        require(source.len() <= BUNDLED_JSON_LIMIT, PACKAGE)?;
         let v = wire::decode_value(source).map_err(|_| PACKAGE)?;
         require(
             shape(&v, "manifest files", "") && wire::canonical(&v).map_err(|_| PACKAGE)? == source,
@@ -158,43 +281,101 @@ impl Package {
             require(STANDARD.encode(&content) == encoded, PACKAGE)?;
             files.insert(name.clone(), content);
         }
-        Self::verify(source, v["manifest"].clone(), files)
-    }
-    fn verify(source: &[u8], manifest: Value, files: BTreeMap<String, Vec<u8>>) -> Result<Self> {
-        require(
-            canonical(&manifest)?.len() <= 131072
-                && manifest["files"]
-                    .as_object()
-                    .is_some_and(|m| m.len() == files.len())
-                && !files.is_empty()
-                && files.len()
-                    <= if manifest["runtime"] == "static" {
-                        256
-                    } else {
-                        128
-                    },
-            PACKAGE,
-        )?;
+        let manifest = v["manifest"].clone();
+        declared_files(&manifest, files.len())?;
         let mut seen = BTreeSet::new();
         for (name, bytes) in &files {
-            let info = &manifest["files"][name];
+            member(&manifest, name, bytes.len() as u64)?;
             require(
-                valid_path(name)
-                    && seen.insert(name.to_ascii_lowercase())
-                    && shape(info, "size sha256", "")
-                    && info["size"] == bytes.len()
-                    && info["sha256"] == digest(bytes),
+                seen.insert(name.to_ascii_lowercase())
+                    && manifest["files"][name]["sha256"] == digest(bytes),
                 PACKAGE,
             )?;
         }
         let operations = admit(&manifest, &files)?;
+        let mut hash = None;
+        let store = Store::new(Cursor::new(source.to_vec()), None, false, &mut hash)?;
         Ok(Self {
-            source: source.to_vec(),
-            digest: digest(source),
             manifest,
+            digest: hash.ok_or(PACKAGE)?,
             files,
             operations,
+            store,
+            display: json!({}),
+            positions: json!({}),
+            appearance_bytes: 0,
         })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.store.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn read_at(&self, offset: u64, length: usize) -> Result<Vec<u8>> {
+        self.store.read_at(offset, length)
+    }
+
+    pub fn copy_to(&self, target: &mut impl Write) -> Result<()> {
+        let mut position = 0;
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        while position < self.len() {
+            let count = (self.len() - position).min(1 << 20) as usize;
+            let window = self.read_at(position, count)?;
+            hash.update(&window);
+            target.write_all(&window)?;
+            position += count as u64;
+        }
+        require(attachments::hex_digest(hash) == self.digest, CHANGED)
+    }
+
+    pub(in crate::workspace::catalog) fn set_cache_dir(&self, path: &Path) {
+        self.store.set_cache_dir(path)
+    }
+
+    pub fn resource_size(&self, path: &str) -> Result<u64> {
+        self.manifest["files"][path]["size"].as_u64().ok_or(PACKAGE)
+    }
+
+    pub fn resource_digest(&self, path: &str) -> Result<String> {
+        Ok(self.manifest["files"][path]["sha256"]
+            .as_str()
+            .ok_or(PACKAGE)?
+            .to_owned())
+    }
+
+    pub fn resource_range(&self, path: &str, offset: u64, length: usize) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.files.get(path) {
+            let start = usize::try_from(offset).map_err(|_| PACKAGE)?;
+            let end = start.checked_add(length).ok_or(PACKAGE)?;
+            require(
+                length <= 1 << 20
+                    && end <= bytes.len()
+                    && digest(bytes) == self.resource_digest(path)?,
+                CHANGED,
+            )?;
+            return Ok(bytes[start..end].to_vec());
+        }
+        self.store
+            .range(path, &self.resource_digest(path)?, offset, length)
+    }
+
+    pub fn resource(&self, path: &str) -> Result<Vec<u8>> {
+        let size = self.resource_size(path)?;
+        require(size <= 16 << 20, LARGE)?;
+        let mut result = Vec::with_capacity(size as usize);
+        while (result.len() as u64) < size {
+            let offset = result.len() as u64;
+            result.extend_from_slice(&self.resource_range(
+                path,
+                offset,
+                (size - offset).min(1 << 20) as usize,
+            )?);
+        }
+        Ok(result)
     }
     pub fn key(&self) -> &str {
         string(&self.manifest, "key")

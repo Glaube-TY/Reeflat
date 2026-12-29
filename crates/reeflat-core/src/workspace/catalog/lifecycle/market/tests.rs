@@ -41,7 +41,7 @@ fn marketplace_wire_and_paths() -> Result<()> {
         ("keys.json".to_owned(), 256 << 10),
         (format!("snapshots/{hash}.json"), 16 << 20),
         (format!("assets/{hash}.png"), 768 << 10),
-        (format!("objects/{hash}.zip"), 4 << 20),
+        (format!("objects/{hash}.zip"), 64 << 20),
     ] {
         assert_eq!(limit(&path)?, size);
     }
@@ -61,6 +61,7 @@ fn marketplace_wire_and_paths() -> Result<()> {
 struct Mirror {
     origin: Origin,
     folder: Arc<Mutex<String>>,
+    downloads: Arc<AtomicU64>,
 }
 impl Mirror {
     fn select(&self, name: &str) {
@@ -70,6 +71,8 @@ impl Mirror {
         let root = fs::read_to_string(path.join("public.txt"))?;
         let folder = Arc::new(Mutex::new("one".to_owned()));
         let active = Arc::downgrade(&folder);
+        let downloads = Arc::new(AtomicU64::new(0));
+        let counter = downloads.clone();
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", listener.local_addr()?);
         std::thread::spawn(move || {
@@ -94,6 +97,22 @@ impl Mirror {
                     assert!(!name.starts_with("authorization:") && !name.starts_with("cookie:"));
                 }
                 let mode = active.lock().unwrap().clone();
+                if route.starts_with("objects/") {
+                    let Ok(mut file) = File::open(path.join(&mode).join(route)) else {
+                        break;
+                    };
+                    let length = file.metadata().unwrap().len();
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    if mode == "withdraw" {
+                        *active.lock().unwrap() = "withdrawn".to_owned();
+                    }
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = std::io::copy(&mut file, &mut stream);
+                    continue;
+                }
                 let (status, body) = match mode.as_str() {
                     "offline" => ("503 Unavailable", vec![]),
                     "redirect" => ("302 Redirect\r\nLocation: https://example.invalid", vec![]),
@@ -116,6 +135,7 @@ impl Mirror {
                 preview: false,
             },
             folder,
+            downloads,
         })
     }
 }
@@ -123,6 +143,74 @@ impl Drop for Mirror {
     fn drop(&mut self) {
         let _ = TcpStream::connect(self.origin.url.trim_start_matches("http://"));
     }
+}
+
+#[test]
+#[ignore = "requires offline author archives and a signed local mirror"]
+fn marketplace_signed_large_archives() -> Result<()> {
+    let base = PathBuf::from(std::env::var_os("REEFLAT_AUTHOR_MARKET").unwrap());
+    let server = Mirror::open(base.join("mirror"))?;
+    for revoke in [false, true] {
+        with_extensions(|h, _| {
+            *h.market.endpoint.lock().unwrap() = Some(server.origin.clone());
+            let ctx = Context::default();
+            let key = "tide-atlas";
+            let load = |mode: &str| -> Result<Value> {
+                server.select(mode);
+                let page = h.marketplace(
+                    &ctx,
+                    "platform.marketplace.catalog",
+                    &json!({"kind":"plugin","refresh":true}),
+                )?;
+                let row = &page["items"][0];
+                assert_eq!(row["key"], key);
+                let before = server.downloads.load(Ordering::Relaxed);
+                let result=h.marketplace(&ctx,"platform.marketplace.install",&json!({"key":key,"sha256":row["sha256"],"context":h.context,"expectedRevision":row["expectedRevision"]}));
+                let downloads = server.downloads.load(Ordering::Relaxed) - before;
+                assert_eq!(downloads, 1);
+                println!(
+                    "MARKET {}",
+                    json!({"mode":mode,"downloads":downloads,"version":row["version"],"error":result.as_ref().err().map(|e|e.0)})
+                );
+                result
+            };
+            load("one")?;
+            let first = h.previous(key).unwrap();
+            assert!(h.binding(key).is_ok());
+            if revoke {
+                assert_eq!(load("withdraw"), Err(REVOKED));
+                assert_eq!(h.previous(key).as_ref(), Some(&first));
+                assert!(h.binding(key).is_ok());
+                assert_eq!(load("one"), Err(Error("marketplace_rollback")));
+                assert_eq!(load("wrong"), Err(PROOF));
+                assert_eq!(load("bad-proof"), Err(PROOF));
+                assert_eq!(h.previous(key).as_ref(), Some(&first));
+                println!("REJECT withdrawn=1 rollback=1 digest=1 proof=1 previous=available");
+            } else {
+                load("two")?;
+                load("three")?;
+                let current = h.previous(key).unwrap();
+                assert_eq!(current["revision"], 2);
+                assert_eq!(current["descriptor"]["version"], "1.0.2");
+                assert_eq!(current["proof"].as_object().unwrap().len(), 8);
+                assert_eq!(h.package(&current)?.len(), 64 << 20);
+                assert_eq!(load("quota"), Err(archives::QUOTA));
+                assert_eq!(h.previous(key).as_ref(), Some(&current));
+                assert!(h.binding(key).is_ok());
+                let fresh = h.stage_extension("", None, open_file(&base.join("1.0.3.zip"))?)?;
+                let plan = h.manage(&ctx, "platform.plugins.inspect", &fresh)?;
+                let install = json!({"context":h.context,"key":key,"ticket":plan["ticket"],"expectedRevision":2});
+                assert!(
+                    h.manage(&ctx, "platform.plugins.install", &install)
+                        .is_err()
+                );
+                assert_eq!(h.previous(key).as_ref(), Some(&current));
+                println!("ORIGIN local_takeover=false");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

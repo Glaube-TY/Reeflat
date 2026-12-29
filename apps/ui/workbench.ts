@@ -72,7 +72,7 @@ let sequence=0;
 type LayoutTicket={active:()=>boolean;expired:Promise<never>};
 const readers:(()=>void)[]=[];
 let reading=0;
-const backgroundRead=(operation:string)=>operation==="platform.views.describe"||operation==="platform.workspaces.layout.read"||
+const backgroundRead=(operation:string)=>operation==="platform.views.describe"||operation==="platform.workspaces.layout.read"||operation==="platform.plugins.resources.read"||
  operation==="platform.ui.sidebars.read"||operation.startsWith("platform.agent.")&&/\.(list|read)$/.test(operation);
 export async function admitNavigation<T>(operation:string,submit:()=>Promise<T>){
  const retries=operation==="platform.views.open"||operation==="platform.views.close"?8:
@@ -88,7 +88,8 @@ export async function admitNavigation<T>(operation:string,submit:()=>Promise<T>)
 async function requestPacket(operation:string,packet:string,abort?:AbortSignal,ticket?:LayoutTicket){
  const submit=async()=>{
   if(abort?.aborted||ticket&&!ticket.active())throw Error("cancelled");
-  if(operation==="platform.sync.hosting.activate"||operation==="platform.sync.bucket.change"||operation==="platform.sync.bucket.read"||operation==="platform.sync.hosting.read")return host.call<string>("command",packet,{timeout:0});
+  if(operation==="platform.sync.hosting.activate"||operation==="platform.sync.bucket.change"||operation==="platform.sync.bucket.read"||operation==="platform.sync.hosting.read"||
+     operation==="platform.plugins.inspect"||operation==="platform.plugins.install"||operation==="platform.marketplace.install")return host.call<string>("command",packet,{timeout:0});
   return host.call<string>("command",packet);
  };
  if(!backgroundRead(operation))return admitNavigation(operation,submit);

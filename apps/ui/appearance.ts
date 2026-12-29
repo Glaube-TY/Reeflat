@@ -19,7 +19,7 @@ export interface ThemePackage {
   registered: boolean;
   issue?: string;
   available?: boolean;
-  load(mode?:Mode, system?:"light"|"dark", current?:()=>boolean): Promise<{ style?: Partial<Record<Token,string>>; icons?: Partial<Record<Icon,IconAsset>> }>;
+  load(mode?:Mode, system?:"light"|"dark", current?:()=>boolean, revoke?:()=>void): Promise<{ style?: Partial<Record<Token,string>>; icons?: Partial<Record<Icon,IconAsset>> }>;
 }
 export const defaultTheme = "reeflat-default";
 export const builtinTheme = { key: "kestrel-web", minAppVersion: "0.0.1" } as const;
@@ -116,39 +116,44 @@ export function resolveTokens(mode: Mode, system: "light" | "dark", overrides: P
 
 export function themeSession(publish: (snapshot: ReturnType<typeof compose>) => void) {
   let epoch = 0, identity = "";
-  let pending: (() => boolean) | undefined;
+  let valid: (() => boolean) | undefined;
   return async (selected:string, packages: readonly ThemePackage[], mode:Mode, system:"light"|"dark", safeMode:boolean, current:()=>boolean=()=>true) => {
     const theme = selected !== defaultTheme && !safeMode ? packages.find(row => row.key === selected && row.installed && row.enabled && row.registered && row.available !== false && !row.issue) : undefined;
     const scheme = effectiveMode(mode,system);
     const next = JSON.stringify([selected,theme?.context,theme?.installationId,theme?.revision,mode,scheme,safeMode]);
-    if (!current() || (next === identity && (!pending || pending()))) return;
+    if (!current() || (next === identity && valid?.())) return;
     identity = next;
     const revision = ++epoch;
     const active = () => revision === epoch && current();
-    pending = active;
+    valid = active;
+    const revoke = () => {
+      if (!active()) return;
+      epoch++;
+      identity = "";
+      valid = undefined;
+      publish(compose(selected,mode,system));
+    };
     try {
-      const assets = theme ? await theme.load(mode,scheme,active) : undefined;
+      const assets = theme ? await theme.load(mode,scheme,active,revoke) : undefined;
       if (active()) publish(compose(selected,mode,system,theme,assets));
     } catch {
-      if (active()) {
-        identity = "";
-        publish(compose(selected,mode,system));
-      }
+      revoke();
     } finally {
-      if (revision === epoch) {
-        pending = undefined;
-        if (!current()) identity = "";
-      }
+      if (revision === epoch && !current()) valid = undefined;
     }
   };
 }
 
 function compose(selected:string, mode:Mode, system:"light"|"dark", current?:ThemePackage, assets?:Awaited<ReturnType<ThemePackage["load"]>>) {
   const semantic = { ...icons };
-  if (assets?.icons) {
-    for (const key of Object.keys(icons) as Icon[]) {
-      const candidate = assets.icons[key];
-      if (candidate && typeof candidate === "object" && candidate.url) semantic[key] = candidate;
+  const overrides = assets?.icons;
+  if (overrides) {
+    for (const key of Object.keys(overrides) as Icon[]) {
+      if (!Object.hasOwn(icons,key)) continue;
+      Object.defineProperty(semantic,key,{enumerable:true,get(){
+        const candidate=overrides[key];
+        return candidate?.url ? candidate : icons[key];
+      }});
     }
   }
   return { selected, resolved: current?.key ?? builtinTheme.key, installation: current?.installationId, revision: current?.revision, tokens: resolveTokens(mode,system,assets?.style), icons: semantic };

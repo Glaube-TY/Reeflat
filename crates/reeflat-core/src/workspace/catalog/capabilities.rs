@@ -382,12 +382,38 @@ impl Host {
         if op.starts_with("platform.plugins.api-access.") {
             return self.access(ctx, op, v);
         }
+        if op == "package.resources.read" {
+            require(
+                shape(v, "key offset length", "") && canonical(v)?.len() <= 1024,
+                INVALID,
+            )?;
+            let binding = &caller(ctx)?.binding;
+            require(binding.current(), DENIED)?;
+            let package = &binding.package;
+            let path = string(&package.manifest["resources"], string(v, "key"));
+            require(!path.is_empty(), DENIED)?;
+            let total = package.resource_size(path)?;
+            let offset = v["offset"]
+                .as_u64()
+                .filter(|n| *n <= total)
+                .ok_or(INVALID)?;
+            let length = v["length"]
+                .as_u64()
+                .filter(|n| (1..=8192).contains(n))
+                .ok_or(INVALID)?;
+            let bytes =
+                package.resource_range(path, offset, (total - offset).min(length) as usize)?;
+            require(binding.current(), DENIED)?;
+            return Ok(
+                json!({"offset":offset,"totalBytes":total,"sha256":package.resource_digest(path)?,"base64":STANDARD.encode(bytes)}),
+            );
+        }
         if op == "platform.plugins.resources.read" {
             require(
                 shape(
                     v,
                     "context key installationId installationRevision",
-                    "path icon",
+                    "path icon offset length",
                 ) && canonical(v)?.len() <= 2048,
                 INVALID,
             )?;
@@ -398,6 +424,13 @@ impl Host {
                     && record["revision"] == v["installationRevision"],
                 CONFLICT,
             )?;
+            require(
+                record["installed"] == true && (record["source"] == "bundled" || self.permitted()),
+                DENIED,
+            )?;
+            if record["origin"] == "marketplace" {
+                self.admit_release(string(v, "key"), &record["proof"])?;
+            }
             let p = self.package(&record)?;
             let appearance = &p.manifest["appearance"];
             let name = if let Some(icon) = v.get("icon") {
@@ -422,8 +455,30 @@ impl Host {
                 Some("woff2") => "font/woff2",
                 _ => return Err(INVALID),
             };
+            let total = p.resource_size(name)?;
+            let offset = v
+                .get("offset")
+                .map_or(Some(0), Value::as_u64)
+                .filter(|n| *n <= total)
+                .ok_or(INVALID)?;
+            let length = v
+                .get("length")
+                .map_or(Some(192 << 10), Value::as_u64)
+                .filter(|n| *n <= 192 << 10)
+                .ok_or(INVALID)?;
+            let count = (total - offset).min(length) as usize;
+            let bytes = if count == 0 {
+                Vec::new()
+            } else {
+                p.resource_range(name, offset, count)?
+            };
+            require(
+                self.previous(p.key()).as_ref() == Some(&record)
+                    && (p.manifest["appIcon"] == name || self.binding(p.key()).is_ok()),
+                CONFLICT,
+            )?;
             return Ok(
-                json!({"mime":mime,"base64":STANDARD.encode(p.files.get(name).ok_or(BAD)?)}),
+                json!({"mime":mime,"totalBytes":total,"sha256":p.resource_digest(name)?,"base64":STANDARD.encode(bytes)}),
             );
         }
         if op.starts_with("platform.system.actions.") || op.starts_with("system.resources.") {

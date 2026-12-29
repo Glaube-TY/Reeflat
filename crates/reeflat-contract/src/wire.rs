@@ -9,7 +9,7 @@ use std::{
 pub type Checked<T> = Result<T, &'static str>;
 pub const INVALID: &str = "invalid_argument";
 pub const FRAME: usize = 2 << 20;
-pub const PACKAGE: usize = 6 << 20;
+
 pub const SAFE: i64 = (1 << 53) - 1;
 
 pub fn parse_utc_time(value: &str) -> Checked<i64> {
@@ -242,9 +242,7 @@ pub fn decode_value(source: &[u8]) -> Checked<Value> {
 pub fn decode<T: DeserializeOwned>(source: &[u8]) -> Checked<T> {
     decode_with(source, FRAME, 65536)
 }
-pub fn decode_package_control<T: DeserializeOwned>(source: &[u8]) -> Checked<T> {
-    decode_with(source, PACKAGE, 65536)
-}
+
 pub fn decode_control_metadata<T: DeserializeOwned>(source: &[u8]) -> Checked<T> {
     decode_with(source, 1 << 20, 524288)
 }

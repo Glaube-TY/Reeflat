@@ -144,6 +144,10 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
   "update.logs":()=>JSON.stringify({ok:true,result:{text:"2026-12-23 verified stable"}}),
   "difference.progress":()=>JSON.stringify(50),
   "difference.upload":()=>JSON.stringify({name:"sample.zip",size:8193,id:"archive"}),
+  "extension.upload":(packet:unknown)=>{
+   device.push(JSON.parse(String(packet)));
+   return JSON.stringify(initial==="cancel-extension"?false:{ticket:"selected"});
+  },
   "application.save":(input:unknown)=>{device.push(JSON.parse(String(input)));return "false";},
   "appearance.preference":(input:unknown)=>{device.push(input);return "";},
   command:(packet:unknown)=>{
@@ -167,6 +171,15 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
      return ok({revision:sample.revision});
     }
    }
+   if(operationId==="platform.plugins.inspect"){
+    device.push(input);
+    if(initial==="large-script")return JSON.stringify({ok:false,code:"entry_script_too_large"});
+    return JSON.stringify({ok:true,result:{ticket:"verified",key:"coast",name:{zh:"海岸工具",en:"Coast"},context:"ctx",version:"1.0.0",minAppVersion:"0.0.1",installed:false,activationAvailable:true}});
+   }
+   if(operationId==="platform.plugins.install"){
+    writes.push(input);
+    return JSON.stringify({ok:true,result:{}});
+   }
    if(operationId==="platform.plugins.list"&&initial==="market-grid"&&input.kind==="plugin"){
     const items=["alpha","beta"].map(key=>({key,name:{zh:key,en:key},version:"1.0.0",kind:"plugin",bundled:true,installed:true,enabled:false}));
     return JSON.stringify({ok:true,result:{items}});
@@ -181,6 +194,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
    }
    if(operationId==="platform.marketplace.asset")return JSON.stringify({ok:true,result:input.name==="README.md"?{text:"# 海风\n\n![说明](https://tracker.invalid/x)"}:{}});
    if(operationId==="platform.marketplace.install"){
+    if(initial==="over-quota")return JSON.stringify({ok:false,code:"market_package_quota"});
     writes.push(input);marketRevision=marketRevision===null?0:1;
     return JSON.stringify({ok:true,result:{}});
    }
@@ -769,6 +783,44 @@ test("集市说明只保留无凭据的 HTTPS 外链，禁用 HTML、图片与�
  for(const denied of ['"type":"html"','"type":"image"',"reeflat-wiki","tracker.invalid",'"url":"https://a:b'])expect(rendered.includes(denied)).toBe(false);
  expect(rendered.includes("追踪")).toBe(true);
  expect(rendered.includes('"url":"https://example.org')).toBe(true);
+});
+test("本地扩展仅用选择票据检查，确认后仅提交已验证票据",async()=>{
+ const {app,writes,device}=await settingsApp(1280,"extension-file");
+ try{
+  await app.press("id:settings-tab-extensions");await app.waitFor("id:从本地安装");
+  await app.press("id:从本地安装");await app.waitFor("id:确认信任");await app.press("id:确认信任");
+  await app.waitFor("id:install-extension");
+  expect(device).toEqual([{},{ticket:"selected",kind:"plugin"}]);
+  expect(writes.length).toBe(1);
+  await app.press("id:安装");
+  await app.waitUntil(()=>writes.length===2);
+  expect(writes[1]).toEqual({ticket:"verified",kind:"plugin",key:"coast",context:"ctx",enable:true});
+ }finally{app.dispose();}
+});
+test("用户取消选择或入口脚本超限时不提交安装",async()=>{
+ for(const initial of ["cancel-extension","large-script"]){
+  const {app,writes,device}=await settingsApp(1280,initial);
+  try{
+   await app.press("id:settings-tab-extensions");await app.press("text:主题");
+   await app.press("id:从本地安装");await app.waitFor("id:确认信任");await app.press("id:确认信任");
+   await app.waitUntil(()=>device.length>0);
+   if(initial==="large-script"){
+    await app.waitFor("text:入口脚本超过 1 MiB。请联系作者精简脚本。");
+    expect(device[1]).toEqual({ticket:"selected",kind:"theme"});
+   }else expect(device).toEqual([{}]);
+   expect(app.shows("id:install-extension")).toBe(false);
+   expect(writes.length).toBe(1);
+  }finally{app.dispose();}
+ }
+});
+test("集市超出审核配额时显示复核途径",async()=>{
+ const {app,writes}=await settingsApp(1280,"over-quota");
+ try{
+  await app.press("id:settings-tab-extensions");await app.press("text:集市");await app.waitFor("id:安装");
+  await app.press("id:安装");await app.waitFor("id:确认信任");await app.press("id:确认信任");
+  await app.waitFor("text:扩展包超过集市的 64 MiB 限额。请联系集市维护者申请人工复核。");
+  expect(writes.length).toBe(1);
+ }finally{app.dispose();}
 });
 test("集市匿名详情、搜索、信任后安装与更新",async()=>{
  const {app,writes}=await settingsApp(1280,"market");

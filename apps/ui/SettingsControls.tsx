@@ -1,4 +1,4 @@
-import {View,Text,Scroll,signal,windowSize,host,cleanup,type ViewRef,Clipboard,Picker} from "nsh";
+import {View,Text,Scroll,signal,windowSize,host,cleanup,type ViewRef,Clipboard} from "nsh";
 import {controlColors} from "./control-colors";
 import {feedback} from "./Notifications";
 import {Input,Switch,controlSurface,touch} from "./FormControls";
@@ -49,7 +49,7 @@ export function Warning(p:{text:string}){
  return <View class="flex-row items-center" style={{gap:8,flexShrink:1}}><View style={{width:6,height:6,borderRadius:3,backgroundColor:theme().warning}}/><View style={{flexShrink:1}}><Label text={p.text} small color={theme().warning}/></View></View>;
 }
 export const message=(scope:SettingsScope)=>(key:string,...values:(string|number)[])=>translate(scope.locale(),key,values);
-export const native=async<T,>(action:string,input:object={})=>JSON.parse(await host.call<string>(action,JSON.stringify(input))) as T;
+export const native=async<T,>(action:string,input:object={})=>JSON.parse(await host.call<string>(action,JSON.stringify(input),action==="extension.upload"?{timeout:0}:undefined)) as T;
 export const closeDialog=()=>layers.dismiss("programmatic");
 export function Label(p:{text:string;small?:boolean;numeric?:boolean;medium?:boolean;bold?:boolean;danger?:boolean;color?:string}){
  return <Text style={{fontVariant:p.numeric?"tabular-nums":undefined,fontWeight:p.bold?600:p.medium?500:400,fontSize:p.small?12:14,lineHeight:p.small?18:20,color:p.color??(p.danger?theme().danger:p.small?theme()["text-muted"]:theme().text)}}>{p.text}</Text>;
@@ -158,14 +158,4 @@ export async function copyText(locale:Locale,text:string){
  if(result==="failed")throw Error(locale==="zh"?"复制失败":"Copy failed");
  feedback.show(result==="written"?translate(locale,"account.copied"):locale==="zh"?"已请求复制":"Copy requested",{duration:2200});
  return result;
-}
-export async function pickArchive(limit:number){
- const [picked]=await Picker.pickFiles({filters:[{name:"ZIP",extensions:["zip"]}],maxSize:limit});
- if(!picked)return;
- if(!picked.file||!picked.name.toLowerCase().endsWith(".zip"))throw Error("invalid_package");
- const bytes=new Uint8Array(await picked.file.arrayBuffer());
- if(bytes[0]!==80||bytes[1]!==75||bytes.length>limit)throw Error("invalid_package");
- let binary="";
- for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
- return btoa(binary);
 }

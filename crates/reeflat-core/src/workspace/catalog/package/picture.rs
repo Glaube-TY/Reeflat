@@ -113,8 +113,16 @@ pub(super) fn dimensions(bytes: &[u8], icon: bool) -> Result<(u32, u32), &'stati
         _ => None,
     }
     .ok_or("unsafe_image")?;
-    let reader = || ImageReader::with_format(Cursor::new(bytes), format);
-    let (w, h) = reader().into_dimensions().map_err(|_| invalid)?;
+    let reader = || {
+        let mut decoder = ImageReader::with_format(Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(2048);
+        limits.max_image_height = Some(2048);
+        limits.max_alloc = Some(64 << 20);
+        decoder.limits(limits);
+        decoder
+    };
+    let (w, h) = reader().into_dimensions().map_err(|_| "image_dimensions")?;
     if w.max(h) > 2048 || w * h > 3_000_000 || icon && (w != h || !(128..=512).contains(&w)) {
         return Err("image_dimensions");
     }

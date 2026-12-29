@@ -1,10 +1,58 @@
 import {expect,test} from "nsh/test";
-import {themeDirectory} from "./theme-resources";
+import {installedTheme,themeDirectory} from "./theme-resources";
+import {icons} from "./icons";
 import {themeSession,type ThemePackage} from "./appearance";
 import {localMode,opaqueCanvas} from "./native-appearance";
 
 const row={key:"A",context:"space",installationId:"one",revision:1,installed:true,registered:true,enabled:true};
 const answer=(...items:typeof row[])=>({ok:true,result:{items}});
+
+test("图标按实际访问分片读取，相同摘要跨路径共享，累计超过四 MiB",async()=>{
+ const mapped={"reeflat-add":"a.png","reeflat-close":"alias.png","reeflat-bell":"a.png","reeflat-api":"b.png","reeflat-bold":"c.png","reeflat-bookmark":"d.png","reeflat-account":"unused.png"};
+ const streams=new Map<string,number>();
+ const totalBytes=1024*1024+1;
+ const reads:string[]=[];
+ const installed=installedTheme({...row,appearance:{resources:Object.values(mapped),icons:mapped}},async(_,input)=>{
+  const path=String(input.path),offset=Number(input.offset),length=Number(input.length);
+  const sha256=path[0].repeat(64);
+  reads.push(path);
+  if(!length)return {ok:true,result:{mime:"image/png",base64:"",totalBytes,sha256}};
+  expect(length).toBe(192*1024);
+  expect(offset).toBe(streams.get(sha256)??0);
+  const count=Math.min(totalBytes-offset,length);
+  streams.set(sha256,offset+count);
+  const header=offset?"":"\x89PNG\r\n\x1a\n";
+  const base64=btoa(header+path[0].repeat(count-header.length));
+  return {ok:true,result:{mime:"image/png",base64,totalBytes,sha256}};
+ });
+ const mounted=await installed.load();
+ expect(streams.size).toBe(0);
+ const used=["reeflat-add","reeflat-close","reeflat-bell","reeflat-api","reeflat-bold","reeflat-bookmark"] as const;
+ for(const name of used)void mounted.icons![name];
+ for(let step=0;step<48;step++)await Promise.resolve();
+ expect(streams.size).toBe(4);
+ expect([...streams.values()]).toEqual([totalBytes,totalBytes,totalBytes,totalBytes]);
+ expect(reads.includes("unused.png")).toBe(false);
+ expect(reads.filter(path=>path==="alias.png").length).toBe(1);
+ expect(mounted.icons!["reeflat-add"]===mounted.icons!["reeflat-close"]).toBe(true);
+ for(const name of used)expect(mounted.icons![name]?.url.length).toBe(Math.ceil(totalBytes/3)*4+"data:image/png;base64,".length);
+});
+
+test("图标跨分片发生撤权或摘要变化时撤下整套映射",async()=>{
+ for(const reason of ["forbidden","changed"]){
+  const installed=installedTheme({...row,appearance:{resources:["add.png"],icons:{"reeflat-add":"add.png"}}},async(_,input)=>{
+   if(input.length&&reason==="forbidden")return {ok:false,code:reason};
+   return {ok:true,result:{mime:"image/png",base64:input.length?"iVBORw0KGgo=":"",totalBytes:8,sha256:(input.length?"b":"a").repeat(64)}};
+  });
+  const snapshots:Parameters<Parameters<typeof themeSession>[0]>[0][]=[];
+  await themeSession(snapshot=>snapshots.push(snapshot))(row.key,[installed],"light","light",false);
+  expect(snapshots[0].resolved).toBe(row.key);
+  expect(snapshots[0].icons["reeflat-add"]).toEqual(icons["reeflat-add"]);
+  for(let step=0;step<16;step++)await Promise.resolve();
+  expect(snapshots.at(-1)?.resolved).toBe("kestrel-web");
+  expect(snapshots[0].icons["reeflat-add"]).toEqual(icons["reeflat-add"]);
+ }
+});
 
 test("目录 A→B→A 旧页不得复活，同键更新与禁用立即撤下旧包",async()=>{
  const pending:((response:ReturnType<typeof answer>)=>void)[]=[];

@@ -216,15 +216,16 @@ public final class MainActivity extends Activity {
                 else reply.resolve(preview);
             });
         }));
-        for (String channel : new String[]{"difference.upload","application.save","attachment.pick","document.pick"}) {
+        for (String channel : new String[]{"difference.upload","application.save","attachment.pick","document.pick","extension.upload"}) {
             view.handle(channel,(request,reply)->{
                 if (!updateForeground() || preparing || document != null || copying || completeImport != null) { reply.reject("busy");return; }
                 try {
                     boolean note = channel.equals("document.pick");
                     boolean pick = channel.equals("attachment.pick") || note;
-                    boolean upload = pick || channel.equals("difference.upload");
+                    boolean extension = channel.equals("extension.upload");
+                    boolean upload = pick || extension || channel.equals("difference.upload");
                     JSONObject input = new JSONObject((String)request);
-                    String kind = note ? "note" : pick ? "pick" : upload ? "upload" : input.getString("kind");
+                    String kind = note ? "note" : pick ? "pick" : extension ? "extension" : upload ? "upload" : input.getString("kind");
                     boolean report = kind.equals("diagnostics");
                     boolean attachment = kind.equals("attachment");
                     if (!upload && !report && !attachment && !kind.equals("difference")) throw new IOException();
@@ -256,8 +257,8 @@ public final class MainActivity extends Activity {
     private String transfer(Uri uri, String kind, JSONObject input, byte[] payload) throws Exception {
         if (isDestroyed() || preparing) throw new IOException();
         android.content.ContentResolver resolver = getContentResolver();
-        if (kind.equals("note") || kind.equals("pick") || kind.equals("attachment") && input.has("ticket")) {
-            boolean reading = kind.equals("pick") || kind.equals("note");
+        boolean reading = kind.equals("pick") || kind.equals("note") || kind.equals("extension");
+        if (reading || kind.equals("attachment") && input.has("ticket")) {
             String name = "attachment";
             if (reading) {
                 String column = android.provider.OpenableColumns.DISPLAY_NAME;
@@ -270,8 +271,9 @@ public final class MainActivity extends Activity {
                 JSONObject fields = new JSONObject().put("descriptor",descriptor.getFd());
                 if (reading) fields.put("size",Attachment.size(descriptor.getStatSize()));
                 else fields.put("ticket",input.getString("ticket"));
-                if (kind.equals("note")) {
-                    String staged = updateControl("document",fields.put("name",name).toString());
+                if (kind.equals("note") || kind.equals("extension")) {
+                    if (kind.equals("extension") && !MobileAccess.archive(name)) throw new IOException();
+                    String staged = updateControl(kind.equals("note") ? "document" : "extension",fields.put("name",name).toString());
                     if (staged == null) throw new IOException();
                     return staged;
                 }

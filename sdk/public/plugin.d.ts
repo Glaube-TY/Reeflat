@@ -8,6 +8,7 @@ export function registerInterval(key:string, task:()=>void|Promise<void>):()=>vo
 export function registerEntitySource(key:string):void;
 export function registerSettings():void;
 export function newId():Promise<string>;
+export function readPackageResource(key:string,offset?:number,length?:number):Promise<{offset:number;totalBytes:number;sha256:string;base64:string}>;
 export function readConfiguration():Promise<ConfigurationSnapshot>;
 export function writeConfiguration(requestId:string, revision:number, values:ConfigurationSnapshot["values"]):Promise<ConfigurationSnapshot>;
 export function onConfigurationChanged(listener:(snapshot:ConfigurationSnapshot)=>void|Promise<void>):()=>void;

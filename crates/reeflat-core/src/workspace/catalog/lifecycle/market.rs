@@ -58,7 +58,7 @@ fn limit(path: &str) -> Result<usize> {
     match (dir, ext) {
         ("snapshots", "json") => Ok(16 << 20),
         ("assets", "md" | "png" | "webp" | "jpg" | "jpeg") => Ok(768 << 10),
-        ("objects", "zip") => Ok(4 << 20),
+        ("objects", "zip") => Ok(archives::MARKET_BYTES as usize),
         _ => Err(INVALID),
     }
 }
@@ -70,7 +70,7 @@ impl Origin {
         )
     }
     #[expect(deprecated)]
-    fn get(&self, h: &Host, path: &str) -> Result<Vec<u8>> {
+    fn response(&self, h: &Host, path: &str) -> Result<ureq::Body> {
         let max = limit(path)?;
         let local = cfg!(any(debug_assertions, test))
             && self
@@ -94,7 +94,11 @@ impl Origin {
         let client: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
             .proxy(proxy)
-            .timeout_global(Some(Duration::from_secs(12)))
+            .timeout_global(Some(Duration::from_secs(if path.ends_with(".zip") {
+                180
+            } else {
+                12
+            })))
             .http_status_as_error(false)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
@@ -107,7 +111,7 @@ impl Origin {
             )
             .build()
             .into();
-        let mut response = client
+        let response = client
             .get(&url)
             .header("Accept-Encoding", "identity")
             .call()
@@ -124,9 +128,23 @@ impl Origin {
                     .is_none_or(|v| v == "identity"),
             PROOF,
         )?;
+        if let Some(size) = response.body().content_length() {
+            require(
+                size <= max as u64,
+                if path.ends_with(".zip") {
+                    archives::QUOTA
+                } else {
+                    LARGE
+                },
+            )?;
+        }
+        Ok(response.into_body())
+    }
+    fn get(&self, h: &Host, path: &str) -> Result<Vec<u8>> {
+        require(!path.ends_with(".zip"), INVALID)?;
+        let max = limit(path)?;
         let mut raw = Vec::new();
-        response
-            .body_mut()
+        self.response(h, path)?
             .as_reader()
             .take(max as u64 + 1)
             .read_to_end(&mut raw)
@@ -172,10 +190,20 @@ impl Host {
     fn catalog_index(&self) -> Result<Arc<Index>> {
         self.market.index.lock().unwrap().clone().ok_or(PROOF)
     }
-    pub(super) fn admit_release(&self, key: &str, proof: &Value) -> Result<()> {
+    pub(in crate::workspace::catalog) fn admit_release(
+        &self,
+        key: &str,
+        proof: &Value,
+    ) -> Result<()> {
         let source = self.market_source().map_err(|_| PROOF)?;
         require(!source.preview, PROOF)?;
         self.catalog_index()?.admit(key, proof)
+    }
+    pub(super) fn confirm_catalog(&self, key: &str, proof: &Value, floor: &Value) -> Result<()> {
+        let index = self.catalog_index()?;
+        index.fresh()?;
+        self.admit_release(key, proof)?;
+        require(&index.floor == floor, CONFLICT)
     }
     fn refresh_catalog(self: &Arc<Self>, source: &Origin) -> Result<Arc<Index>> {
         let mut doc = source.download(self)?;
@@ -379,24 +407,29 @@ impl Host {
                     row["health"] == "healthy" && row["release"]["sha256"] == v["sha256"],
                     CONFLICT,
                 )?;
-                let raw = source.get(self, &format!("objects/{}.zip", string(v, "sha256")))?;
-                require(digest(&raw) == v["sha256"], PROOF)?;
-                let package = Package::inspect(&raw)?;
+                let mut body =
+                    source.response(self, &format!("objects/{}.zip", string(v, "sha256")))?;
+                let upload = self.incoming(body.content_length(), body.as_reader(), true)?;
+                require(upload.hash() == v["sha256"], PROOF)?;
+                let verified = upload.verify(self, true)?;
+                let package = &verified.package;
                 require(
                     package.key() == key
                         && package.manifest["version"] == row["release"]["version"]
                         && (package.manifest["runtime"] == "static") == (row["kind"] == "theme"),
                     PROOF,
                 )?;
-                let _extension = self.extension_control.lock().unwrap();
-                let _guard = self.mutation.lock().unwrap();
-                require(allowed(ctx, docker, true) && self.permitted(), DENIED)?;
-                require(self.catalog_index()?.floor == index.floor, CONFLICT)?;
+                let current = self.refresh_catalog(&source)?;
                 self.admit_release(key, &row["proof"])?;
+                require(current.floor == index.floor, CONFLICT)?;
+                let _extension = self.extension_control.lock().unwrap();
+                require(allowed(ctx, docker, true) && self.permitted(), DENIED)?;
                 let mut request = v.clone();
                 request["enable"] = json!(true);
+                request["floor"] = index.floor.clone();
                 self.apply_package(
-                    package,
+                    &verified,
+                    ctx,
                     &request,
                     false,
                     Source::Market(row["proof"].clone()),

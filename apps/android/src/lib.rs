@@ -235,20 +235,24 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_updateControl(
                 drop(active);
                 Some(reader.preview(input["image"]==true).ok()?.to_string())
             }
-            "attachment"|"document"=>{
+            "attachment"|"document"|"extension"=>{
                 use std::os::fd::BorrowedFd;
                 let request:Value=serde_json::from_str(&payload).ok()?;
                 let fd=i32::try_from(request["descriptor"].as_u64()?).ok()?;
                 let mut file=std::fs::File::from(unsafe{BorrowedFd::borrow_raw(fd)}.try_clone_to_owned().ok()?);
                 let host=mobile.host.clone();
                 drop(active);
-                if operation=="document" {
-                    let length=match request.get("size"){
-                        Some(value)=>Some(reeflat_core::workspace::attachment_length(value.as_str()?)?),
-                        None=>None,
+                let length=match request.get("size"){
+                    Some(value)=>Some(reeflat_core::workspace::attachment_length(value.as_str()?)?),
+                    None=>None,
+                };
+                if operation=="document" || operation=="extension" {
+                    let staged=if operation=="extension" {
+                        host.stage_extension("",length,file)
+                    }else{
+                        host.stage_note(request["name"].as_str()?,length,file)
                     };
-                    return Some(host.stage_note(request["name"].as_str()?,length,file)
-                        .unwrap_or_else(|error|serde_json::json!({"error":error.0})).to_string());
+                    return Some(staged.unwrap_or_else(|error|serde_json::json!({"error":error.0})).to_string());
                 }
                 if let Some(ticket)=request["ticket"].as_str(){
                     let mut reader=host.take_attachment(ticket).ok()?;
@@ -257,10 +261,6 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_updateControl(
                     if file.metadata().ok()?.is_file(){file.sync_all().ok()?}
                     Some("true".into())
                 }else{
-                    let length=match request.get("size"){
-                        Some(value)=>Some(reeflat_core::workspace::attachment_length(value.as_str()?)?),
-                        None=>None,
-                    };
                     Some(host.attachment_writer(length).ok()?.import(file).ok()?.to_string())
                 }
             }

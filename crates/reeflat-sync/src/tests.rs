@@ -400,6 +400,35 @@ async fn same_principal_distinct_entries_and_revocation() {
     println!(
         "extension management password=verified missing=denied wrong=denied foreign_tab=denied external=denied"
     );
+    let upload = |tab: &str, grant: &str, length: usize, stream: Body| {
+        run(Request::post("/api/attachments/extension")
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-reeflat-view-client", tab)
+            .header("x-reeflat-context", host.context())
+            .header("x-reeflat-extension-ticket", grant)
+            .header("content-type", "application/octet-stream")
+            .header("content-length", length)
+            .body(stream)
+            .unwrap())
+    };
+    for (tab, grant) in [(first, ""), (second, ticket)] {
+        let denied = upload(tab, grant, 2, Body::from("PK")).await.unwrap();
+        assert_eq!(denied.status(), 403);
+    }
+    let chunks = tokio_stream::iter((0..65).map(|_| Ok::<_, std::io::Error>(vec![11u8; 1 << 17])));
+    let selected = upload(first, ticket, 65 << 17, Body::from_stream(chunks))
+        .await
+        .unwrap();
+    assert_eq!(selected.status(), 200);
+    assert_eq!(selected.headers()["cache-control"], "no-store");
+    let receipt: Value =
+        serde_json::from_slice(&to_bytes(selected.into_body(), 512).await.unwrap()).unwrap();
+    assert_eq!(receipt.as_object().unwrap().len(), 1);
+    assert!(receipt["ticket"].as_str().is_some_and(|v| !v.is_empty()));
+    let rejected = upload(first, ticket, 3, Body::from("PK")).await.unwrap();
+    assert_eq!(rejected.status(), 422);
     let desktop_call = |key: &str, operation: &str| {
         let input = if matches!(
             operation,
@@ -420,7 +449,15 @@ async fn same_principal_distinct_entries_and_revocation() {
             ))
             .unwrap())
     };
-    assert_eq!(run(desktop("DELETE", first)).await.unwrap().status(), 204);
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    sender.try_send(Ok::<_, std::io::Error>("PK")).unwrap();
+    let stream = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver));
+    let (interrupted, ()) = tokio::join!(upload(first, ticket, 2, stream), async {
+        drop(sender.reserve().await.unwrap());
+        assert_eq!(run(desktop("DELETE", first)).await.unwrap().status(), 204);
+        drop(sender);
+    });
+    assert_eq!(interrupted.unwrap().status(), 403);
     assert_eq!(
         desktop_call(first, "platform.workspaces.read")
             .await

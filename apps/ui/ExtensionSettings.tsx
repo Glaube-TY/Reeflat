@@ -2,11 +2,11 @@ import {PluginAppIcon} from "./PluginAppIcon";
 import {Marketplace,extensionCard} from "./Marketplace";
 import {touch} from "./FormControls";
 import {openCollections} from "./ExtensionUse";
-import {View,signal,windowSize} from "nsh";
+import {View,signal,windowSize,cleanup} from "nsh";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {defaultTheme} from "./appearance";
-import {compact,Group,Label,Pill,Row,Field,Segments,Toggle,SettingSwitch,guarded,closeDialog,dialog,message,native,pickArchive,type Page,type SettingsScope} from "./SettingsControls";
+import {compact,Group,Label,Pill,Row,Field,Segments,Toggle,SettingSwitch,guarded,closeDialog,dialog,message,native,type Page,type SettingsScope} from "./SettingsControls";
 import {allocate,invoke,type Names} from "./workbench";
 
 type AccessPlugin={key:string;name:Names;installationId:string;installationRevision:number;enabled:boolean;external:boolean};
@@ -139,10 +139,10 @@ async function catalog(scope:SettingsScope){
    cursor=batch.nextCursor;
   }while(cursor);
  }
- const sync=await invoke<{pendingRequests:string[];issues:Record<string,string>}>("platform.plugins.sync-status").catch(reason=>{
+ const sync=await invoke<{pendingRequests:string[];issues:Record<string,string>;pendingSelections?:Record<string,string>}>("platform.plugins.sync-status").catch(reason=>{
   if(!scope.seed.browser||!["forbidden","not_found","capability_unavailable"].includes(reason instanceof Error?reason.message:""))throw reason;
  });
- return {rows,safe:safety.safeMode,pending:!!sync&&(!!sync.pendingRequests.length||!!Object.keys(sync.issues).length)};
+ return {rows,safe:safety.safeMode,pending:!!sync&&(!!sync.pendingRequests.length||!!Object.keys(sync.issues).length||!!Object.keys(sync.pendingSelections??{}).length)};
 }
 export function Extensions(props:Page){
  const scope=props.scope;
@@ -182,13 +182,32 @@ export function Extensions(props:Page){
    </View>{trust.feedback()}
   </>);
  }
+ type InstallPlan=Extension&{ticket:string;expectedRevision?:number;activationAvailable:boolean};
+ const inspecting=signal(false),packageIssue=signal("");
+ let mounted=true;
+ cleanup(()=>{mounted=false;});
  async function install(){
-  const packageBase64=await pickArchive(4*1024*1024);
-  if(!packageBase64)return;
-  const request={packageBase64,kind:kind()?"theme":"plugin"};
-  const inspected=await invoke<Extension&{expectedRevision?:number;activationAvailable:boolean}>("platform.plugins.inspect",request);
-  const {key,context}=inspected;
-  const apply=()=>list.write(()=>invoke("platform.plugins.install",{...request,key,context,...installationOptions(inspected)}));
+  if(inspecting())return;
+  inspecting.set(true);packageIssue.set("");
+  const selected=kind();
+  const current=()=>mounted&&scope.active()==="extensions"&&selected===kind()&&page()===0&&!safe();
+  try{
+   const staged=await native<false|{ticket:string;error?:string}>("extension.upload");
+   if(!staged||!current())return;
+   if(!staged.ticket||staged.error)throw Error(staged.error||"invalid_plugin_package");
+   const category=selected?"theme":"plugin";
+   const inspected=await invoke<InstallPlan>("platform.plugins.inspect",{ticket:staged.ticket,kind:category});
+   if(!current())return;
+   if(!inspected.ticket)throw Error("invalid_plugin_package");
+   offer(inspected,category);
+  }catch(error){
+   const code=error instanceof Error?error.message:"";
+   if(code!=="cancelled"&&current())packageIssue.set(code==="entry_script_too_large"?t("extension.scriptTooLarge"):code==="insufficient_storage"?t("settings.updateStorage"):code==="forbidden"?t("extension.verifyAgain"):t("extension.invalidPackage"));
+  }finally{inspecting.set(false);}
+ }
+ function offer(inspected:InstallPlan,kind:string){
+  const {key,context,ticket}=inspected;
+  const apply=()=>list.write(()=>invoke("platform.plugins.install",{ticket,kind,key,context,...installationOptions(inspected)}));
   dialog(scope,"install-extension",name(inspected),480,()=> <>
    <Label text={inspected.version+" · Reeflat ≥ "+inspected.minAppVersion}/>
    <Label small text={inspected.issue||t("extension.trustMessage")}/>
@@ -275,7 +294,7 @@ export function Extensions(props:Page){
     const next=!safe();
     confirmAction(scope.locale(),t(next?"extension.confirmEnter":"extension.confirmExit"),t(next?"extension.enter":"extension.exit"),()=>native("lifecycle.startup",{safe:next}));
    }}/>}
-   <Segments icons={["reeflat-puzzle","reeflat-theme"]} options={[t("settings.plugins"),t("settings.themes")]} selected={kind()} change={index=>{kind.set(index);query.set("");}}/>
+   <Segments icons={["reeflat-puzzle","reeflat-theme"]} options={[t("settings.plugins"),t("settings.themes")]} selected={kind()} change={index=>{kind.set(index);query.set("");packageIssue.set("");}}/>
   </View>
   {list.feedback()}{trust.feedback()}
   <View class="flex-row flex-wrap items-center justify-between" style={{gap:8}}>
@@ -289,8 +308,9 @@ export function Extensions(props:Page){
    {list.value().pending&&<Label danger text={t("workbench.extensionSyncOrAnOriginalInstallRequestNeeds")}/>}
    <View style={{flexDirection:scope.seed.mobile?"column":"row",alignItems:scope.seed.mobile?"flex-start":"center",gap:12,marginBottom:8}}>
     <View style={{flex:scope.seed.mobile?undefined:1,width:scope.seed.mobile?"100%":undefined}}><Field search label={searchLabel()} value={query()} set={query.set}/></View>
-    <Button icon="reeflat-upload" label={t("settings.installFromFile")} disabled={safe()||list.disabled()} press={()=>trusted(install)}/>
+    <Button icon="reeflat-upload" label={t("settings.installFromFile")} busy={inspecting()} disabled={safe()||list.disabled()||inspecting()} press={()=>trusted(install)}/>
    </View>
+   {!!packageIssue()&&<Label danger text={packageIssue()}/>}
    <View testID="extensions-grid" class="flex-row flex-wrap" onLayout={event=>slotWidth.set(event.bounds.size.width)} style={{gap:16,alignItems:"stretch"}}>
     {!!kind()&&fits()&&<View style={card()}>
      <View class="flex-row" style={cardHeader()}>{swatch()}<View class="flex-1" style={{gap:8}}><Label bold text={t("settings.reeflatDefaultSlate")}/><Label small text={compatible()}/><Label small text={t("settings.themeWithIcons")+(zh()?"，":", ")+t("settings.coolStonePaperWhiteAndSlateCobalt")}/></View></View>

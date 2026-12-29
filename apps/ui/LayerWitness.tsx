@@ -5,13 +5,24 @@ import {Input} from "./FormControls";
 import {LayerHost,layers,presentLayer,modalActive} from "./LayerHost";
 import {appearanceTokens,attachAppearance,hostAppearanceStore,type AppearanceSeed} from "./native-appearance";
 
+function fixtureResources(resources:Record<string,{mime:string;base64:string}>){
+ const names=Object.keys(resources);
+ return async (_:string,input:Record<string,unknown>)=>{
+  const path=String(input.path),entry=resources[path];
+  if(!entry)return {ok:false,code:"not_found"};
+  const start=Number(input.offset),source=atob(entry.base64);
+  const base64=btoa(source.slice(start,start+Number(input.length)));
+  return {ok:true,result:{mime:entry.mime,base64,totalBytes:source.length,sha256:names.indexOf(path).toString(16).padStart(64,"0")}};
+ };
+}
+
 function Witness(){
  const css=host.params.stylesheet;
- const installed=host.params.installed as unknown as {row:Parameters<typeof installedTheme>[0];resources:Record<string,unknown>}|undefined;
- const packages=installed?[installedTheme(installed.row,async(_,input)=>({ok:true,result:installed.resources[String(input.path)]}))]:
+ const installed=host.params.installed as unknown as {row:Parameters<typeof installedTheme>[0];resources:Parameters<typeof fixtureResources>[0]}|undefined;
+ const packages=installed?[installedTheme(installed.row,fixtureResources(installed.resources))]:
   typeof css==="string"?[installedTheme({key:"example",context:"local",installationId:"sample",revision:1,
    registered:true,installed:true,enabled:true,appearance:{entry:"style.css",resources:["style.css"],icons:{}}},
-   async()=>({ok:true,result:{mime:"text/css",base64:btoa(css)}}))]:[];
+   fixtureResources({"style.css":{mime:"text/css",base64:btoa(css)}}))]:[];
  const seed=signal<AppearanceSeed>({theme:packages[0]?.key,mode:"system",systemLanguage:"zh",safe:false});
  const theme=attachAppearance({store:hostAppearanceStore(seed),source:()=>"native",safe:()=>false,locales:()=>["zh"],packages:()=>packages});
  cleanup(theme.dispose);

@@ -1,6 +1,114 @@
 use super::*;
 
 #[test]
+#[ignore = "requires offline author samples"]
+fn large_extension_checkpoint() -> Result<()> {
+    use std::io::Seek;
+    let _fixture = catalog::tests::services::service_fixture();
+    for (name, expected) in [
+        ("1.0.0.zip", 17),
+        ("1.0.1.zip", 33),
+        ("1.0.2.zip", 64),
+        ("1.0.3.zip", 71),
+    ] {
+        let (directory, protector, source) = create()?;
+        let source = Arc::new(source);
+        let source_id = source.generation();
+        let join = |name: &str| {
+            Root::open(
+                &directory.path().join(name),
+                Intent::Join {
+                    space: &source_id.space_id,
+                    device: &id()?,
+                },
+                protector.clone(),
+            )
+            .map(Arc::new)
+        };
+        let target = join("target")?;
+        let epoch = id()?;
+        let account = id()?;
+        let hub = SyncHub::new(
+            source.clone(),
+            epoch.clone(),
+            account.clone(),
+            ISSUER.into(),
+            keys(),
+        )?;
+        let clock = now() * 1000;
+        let authorize = |root: &Root| {
+            hub.handshake(
+                &root.signed_probe(
+                    &hub.server_key(),
+                    Some(&epoch),
+                    &ticket(root, &account, clock)?,
+                    Some(json!({"content":1,"platform":1})),
+                )?,
+                false,
+                true,
+                clock,
+            )
+        };
+        let writer = authorize(&source)?;
+        let last = authorize(&target)?;
+        let lease = text(&writer, "lease");
+        let generation = text(&writer["maintenance"], "memberGeneration");
+        let key = source.signing_identity()?.verifying_key().to_bytes();
+
+        let sender = shared(
+            source.clone(),
+            &directory.path().join("sender-configuration"),
+        )?;
+        let digest = sender.load_archive_fixture(name)?;
+        let receiver = shared(
+            target.clone(),
+            &directory.path().join("receiver-configuration"),
+        )?;
+        receiver.trust_fixture();
+        let requests = {
+            let s = source.inner.lock().unwrap();
+            let mut stmt=s.db[1].prepare("SELECT v.request_id FROM managed_file_versions v JOIN managed_files f USING(file_id) WHERE f.module_key='platform' AND f.logical_path LIKE 'extensions/tide-atlas/%' ORDER BY f.logical_path")?;
+            stmt.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let count = requests.len();
+        assert_eq!(count, expected + (expected + 15) / 16 + 1);
+        for request in requests {
+            let batch = source.enqueue_file(&epoch, generation, &request)?;
+            hub.push(lease, &[&encode(&batch)?], clock)?;
+        }
+
+        let mut stream = tempfile::tempfile()?;
+        let cut = hub.cold_pack(text(&last, "lease"), clock, &mut stream)?;
+        let bytes = stream.stream_position()?;
+        stream.rewind()?;
+        let anchor = || Anchor {
+            epoch: &epoch,
+            hub: &source_id.device_id,
+            generation: text(&last["maintenance"], "memberGeneration"),
+            key: &key,
+        };
+
+        assert!(receiver.active_archive_digest().is_none());
+        let installed = target.install_cold(&cut, anchor(), &mut stream, 512 << 20)?;
+        assert_eq!(installed.len(), 1);
+        let started = std::time::Instant::now();
+        while receiver.active_archive_digest().is_none()
+            && started.elapsed() < Duration::from_secs(30)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(receiver.active_archive_digest().as_ref(), Some(&digest));
+        println!(
+            "COLD {}",
+            json!({"sha256":digest,"file":name,"chunks":expected,"files":count,"packBytes":bytes,"generationEvents":installed,"activationMs":started.elapsed().as_millis()})
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_note_checkpoint_reopens_with_original_hash() -> Result<()> {
     let (parent, secrets, root) = create()?;
     let source = Arc::new(root);

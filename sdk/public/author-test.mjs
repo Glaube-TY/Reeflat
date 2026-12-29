@@ -78,6 +78,9 @@ for(const [kind,result] of Object.entries(results)){
   result.verdict=verify();
   assert(result.verdict.ok && result.verdict.kind===kind);
   assert.deepEqual(result.verdict,JSON.parse(run(project,cli,'inspect')));
+  assert.deepEqual(result.verdict,JSON.parse(run(project,cli,'inspect','--market','package.zip')));
+  assert.equal(JSON.parse(run(project,cli,'check','--local')).packageSha256,result.first);
+  assert.equal(JSON.parse(run(project,cli,'inspect','package.zip','--local')).packageSha256,result.first);
   assert.equal(result.verdict.display['icon.png'].width,256);
   const input=read(file);
   assert.equal(input.version,'1.0.0');
@@ -94,6 +97,24 @@ for(const [kind,result] of Object.entries(results)){
   assert.deepEqual(readFileSync(zip),valid);
   input.author=result.verdict.author;
   write(file,input);
+  if(kind==='plugin'){
+    run(author,cli,'init','dictionary');
+    const dictionary=join(author,'dictionary');
+    const descriptor=join(dictionary,'plugin.json');
+    const sample=read(descriptor);
+    sample.files.push('dictionary.bin');
+    sample.resources={terms:'dictionary.bin'};
+    write(descriptor,sample);
+    const resource=join(dictionary,'dictionary.bin');
+    for(let index=0;index<17;index++)writeFileSync(resource,Buffer.alloc(256<<10,index),{flag:'a'});
+    const digest=JSON.parse(run(dictionary,cli,'pack','--local')).packageSha256;
+    assert.equal(JSON.parse(run(dictionary,cli,'pack','--market')).packageSha256,digest);
+    writeFileSync(join(dictionary,sample.entry),Buffer.alloc((1<<20)+1,32));
+    assert.throws(()=>execFileSync(process.execPath,[cli,'pack','--local'],{cwd:dictionary,env,encoding:'utf8',stdio:'pipe'}),
+      error=>JSON.parse(error.stderr).diagnostics[0].code==='entry_script_too_large');
+    assert.equal(JSON.parse(run(dictionary,cli,'inspect')).packageSha256,digest);
+    assert(!readdirSync(dictionary).some(name=>name.startsWith('.package-')));
+  }
 }
 write(join(root,'author.json'),results);
 console.log('Strict types, offline packages, deterministic archives and upgrades:',readdirSync(author).filter(f=>f.endsWith('.tgz')));

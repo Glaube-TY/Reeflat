@@ -18,6 +18,7 @@ pub(super) const ACTIONS: &[&str] = &[
     "application.save",
     "attachment.pick",
     "document.pick",
+    "extension.upload",
     "attachment.paste",
     "attachment.preview",
     "attachment.open",
@@ -78,8 +79,10 @@ impl Settings {
             .map_err(|error| error.0)?;
         Ok(json!(true))
     }
-    fn pick_file(&self, parent: usize, document: bool) -> Result<Value, &'static str> {
-        let Some(path) = choose(parent, true, false, Some(""), document)? else {
+    fn pick_file(&self, parent: usize, action: &str) -> Result<Value, &'static str> {
+        let document = action == "document.pick";
+        let extension = action == "extension.upload";
+        let Some(path) = choose(parent, true, false, (!extension).then_some(""), document)? else {
             return Ok(json!(false));
         };
         if document {
@@ -95,6 +98,12 @@ impl Settings {
             .open(&path)
             .map_err(|_| "storage_error")?;
         let size = file.metadata().map_err(|_| "storage_error")?.len();
+        if extension {
+            return Ok(self
+                .host
+                .stage_extension("", Some(size), file)
+                .unwrap_or_else(|error| json!({"error":error.0})));
+        }
         let mut result = self
             .host
             .attachment_writer(Some(size))
@@ -107,7 +116,7 @@ impl Settings {
         );
         Ok(result)
     }
-    pub fn answer(&self, action: &str, parent: usize, call: HostCall) {
+    pub fn answer(&self, action: &'static str, parent: usize, call: HostCall) {
         let input = call
             .data()
             .as_str()
@@ -126,6 +135,7 @@ impl Settings {
                 || action == "attachment.paste"
                 || action == "attachment.pick"
                 || action == "document.pick"
+                || action == "extension.upload"
                 || action == "difference.upload"
                 || action == "application.save"
                     && matches!(v["kind"].as_str(), Some("difference" | "attachment")))
@@ -133,8 +143,6 @@ impl Settings {
             let upload = action == "difference.upload";
             let external = action == "attachment.open";
             let preview = action == "attachment.preview";
-            let pick = action == "attachment.pick";
-            let document = action == "document.pick";
             let paste = action == "attachment.paste";
             let attachment = !upload && v["kind"] == "attachment";
             let key = v["id"].as_str().unwrap_or_default().to_owned();
@@ -161,8 +169,11 @@ impl Settings {
                         .host
                         .paste_attachment(input.as_ref().unwrap())
                         .map_err(|error| error.0)
-                } else if pick || document {
-                    controls.pick_file(parent, document)
+                } else if matches!(
+                    action,
+                    "attachment.pick" | "document.pick" | "extension.upload"
+                ) {
+                    controls.pick_file(parent, action)
                 } else if attachment {
                     save_attachment(&controls.host, parent, input.as_ref().unwrap())
                 } else {

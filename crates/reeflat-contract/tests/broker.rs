@@ -250,20 +250,11 @@ fn typed_failures_and_strict_request() {
     assert_eq!(request.id, "a");
     assert_eq!(request.input.unwrap().get(), "null");
     assert!(decode::<Request>(br#"{"bogus":1}"#).is_err());
-    for (limit, control) in [(FRAME, false), (PACKAGE, true)] {
-        let mut bytes = b"{}".to_vec();
-        let parse = |bytes: &[u8]| {
-            if control {
-                decode_package_control::<Value>(bytes)
-            } else {
-                decode::<Value>(bytes)
-            }
-        };
-        bytes.resize(limit, b' ');
-        assert!(parse(&bytes).is_ok());
-        bytes.push(b' ');
-        assert!(parse(&bytes).is_err());
-    }
+    let mut bytes = b"{}".to_vec();
+    bytes.resize(FRAME, b' ');
+    assert!(decode::<Value>(&bytes).is_ok());
+    bytes.push(b' ');
+    assert!(decode::<Value>(&bytes).is_err());
 }
 
 #[test]

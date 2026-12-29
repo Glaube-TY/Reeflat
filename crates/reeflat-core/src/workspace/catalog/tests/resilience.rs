@@ -2,6 +2,7 @@ use super::*;
 mod author;
 mod bulk;
 mod hardening;
+mod large;
 
 pub(in crate::workspace::catalog) fn with_extensions(
     test: impl FnOnce(&Arc<Host>, &Broker) -> Result<()>,
@@ -211,16 +212,16 @@ fn browser_collection_requires_bound_workbench() -> Result<()> {
         "key":"items","apiContractKey":"items","operations":["list","create"],
         "fields":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}
     }]);
-    let bytes = STANDARD.encode(archive(&package, script));
-    let info = invoke(
-        &tab,
-        "platform.plugins.inspect",
-        json!({"packageBase64":bytes}),
+    let ticket = host.stage_extension(
+        tab.view_client.as_deref().unwrap(),
+        None,
+        archive(&package, script).as_slice(),
     )?;
+    let info = invoke(&tab, "platform.plugins.inspect", ticket)?;
     invoke(
         &tab,
         "platform.plugins.install",
-        json!({"packageBase64":bytes,"context":host.context,"key":"ledger","expectedRevision":info["expectedRevision"],"enable":true}),
+        json!({"ticket":info["ticket"],"context":host.context,"key":"ledger","expectedRevision":info["expectedRevision"],"enable":true}),
     )?;
     let mut client = tab.clone();
     client.extension_admin = None;
@@ -592,15 +593,20 @@ reeflat.registerOperation('query',async q=>{
         let bad = archive(&invalid, script);
         assert_eq!(Package::inspect(&bad).err(), Some(UNSUP));
         assert_eq!(compatible(&invalid), Err(UNSUP));
-        for op in ["platform.plugins.inspect", "platform.plugins.install"] {
-            let input = if op.ends_with("inspect") {
-                json!({"packageBase64":STANDARD.encode(&bad)})
-            } else {
-                json!({"packageBase64":STANDARD.encode(&bad),"context":host.context,"key":"charts","expectedRevision":null,"enable":true})
-            };
-            let effect = api.invoke(&Context::default(), op, Some(&raw(&input)?));
-            assert_eq!(effect.error.unwrap().code(), UNSUP.0);
-        }
+        let ticket = host.stage_extension("", None, bad.as_slice())?;
+        let rejected = api.invoke(
+            &Context::default(),
+            "platform.plugins.inspect",
+            Some(&raw(&ticket)?),
+        );
+        assert_eq!(rejected.error.unwrap().code(), UNSUP.0);
+        let invalid = json!({"ticket":ticket["ticket"],"context":host.context,"key":"charts","expectedRevision":null,"enable":true});
+        let denied = api.invoke(
+            &Context::default(),
+            "platform.plugins.install",
+            Some(&raw(&invalid)?),
+        );
+        assert!(denied.error.is_some());
         assert!(host.previous("charts").is_none());
         install(host, &client, script, true);
         let consumer = host.binding("charts")?;

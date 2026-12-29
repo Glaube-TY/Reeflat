@@ -1,9 +1,10 @@
 use image::{DynamicImage, ImageFormat};
+use reeflat_core::workspace::catalog::Package;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{Cursor, Write},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 fn picture(format: ImageFormat, w: u32, h: u32) -> Vec<u8> {
@@ -32,19 +33,35 @@ fn verdict(name: &str, zip: &[u8], previous: Option<&std::path::Path>, expected:
     if let Some(path) = previous {
         command.arg("--previous").arg(path);
     }
-    let mut process = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    process.stdin.take().unwrap().write_all(zip).unwrap();
-    let output = process.wait_with_output().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("package.zip");
+    std::fs::write(&path, zip).unwrap();
+    let output = command.arg(&path).output().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), zip);
+    assert_eq!(directory.path().read_dir().unwrap().count(), 1);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     println!(
         "VERDICT {}",
         json!({"case":name,"exit":output.status.code(),"report":report})
     );
     assert_eq!(report["ok"], expected.is_empty(), "{name}: {report}");
+    if previous.is_none() {
+        let host = Package::open(&path, true).and_then(|p| p.check_installation(None));
+        assert_eq!(host.err().map_or("", |e| e.0), expected, "{name}");
+        if expected.is_empty() {
+            for (key, item) in report["display"].as_object().unwrap() {
+                let extent = &report["position"][key];
+                let offset = extent["offset"].as_u64().unwrap() as usize;
+                let length = extent["compressedSize"].as_u64().unwrap() as usize;
+                assert_eq!(extent["method"], 0);
+                assert_eq!(item["size"], length);
+                assert_eq!(
+                    item["sha256"],
+                    reeflat_contract::sha256(&zip[offset..offset + length]).unwrap()
+                );
+            }
+        }
+    }
     assert_eq!(output.status.success(), expected.is_empty());
     assert_eq!(
         report["packageSha256"],
@@ -72,6 +89,23 @@ fn marketplace_vectors() {
     ]);
     let base = archive(m.clone(), &files);
     verdict("declarative", &base, None, "");
+    let central = base
+        .windows(4)
+        .position(|bytes| bytes == b"PK\x01\x02")
+        .unwrap();
+    for (case, field, patch) in [
+        ("local-name", 30, b'x'),
+        ("overlap", central + 42, 1),
+        ("link", central + 41, 0xa0),
+        ("method", central + 10, 8),
+    ] {
+        let mut malformed = base.clone();
+        malformed[field] = patch;
+        verdict(case, &malformed, None, "invalid_plugin_package");
+    }
+    let mut corrupt = base.clone();
+    corrupt[30 + "README.md".len()] ^= 1;
+    verdict("crc", &corrupt, None, "invalid_plugin_package");
     for (offset, name) in [(28, "extra"), (23, "bomb")] {
         let mut malformed = base.clone();
         malformed[offset] = 255;
@@ -279,10 +313,17 @@ fn marketplace_vectors() {
         json!([{"key":"read","domainOperationKey":"read","inputSchema":{},"outputSchema":{}}]);
     plugin["providedApis"] =
         json!([{"apiContractKey":"example","operations":["read"],"transports":["http"]}]);
+    run(
+        "source-size",
+        plugin.clone(),
+        &[("main.js", vec![b' '; (1 << 20) + 1])],
+        "entry_script_too_large",
+    );
     for (label, code) in [
         ("syntax", "!;"),
         ("exception", "throw Error()"),
         ("missing-operation", "0;"),
+        ("timeout", "for(;;){}"),
     ] {
         run(
             label,

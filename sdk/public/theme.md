@@ -24,7 +24,12 @@ npm exec --offline -- reeflat-theme inspect package.zip
 ```
 
 在 plugin.json 的 files 数组列出相对路径。打包会替换 package.zip。
+相同图标可重复映射到同一个资源文件。
+默认执行 `--market` 检查。集市 ZIP 限 64 MiB。
+私有包可在 check、pack 或 inspect 后加 `--local`。
 检查升级可执行 `verifier --market --previous old.zip package.zip`。
 
 List relative paths in the files array of plugin.json. Packing replaces package.zip.
+Multiple icons can reuse one resource file.
+The default `--market` check limits the ZIP to 64 MiB. For private packages, append `--local` to check, pack or inspect.
 Use the verifier command above to compare releases. AGPL-3.0-only.

@@ -16,7 +16,8 @@ const css = rules.map(rule => {
 test("自足入口经资源桥覆盖单个语义色，其他变量保持原级联", async () => {
   const installed = installedTheme({...row,appearance:{entry,resources:[entry],icons:{}}},async (_,input) => {
     expect(input.path).toBe(entry);
-    return {ok:true,result:{mime:"text/css",base64:btoa(css + ":root{--rf-accent:#345678}")}};
+    const source=css + ":root{--rf-accent:#345678}";
+    return {ok:true,result:{mime:"text/css",base64:btoa(source),totalBytes:source.length,sha256:"a".repeat(64)}};
   });
   for (const mode of ["system","light","dark"] as const) {
     for (const system of ["light","dark"] as const) {
@@ -30,6 +31,19 @@ test("自足入口经资源桥覆盖单个语义色，其他变量保持原级�
       expect(resolveTokens(mode,system,{canvas:base.canvas})).toEqual(base);
     }
   }
+});
+
+test("多字节样式跨片后按解码字符而非原始字节判断长度",async()=>{
+ const source="\xe3\x80\x80".repeat(90000)+":root{--rf-accent:#345678}";
+ const offsets:number[]=[];
+ const installed=installedTheme({...row,appearance:{entry,resources:[entry],icons:{}}},async(_,input)=>{
+  const offset=Number(input.offset);
+  offsets.push(offset);
+  const base64=btoa(source.slice(offset,offset+Number(input.length)));
+  return {ok:true,result:{mime:"text/css",base64,totalBytes:source.length,sha256:"a".repeat(64)}};
+ });
+ expect((await installed.load()).style?.accent).toBe("#345678");
+ expect(offsets).toEqual([0,192*1024]);
 });
 
 test("乱序与坏声明不污染有效依赖，颜色和单位不能越界", () => {
@@ -47,8 +61,9 @@ test("乱序与坏声明不污染有效依赖，颜色和单位不能越界", ()
 });
 
 test("读取图标时授权已失效，不能发布已读样式",async()=>{
+ const source=":root{--rf-accent:#123456}";
  const installed=installedTheme({...row,appearance:{entry,resources:[entry,"add.svg"],icons:{"reeflat-add":"add.svg"}}},async(_,input)=>
-  input.path===entry?{ok:true,result:{mime:"text/css",base64:btoa(":root{--rf-accent:#123456}")}}:{ok:false,code:"forbidden"});
+  input.path===entry?{ok:true,result:{mime:"text/css",base64:btoa(source),totalBytes:source.length,sha256:"a".repeat(64)}}:{ok:false,code:"forbidden"});
  const colors:string[]=[];
  await themeSession(snapshot=>colors.push(snapshot.tokens.accent))(row.key,[installed],"dark","dark",false);
  expect(colors).toEqual([dark.accent]);
@@ -76,7 +91,7 @@ test("坏图标逐个回落，取消读取后不再访问包或发布旧结果",
     if (reads.length === 1) active = false;
     const mime = path === entry ? "text/css" : path === "a.png" ? "image/png" : "image/svg+xml";
     const source = path === entry ? ":root{--rf-accent:#456789}" : "<svg onload='invalid'></svg>";
-    return {ok:true,result:{mime,base64:btoa(source)}};
+    return {ok:true,result:{mime,base64:input.length?btoa(source):"",totalBytes:source.length,sha256:(path==="a.png"?"a":"b").repeat(64)}};
   });
   const snapshots:Parameters<Parameters<typeof themeSession>[0]>[0][] = [];
   const apply = themeSession(snapshot => snapshots.push(snapshot));
@@ -85,8 +100,12 @@ test("坏图标逐个回落，取消读取后不再访问包或发布旧结果",
   expect(snapshots.length).toBe(0);
   active = true;
   await apply(row.key,[installed],"light","light",false,()=>active);
-  expect(reads).toEqual([entry,entry,"a.png","b.svg"]);
+  expect(reads).toEqual([entry,entry,"a.png"]);
   expect(snapshots[0].tokens.accent).toBe("#456789");
+  void snapshots[0].icons["reeflat-add"];
+  void snapshots[0].icons["reeflat-close"];
+  for(let step=0;step<16;step++)await Promise.resolve();
+  expect(reads).toEqual([entry,entry,"a.png","a.png","b.svg","a.png","b.svg"]);
   expect(snapshots[0].icons["reeflat-add"]).toEqual(icons["reeflat-add"]);
   expect(snapshots[0].icons["reeflat-close"]).toEqual(icons["reeflat-close"]);
 });

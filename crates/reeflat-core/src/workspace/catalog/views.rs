@@ -198,6 +198,7 @@ impl Host {
         self.api().invoke(ctx, op, Some(input))
     }
     pub fn close_view_client(&self, client: &str) {
+        self.archives.release_client(client);
         self.hub.lock().unwrap().release_client(client);
         self.wake.notify_all();
         let mut views = self.views.lock().unwrap();
@@ -565,13 +566,16 @@ impl Host {
                     array(&lease.declaration, "resources").contains(&v["path"]),
                     DENIED,
                 )?;
-                let bytes = lease.binding.package.files.get(name).ok_or(MISSING)?;
+                let package = &lease.binding.package;
+                let total = package.resource_size(name)?;
                 let offset = v
                     .get("offset")
                     .map_or(Some(0), Value::as_u64)
-                    .filter(|n| *n <= bytes.len() as u64)
-                    .ok_or(INVALID)? as usize;
-                let end = (offset + 65536).min(bytes.len());
+                    .filter(|n| *n <= total)
+                    .ok_or(INVALID)?;
+                let end = offset.saturating_add(65536).min(total);
+                let bytes = package.resource_range(name, offset, (end - offset) as usize)?;
+                require(lease.binding.current(), DENIED)?;
                 let mime = match name.rsplit('.').next() {
                     Some("svg") => "image/svg+xml",
                     Some("png") => "image/png",
@@ -580,7 +584,7 @@ impl Host {
                     _ => "application/octet-stream",
                 };
                 CallEffect::result(
-                    &json!({"mime":mime,"offset":offset,"totalBytes":bytes.len(),"nextOffset":(end<bytes.len()).then_some(end),"contentBase64":STANDARD.encode(&bytes[offset..end])}),
+                    &json!({"mime":mime,"offset":offset,"totalBytes":total,"nextOffset":(end<total).then_some(end),"contentBase64":STANDARD.encode(&bytes)}),
                 )
             }
             "platform.views.invoke" | "platform.views.interact" => {

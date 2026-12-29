@@ -133,6 +133,7 @@
     listJobs() { return call('jobs.list',null); },
     cancelJob(requestId, revision) { return call('jobs.cancel',{requestId,revision}); },
     forgetJob(requestId, revision) { return call('jobs.forget',{requestId,revision}); },
+    readPackageResource(key,offset=0,length=8192) { return call('package.resources.read',{key,offset,length}); },
     readConfiguration() { return call('config.read',null); },
     writeConfiguration(requestId, revision, values) { return call('config.write',{requestId,revision,values},false,true); },
     onConfigurationChanged(handler) { return subscribe(configurationListeners,handler); },

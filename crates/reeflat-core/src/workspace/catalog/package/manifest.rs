@@ -378,7 +378,7 @@ pub(super) fn admit(
         shape(
             m,
             "format key version name runtime entry maxInstances operations providedApis apiDependencies defaultViewKey views configuration intervals storage dependencies files",
-            "entitySources entitySourceIntents semanticIntents calendarSource notificationSources appearance appIcon url author readme preview environments description collections minAppVersion dataSchemaVersion syncDependencies searchSources requiredFeatures retiredFields recordIndexes recordSearch datasets",
+            "entitySources entitySourceIntents semanticIntents calendarSource notificationSources appearance appIcon url author readme preview environments description collections minAppVersion dataSchemaVersion syncDependencies searchSources requiredFeatures retiredFields recordIndexes recordSearch datasets resources",
         ),
         DECL,
     )?;
@@ -422,6 +422,38 @@ pub(super) fn admit(
         )?
     }
     let entry = string(m, "entry");
+    if let Some(resources) = m.get("resources") {
+        let records = resources.as_object().ok_or(DECL)?;
+        require(
+            m["runtime"] != "static" && (1..=128).contains(&records.len()),
+            DECL,
+        )?;
+        for (key, name) in records {
+            let path = name.as_str().ok_or(DECL)?;
+            require(
+                plugin_key(key)
+                    && path != entry
+                    && m["files"].get(path).is_some()
+                    && !matches!(
+                        path.rsplit('.')
+                            .next()
+                            .unwrap()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "js" | "cjs"
+                            | "mjs"
+                            | "wasm"
+                            | "exe"
+                            | "dll"
+                            | "so"
+                            | "dylib"
+                            | "html"
+                            | "htm"
+                    ),
+                DECL,
+            )?;
+        }
+    }
     match string(m, "runtime") {
         "ecmascript" => require(
             entry.ends_with(".js")
@@ -677,7 +709,7 @@ fn display(m: &Value, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
     let icons = a["icons"].as_object().ok_or(DECL)?;
     require(
         !resources.is_empty()
-            && resources.len() + display.len() == files.len()
+            && resources.len() + display.len() == m["files"].as_object().ok_or(DECL)?.len()
             && icons.len() <= 256,
         DECL,
     )?;
@@ -691,13 +723,12 @@ fn display(m: &Value, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
         require(!icons.is_empty(), DECL)?
     }
     for name in &resources {
-        let bytes = files.get(name).ok_or(DECL)?;
         require(
             !display.contains(name.as_str())
-                && bytes.len() <= 1 << 20
+                && m["files"].get(name).is_some()
                 && match name.rsplit('.').next() {
                     Some("css" | "woff2") => !a["entry"].is_null(),
-                    Some("svg") => safe_svg(bytes),
+                    Some("svg") => files.get(name).is_none_or(|bytes| safe_svg(bytes)),
                     Some("png" | "jpg" | "jpeg" | "webp") => true,
                     _ => false,
                 },

@@ -1,4 +1,5 @@
-import {host} from "nsh";
+import {signal} from "nsh";
+import {invoke as request} from "./workbench";
 import {icons} from "./icons";
 import {light} from "./kestrel";
 import {defaultTheme,type IconAsset,type Mode,type ThemePackage} from "./appearance";
@@ -12,7 +13,8 @@ interface ThemeRow {
  appearance?:{entry?:string;resources:string[];icons:Partial<Record<Icon,string>>};
 }
 async function invoke(operation:string,input:Record<string,unknown>){
- return JSON.parse(await host.call<string>("command",JSON.stringify({format:1,id:"appearance",operationId:operation,input})));
+ try{return {ok:true,result:await request(operation,input)};}
+ catch(error){return {ok:false,code:error instanceof Error?error.message:"unknown"};}
 }
 function availableStyle(source:string,mode:Mode,system:"light"|"dark"){
  if(source.length>262144)throw Error("appearance_budget");
@@ -61,39 +63,97 @@ function pictureMatches(mime:string, bytes:Uint8Array) {
   return /^(?:<\?xml[^>]*>\s*)?<svg\b/i.test(svg) && /(?:<\/svg>|\/>)$/i.test(svg)
     && !/<!|<script|foreignobject|javascript:|\bhref\s*=|\bon\w+\s*=|url\s*\(|@import/i.test(svg);
 }
+const rangeSize=192*1024;
+type Binding=Pick<ThemeRow,"context"|"key"|"installationId"|"revision">;
+type Part={mime:string;base64:string;totalBytes:number;sha256:string};
+function resourceReader(binding:Binding,current:()=>boolean,command:Command){
+ const {context,key,installationId,revision:installationRevision}=binding;
+ return async (path:string,offset:number,length:number)=>{
+  if(!current())throw Error("appearance_cancelled");
+  const reply=await command("platform.plugins.resources.read",{context,key,installationId,installationRevision,path,offset,length});
+  if(!current()||!reply.ok&&["forbidden","conflict","access_denied","revision_conflict"].includes(reply.code??""))throw Error("appearance_cancelled");
+  const part=reply.result as Part|undefined;
+  if(!reply.ok||!part||typeof part.mime!=="string"||typeof part.base64!=="string"||
+     !Number.isSafeInteger(part.totalBytes)||part.totalBytes<=offset||!/^[a-f0-9]{64}$/.test(part.sha256))throw Error("appearance_unavailable");
+  const count=Math.min(length,part.totalBytes-offset);
+  if(part.base64.length!==Math.ceil(count/3)*4||atob(part.base64).length!==count)throw Error("invalid_appearance");
+  return part;
+ };
+}
+type Read=ReturnType<typeof resourceReader>;
+async function readContent(read:Read,path:string,first:Part){
+ const parts=[first.base64];
+ for(let offset=first.base64?rangeSize:0;offset<first.totalBytes;offset+=rangeSize){
+  const part=await read(path,offset,rangeSize);
+  if(part.totalBytes!==first.totalBytes||part.sha256!==first.sha256||part.mime!==first.mime)throw Error("appearance_cancelled");
+  parts.push(part.base64);
+ }
+ return parts.join("");
+}
+function bytes(base64:string){
+ return Uint8Array.from(atob(base64),letter=>letter.charCodeAt(0));
+}
+async function image(read:Read,path:string,info:Part):Promise<IconAsset>{
+ if(info.totalBytes>(info.mime==="image/svg+xml"?4<<20:16<<20)||!/^image\/(png|jpeg|webp|svg\+xml)$/.test(info.mime))throw Error("invalid_appearance");
+ const encoded=await readContent(read,path,info);
+ if(!pictureMatches(info.mime,bytes(info.mime==="image/svg+xml"?encoded:encoded.slice(0,16))))throw Error("invalid_appearance");
+ return {url:"data:"+info.mime+";base64,"+encoded} as IconAsset;
+}
+export async function readAppIcon(binding:Binding,path:string,current:()=>boolean){
+ const read=resourceReader(binding,current,invoke);
+ const first=await read(path,0,rangeSize);
+ if(first.totalBytes>256*1024)throw Error("invalid_appearance");
+ return image(read,path,first);
+}
 export function installedTheme(row:ThemeRow,command:Command=invoke):ThemePackage{
- return {...row,revision:String(row.revision),issue:row.issue??row.syncError,async load(mode="system",system="light",current=()=>true){
+ return {...row,revision:String(row.revision),issue:row.issue??row.syncError,async load(mode="system",system="light",current=()=>true,revoke=()=>{}){
   const definition=row.appearance;
   if(!definition||definition.resources.length>256)throw Error("appearance_unavailable");
-  const assets:Partial<Record<Icon,IconAsset>>={};
-  let total=0;
-  async function resource(path:string){
-   if(!current())throw Error("appearance_cancelled");
-   if(!definition?.resources.includes(path))throw Error("appearance_unavailable");
-   const reply=await command("platform.plugins.resources.read",{context:row.context,key:row.key,
-      installationId:row.installationId,installationRevision:row.revision,path});
-   if(!current())throw Error("appearance_cancelled");
-   const result=reply.result as {mime:string;base64:string}|undefined;
-   if(!reply.ok&&["forbidden","conflict","access_denied","revision_conflict"].includes(reply.code??""))throw Error("appearance_cancelled");
-   if(!reply.ok||!result||typeof result.base64!=="string"||result.base64.length>5592408)throw Error("appearance_unavailable");
-   const bytes=Uint8Array.from(atob(result.base64),letter=>letter.charCodeAt(0));
-   total+=bytes.length;if(total>4*1024*1024)throw Error("appearance_budget");
-   return {...result,bytes};
-  }
+  const declared=new Set(definition.resources);
+  const read=resourceReader(row,current,command);
   let style:Partial<Record<Token,string>>|undefined;
   if(definition.entry){
-   const content=await resource(definition.entry);
-   if(content.mime!=="text/css")throw Error("invalid_appearance");
-   style=availableStyle(new TextDecoder("utf-8",{fatal:true}).decode(content.bytes),mode,system);
+   const path=definition.entry;
+   if(!declared.has(path))throw Error("appearance_unavailable");
+   const first=await read(path,0,rangeSize);
+   if(first.mime!=="text/css"||first.totalBytes>1<<20)throw Error("invalid_appearance");
+   style=availableStyle(new TextDecoder("utf-8",{fatal:true}).decode(bytes(await readContent(read,path,first))),mode,system);
+  }
+  const assets:Partial<Record<Icon,IconAsset>>={};
+  const shared=new Map<string,Promise<IconAsset>>();
+  const paths=new Map<string,()=>IconAsset|undefined>();
+  async function resolve(path:string){
+   const info=await read(path,0,0);
+   const identity=info.sha256+":"+info.mime+":"+info.totalBytes;
+   let pending=shared.get(identity);
+   if(!pending){
+    pending=image(read,path,info);
+    shared.set(identity,pending);
+   }
+   return pending;
+  }
+  function lookup(path:string){
+   const asset=signal<IconAsset|undefined>(undefined);
+   let requested=false;
+   return ()=>{
+    if(!current())return;
+    if(!requested){
+     requested=true;
+     void resolve(path).then(value=>{if(current())asset.set(value);}).catch(error=>{
+      if(current()&&error instanceof Error&&error.message==="appearance_cancelled")revoke();
+     });
+    }
+    return asset();
+   };
   }
   for(const [name,path] of Object.entries(definition.icons)){
-   if(!Object.hasOwn(icons,name)||typeof path!=="string")continue;
-   try{
-    const picture=await resource(path);
-    if(!pictureMatches(picture.mime,picture.bytes))continue;
-    assets[name as Icon]={url:"data:"+picture.mime+";base64,"+picture.base64} as IconAsset;
-   }catch(error){if(!current()||(error instanceof Error&&["appearance_budget","appearance_cancelled"].includes(error.message)))throw error;}
+   if(!Object.hasOwn(icons,name)||typeof path!=="string"||!declared.has(path))continue;
+   if(!paths.has(path))paths.set(path,lookup(path));
+   Object.defineProperty(assets,name,{enumerable:true,get:paths.get(path)!});
   }
+  const probe=paths.keys().next().value;
+  if(probe)try{await read(probe,0,0);}
+  catch(error){if(!current()||error instanceof Error&&error.message==="appearance_cancelled")throw error;}
   return {style,icons:assets};
  }};
 }

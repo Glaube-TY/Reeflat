@@ -50,7 +50,11 @@ fn service_contracts() -> Result<()> {
                 unpack(api.invoke(
                     &Context::default(),
                     "platform.plugins.inspect",
-                    Some(&raw(&json!({"packageBase64":STANDARD.encode(package)}))?)
+                    Some(&raw(&host.stage_extension(
+                        "",
+                        None,
+                        package.as_slice()
+                    )?)?)
                 )),
                 Err(CONFLICT)
             );
