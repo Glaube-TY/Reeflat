@@ -6,7 +6,7 @@ import {
 } from '@reeflat/plugin';
 import {validateTaskValues as values,previewNext,seriesModel} from './model.ts';
 import {taskQuery,taskCollections} from './collections.ts';
-import {integer,organizationDefaults,uuid} from './validation.ts';
+import {integer,organizationDefaults,uuid,nextTagSnapshot} from './validation.ts';
 import {registerOrganization,writableTask,taskSystem,taskDependencies,taskCommit} from './organization-service.js';
 import {registerContent} from './content.js';
 registerOrganization(registerTask,{query:taskQuery});
@@ -64,7 +64,7 @@ async function update(input) {
 async function changeDeleted(input, deleted) {
   await freshRequest(input.requestId);
   const current=await task(input.taskId,true);if(current.seriesId)rejectOperation('conflict');
-  if(deleted&&(await listRecords('task',{limit:1,filters:[{field:'parentId',op:'eq',value:input.taskId}]})).totalCount)rejectOperation('conflict');
+  if(deleted&&(await listRecords('task',{limit:1,orderBy:'parentId',filters:[{field:'parentId',op:'eq',value:input.taskId}]})).totalCount)rejectOperation('conflict');
   const checks=deleted?[]:await taskDependencies(input.taskId,current);const records=await taskCommit(input.requestId,[...checks,{operation:deleted?'delete':'restore',typeKey:'task',entityId:input.taskId,expectedRevision:input.expectedRevision,values:{}}],new Map([[current.taskId,current]]));return records.find(row=>row.taskId===input.taskId);
 }
 async function list(input) {
@@ -97,7 +97,7 @@ registerTask('calendar-items', async ({from,until,fromDay,untilDay,locale,cursor
     !/^\d{4}-\d{2}-\d{2}$/.test(fromDay) || !/^\d{4}-\d{2}-\d{2}$/.test(untilDay) ||
     fromDay>=untilDay || !['en','zh'].includes(locale)) rejectOperation('invalid_argument');
   const between = (field,first,last) => [{field,op:'gte',value:first},{field,op:'lt',value:last}];
-  const page = await listRecords('task', {limit:4, ...(cursor ? {cursor} : {}),
+  const page = await listRecords('task', {limit:4, window:true, ...(cursor ? {cursor} : {}),
     filters:[{field:'statusKey',op:'eq',value:'open'},{field:'someday',op:'eq',value:false}],
     anyFilters:[between('startAt',from,until),between('dueAt',from,until),between('planDay',fromDay,untilDay)]});
   const planned = translate(locale, "tasks.planned2");
@@ -196,9 +196,12 @@ async function searchTasks(input) {
   if(Object.keys(input).some(key=>!['query','limit','cursor','entityId','locale'].includes(key))||
     typeof query!=='string'||!query.trim()||query.length>256||!['en','zh'].includes(locale)||
     entityId!==undefined&&cursor!==undefined)rejectOperation('invalid_argument');
-  const request=taskQuery({collection:'all',query,limit:Math.min(integer(limit,1,20),5),cursor});
-  if(entityId!==undefined)request.filters.push({field:'taskId',op:'eq',value:uuid(entityId)});
-  const {items,nextCursor}=await listRecords('task',request);
+  const request=taskQuery({collection:'all',query,window:true,limit:Math.min(integer(limit,1,20),5),cursor});
+  const one=entityId===undefined?null:await getRecord('task',uuid(entityId));
+  const fold=value=>value.replace(/[A-Z]/g,letter=>letter.toLowerCase());
+  const {items,nextCursor}=entityId===undefined?await listRecords('task',request):{
+    items:one&&fold(one.title).includes(fold(query.trim()))?[one]:[],nextCursor:null
+  };
   return {items:items.map(record=>{
     const {taskId,title,revision,completedAt,dueAt,planDay,startAt,createdAt}=record;
     const [date,label]=completedAt?[completedAt]:dueAt?[dueAt,'tasks.due2']:
@@ -337,7 +340,7 @@ async function advanceSeries(input) {
     {operation: 'update', typeKey: 'task', entityId: current.taskId,
       expectedRevision: input.expectedRevision, values: {statusKey: input.statusKey,completedAt:input.statusKey==='completed'?new Date(Math.floor(Date.now()/1000)*1000).toISOString():null}},
     {operation: 'create', typeKey: 'task', entityId: input.nextTaskId, expectedRevision: 0,
-      values: {...taskSystem({...taskValues(current),statusKey:'open',planDay:null,deferUntil:null}), title: series.title, priorityKey: series.priorityKey,
+      values: {...taskSystem({...taskValues(current),tagIds:nextTagSnapshot(current.tagIds),statusKey:'open',planDay:null,deferUntil:null}), title: series.title, priorityKey: series.priorityKey,
         statusKey: 'open', seriesId: series.seriesId,
         recurrencePhaseId: next.seriesValues?.activeRecurrencePhaseId ?? series.activeRecurrencePhaseId,
         occurrenceKey: next.occurrenceKey, startAt: next.startAt, dueAt: next.dueAt}},

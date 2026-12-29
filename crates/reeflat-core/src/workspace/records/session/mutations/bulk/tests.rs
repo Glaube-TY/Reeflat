@@ -21,6 +21,48 @@ fn page(session: &Session<'_>) -> Result<Value> {
     session.execute("data.list", br#"{"typeKey":"items","limit":64}"#)
 }
 #[test]
+fn import_terminal_receipts_do_not_charge_active_slots() -> Result<()> {
+    let (_dir, _secrets, root) = create()?;
+    let session = root.record_session("importer", &id()?, true, true, &Writer)?;
+    let chunk = r#"[{"title":"已完成"}]"#;
+    let mut archived = Vec::new();
+    for index in 0..34 {
+        let key = id()?;
+        begin(&session, &key, chunk, "")?;
+        let receipt = if index % 2 == 0 {
+            run(
+                &session,
+                "advance",
+                json!({"jobId":key,"offset":0,"chunk":chunk,"nextHash":""}),
+            )?
+        } else {
+            run(&session, "cancel", json!({"jobId":key}))?
+        };
+        assert_eq!(
+            receipt["state"],
+            if index % 2 == 0 {
+                "completed"
+            } else {
+                "cancelled"
+            }
+        );
+        archived.push((key, receipt));
+    }
+    for _ in 0..16 {
+        begin(&session, &id()?, chunk, "")?;
+    }
+    assert_eq!(begin(&session, &id()?, chunk, ""), Err(LIMIT));
+    for (key, receipt) in archived {
+        assert_eq!(begin(&session, &key, chunk, "")?, receipt);
+        assert_eq!(run(&session, "status", json!({"jobId":key}))?, receipt);
+        run(&session, "clear", json!({"jobId":key}))?;
+        assert_eq!(run(&session, "status", json!({"jobId":key})), Err(MISS));
+    }
+    assert_eq!(page(&session)?["totalCount"], 17);
+    println!("IMPORT completed=17 cancelled=17 active=16 readback=34 duplicates=0");
+    Ok(())
+}
+#[test]
 fn resume_batch_boundaries() -> Result<()> {
     for fault in ["prepared", "intent", "committed", "projected", "advanced"] {
         let (dir, secrets, root) = create()?;

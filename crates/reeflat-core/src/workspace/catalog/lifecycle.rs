@@ -398,12 +398,6 @@ impl Host {
             CONFLICT,
         )?;
         if source == "user" {
-            if installed && old.is_none_or(|v| v["installed"] != true) {
-                require(
-                    self.registry.lock().unwrap().len() < 128,
-                    Error("installation_limit"),
-                )?;
-            }
             if let Some(previous) = old
                 && previous["digest"] != p.digest
             {
@@ -982,7 +976,7 @@ impl Host {
     }
     fn list(&self, v: &Value) -> Result<Value> {
         require(
-            shape(v, "", "kind limit cursor")
+            shape(v, "", "kind limit cursor key around surfaces query locale")
                 && matches!(string(v, "kind"), "" | "theme" | "plugin"),
             INVALID,
         )?;
@@ -993,31 +987,10 @@ impl Host {
         };
         let limit = v["limit"].as_u64().unwrap_or(16) as usize;
         require((1..=16).contains(&limit), INVALID)?;
-        let records = self.registry.lock().unwrap().clone();
-        let registry = digest(encode(&records)?);
-        let offset = if let Some(cursor) = v["cursor"].as_str() {
-            let cursor: Value = serde_json::from_slice(
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(cursor)
-                    .map_err(|_| INVALID)?,
-            )
-            .map_err(|_| INVALID)?;
-            require(
-                cursor["context"] == self.context
-                    && cursor["kind"] == kind
-                    && cursor["registry"] == registry,
-                CONFLICT,
-            )?;
-            cursor["offset"].as_u64().ok_or(INVALID)? as usize
-        } else {
-            0
-        };
-        let mut items = vec![];
-        for (k, r) in records {
+        let mut page = self.registry_page(v, kind, limit)?;
+        let mut items = Vec::with_capacity(page.rows.len());
+        for (k, r) in std::mem::take(&mut page.rows) {
             let m = &r["descriptor"];
-            if (kind == "theme") != (m["runtime"] == "static") {
-                continue;
-            }
             let active = self.binding(&k).is_ok();
             let bundled = r["source"] == "bundled";
             let available = active || self.can_resume_builtin(&k, &r);
@@ -1068,18 +1041,8 @@ impl Host {
             }
             items.push(item)
         }
-        require(offset == 0 || offset < items.len(), INVALID)?;
-        let end = items.len().min(offset + limit);
-        let next = if end < items.len() {
-            json!(
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(encode(
-                    &json!({"context":self.context,"kind":kind,"registry":registry,"offset":end})
-                )?)
-            )
-        } else {
-            Value::Null
-        };
-        Ok(json!({"items":items[offset..end],"nextCursor":next}))
+        self.registry_current(&page)?;
+        Ok(json!({"items":items,"nextCursor":page.next,"previousCursor":page.previous}))
     }
 
     fn apply_package(
@@ -1354,7 +1317,19 @@ impl Host {
                 (true, false) => "context key installationId installationRevision",
                 _ => "requestId revision values",
             };
-            require(shape(v, required, ""), INVALID)?
+            let optional = if write {
+                "patch"
+            } else if op == "platform.extensions.usage" {
+                ""
+            } else {
+                "limit after before revision"
+            };
+            require(shape(v, required, optional), INVALID)?
+        } else {
+            require(
+                v.is_null() || shape(v, "limit", "after before revision"),
+                INVALID,
+            )?;
         }
         let b = if managed {
             let b = self.binding(string(v, "key"))?;
@@ -1378,58 +1353,182 @@ impl Host {
         let fields = array(&b.package.manifest, "configuration");
         require(!fields.is_empty(), DENIED)?;
         let key = format!("plugin-configuration:{}", b.installation);
-        let old = self.setting(&key)?;
-        let mut snapshot = old
-            .clone()
+        let scope = format!("device:{}", self.device);
+        let values_scope = format!("configuration-values:{}", b.installation);
+        require(b.current(), DENIED)?;
+        let mut stores = self.root.inner.lock().unwrap();
+        stores.check()?;
+        let db = stores.db[0].unchecked_transaction()?;
+        require(b.active.load(Ordering::Acquire) && db.prepare_cached(
+            "SELECT 1 FROM app_settings WHERE scope=? AND setting_key=?
+             AND json_extract(value_json,'$.installationId')=? AND json_extract(value_json,'$.revision')=?
+             AND json_extract(value_json,'$.installed')=1 AND json_extract(value_json,'$.enabled')=1"
+        )?.exists(params![scope,format!("plugin-installation:{}",b.key()),b.installation,b.revision])?,DENIED)?;
+        let saved: Option<String> = db
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE scope=? AND setting_key=?",
+                params![scope, key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let head = saved
+            .map(|raw| wire::decode_value(raw.as_bytes()).map_err(|_| BAD))
+            .transpose()?
             .unwrap_or_else(|| json!({"revision":0,"requestId":null,"values":{}}));
-        let values = snapshot["values"].as_object_mut().ok_or(INVALID)?;
-        for field in fields {
-            values
-                .entry(string(field, "key"))
-                .or_insert_with(|| field["initial"].clone());
-        }
-        if let Some(map) = snapshot.as_object_mut() {
-            for k in ["format", "owner", "installationId"] {
-                map.remove(k);
-            }
-        }
+        let revision = head["revision"].as_i64().ok_or(BAD)?;
         if !write {
-            if !managed {
-                require(v.is_null(), INVALID)?;
+            require(v.get("revision").is_none_or(|r| r == revision), CONFLICT)?;
+            let paged = v.get("limit").is_some();
+            let after = v.get("after");
+            let before = v.get("before");
+            require(
+                (after.is_none() && before.is_none())
+                    || (paged
+                        && v.get("revision").is_some()
+                        && (after.is_some() != before.is_some())),
+                INVALID,
+            )?;
+            let mut first = 0;
+            let mut end = fields.len();
+            if paged {
+                let limit = v["limit"]
+                    .as_u64()
+                    .filter(|n| (1..=32).contains(n))
+                    .ok_or(INVALID)? as usize;
+                if let Some(anchor) = before {
+                    end = b
+                        .package
+                        .configuration_position(anchor.as_str().ok_or(INVALID)?)?;
+                    first = end.saturating_sub(limit);
+                } else {
+                    if let Some(anchor) = after {
+                        first = b
+                            .package
+                            .configuration_position(anchor.as_str().ok_or(INVALID)?)?
+                            + 1;
+                    }
+                    end = fields.len().min(first + limit);
+                }
+                require(first < end, CONFLICT)?;
+            }
+            let mut values = json!({});
+            let mut entries = Vec::new();
+            let mut bytes = 256;
+            let mut lookup = db.prepare_cached(
+                "SELECT value_json FROM app_settings WHERE scope=? AND setting_key=?",
+            )?;
+            let previous = before.is_some();
+            for i in 0..(end - first) {
+                let field = &fields[if previous { end - 1 - i } else { first + i }];
+                let name = string(field, "key");
+                let raw: Option<String> = lookup
+                    .query_row(params![values_scope, name], |row| row.get(0))
+                    .optional()?;
+                let value = if let Some(raw) = raw {
+                    wire::decode_value(raw.as_bytes()).map_err(|_| BAD)?["value"].take()
+                } else {
+                    head["values"]
+                        .get(name)
+                        .unwrap_or(&field["initial"])
+                        .clone()
+                };
+                require(config_valid(field, &value), INVALID)?;
+                if managed || paged {
+                    let mut descriptor = field.clone();
+                    descriptor.as_object_mut().ok_or(BAD)?.remove("initial");
+                    if paged {
+                        bytes +=
+                            encode(&descriptor)?.len() + encode(&value)?.len() + name.len() + 8;
+                        if bytes > 15360 {
+                            require(!entries.is_empty(), LARGE)?;
+                            break;
+                        }
+                    }
+                    entries.push(descriptor);
+                }
+                values[name] = value;
+            }
+            let snapshot =
+                json!({"values":values,"revision":revision,"requestId":head["requestId"]});
+            if !managed && !paged {
                 return Ok(snapshot);
             }
-            let mut entries = fields.to_vec();
-            for f in &mut entries {
-                f.as_object_mut().unwrap().remove("initial");
+            if previous {
+                entries.reverse();
+                first = end - entries.len();
+            } else {
+                end = first + entries.len();
             }
-            return Ok(json!({"fields":entries,"snapshot":snapshot}));
+            let mut result = json!({"fields":entries,"snapshot":snapshot});
+            if paged {
+                result["hasPrevious"] = json!(first > 0);
+                result["hasNext"] = json!(end < fields.len());
+                require(encode(&result)?.len() <= 15360, LARGE)?;
+            }
+            return Ok(result);
         }
+        let changed = v["values"].as_object().ok_or(INVALID)?;
+        let patch = v["patch"] == true;
         require(
             is_id(string(v, "requestId"))
-                && v["values"]
-                    .as_object()
-                    .is_some_and(|a| a.len() == fields.len())
-                && fields
-                    .iter()
-                    .all(|f| config_valid(f, &v["values"][string(f, "key")])),
+                && v.get("patch").is_none_or(Value::is_boolean)
+                && v["revision"]
+                    .as_i64()
+                    .is_some_and(|n| (0..wire::SAFE).contains(&n))
+                && if patch {
+                    (1..=32).contains(&changed.len())
+                } else {
+                    changed.len() == fields.len()
+                },
             INVALID,
         )?;
-        if v["requestId"] == snapshot["requestId"] {
-            require(
-                snapshot["values"] == v["values"]
-                    && number(&snapshot, "revision") == number(v, "revision") + 1,
-                CONFLICT,
-            )?;
+        for (name, value) in changed {
+            let index = b.package.configuration_position(name)?;
+            require(config_valid(&fields[index], value), INVALID)?;
+        }
+        let proof = digest(canonical(&json!([patch, v["revision"], v["values"]]))?);
+        let next = number(v, "revision") + 1;
+        let snapshot = json!({"revision":next,"requestId":v["requestId"],"values":v["values"]});
+        if patch {
+            require(encode(&snapshot)?.len() <= 15360, LARGE)?;
+        }
+        if v["requestId"] == head["requestId"] {
+            require(head["proof"] == proof && next == revision, CONFLICT)?;
             return Ok(snapshot);
         }
-        require(v["revision"] == snapshot["revision"], CONFLICT)?;
-        snapshot = json!({"revision":number(v,"revision")+1,"requestId":v["requestId"],"values":v["values"]});
-        let mut stored = snapshot.clone();
-        stored["format"] = json!(1);
-        stored["owner"] = json!(b.key());
-        stored["installationId"] = json!(b.installation);
-        require(canonical(&stored)?.len() <= 16384, LARGE)?;
-        self.save(&key, old.as_ref(), &stored)?;
+        require(v["revision"] == revision, CONFLICT)?;
+        {
+            let mut save =
+                db.prepare_cached("INSERT OR REPLACE INTO app_settings VALUES(?,?,?,?)")?;
+            let time = now();
+            if let Some(initial) = head["values"].as_object() {
+                for (name, value) in initial {
+                    if !changed.contains_key(name) && b.package.configuration_position(name).is_ok()
+                    {
+                        save.execute(params![
+                            values_scope,
+                            name,
+                            canonical(&json!({"value":value}))?,
+                            time
+                        ])?;
+                    }
+                }
+            }
+            for (name, value) in changed {
+                save.execute(params![
+                    values_scope,
+                    name,
+                    canonical(&json!({"value":value}))?,
+                    time
+                ])?;
+            }
+            let stored = json!({"format":1,"owner":b.key(),"installationId":b.installation,"revision":next,"requestId":v["requestId"],"proof":proof});
+            save.execute(params![scope, key, canonical(&stored)?, time])?;
+        }
+        require(b.active.load(Ordering::Acquire), DENIED)?;
+        db.commit().map_err(|_| UNKNOWN)?;
+        stores.changed();
+        drop(stores);
         require(b.current(), UNKNOWN)?;
         Ok(snapshot)
     }

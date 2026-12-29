@@ -20,8 +20,13 @@ async function workbench(panels:Member[]=[],mobile=false){
   command:(packet:unknown)=>{
    const {operationId:operation,input,id}=JSON.parse(String(packet));
    let result:unknown={items:[],totalCount:0,nextCursor:null,unreadCount:0};
-   if(operation==="platform.workspaces.read")result={context:"context",state:"state",activeWorkspaceId,selectionState:"s"+selections.length,
-    workspaces:[{id:"one",name:"甲"},{id:"two",name:"乙"}],preferences:{revision:1,workspaceSidebarVisible:true,panelHeadersVisible:true},panels};
+   if(operation==="platform.workspaces.read"){
+    const remote=input.moduleKey&&panels.find(row=>row.moduleKey===input.moduleKey&&row.viewKey===input.viewKey);
+    const panelWorkspace=input.workspaceId??remote?.workspaceId??activeWorkspaceId;
+    result={context:"context",state:"state",activeWorkspaceId,selectionState:"s"+selections.length,panelWorkspace,
+     workspaces:[{id:panelWorkspace,name:panelWorkspace==="one"?"甲":"乙"}],preferences:{revision:1,workspaceSidebarVisible:true,panelHeadersVisible:true},
+     panels:panels.filter(row=>row.workspaceId===panelWorkspace)};
+   }
    if(operation==="platform.workspaces.select"){
     activeWorkspaceId=input.workspaceId;selections.push(activeWorkspaceId);
     result={activeWorkspaceId,selectionState:"s"+selections.length,workbenchState:"state"};

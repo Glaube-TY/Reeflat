@@ -41,35 +41,37 @@ impl Host {
         }
         match op {
             "platform.workspaces.read" => {
-                require(shape(&v, "", ""), INVALID)?;
-                let mut result = root.read_workbench()?;
+                require(
+                    shape(
+                        &v,
+                        "",
+                        "limit cursor orphanCursor restore workspaceId moduleKey viewKey",
+                    ) && v.get("restore").is_none_or(|v| v.is_boolean())
+                        && v["workspaceId"].as_str().is_none_or(is_id)
+                        && v.get("moduleKey").is_some() == v.get("viewKey").is_some()
+                        && (v.get("cursor").is_none()
+                            || v.get("workspaceId").is_none() && v.get("moduleKey").is_none()),
+                    INVALID,
+                )?;
                 let selection = root.workspace_selection(selection_device, None)?;
+                v["reader"] = json!(digest(format!("{}:{selection_device}", self.context)));
+                let mut result =
+                    root.workbench_page(&v, string(&selection, "activeWorkspaceId"))?;
                 require(result["state"] == selection["workbenchState"], CONFLICT)?;
                 result["context"] = json!(self.context);
                 result["selectionState"] = selection["selectionState"].clone();
-                result["activeWorkspaceId"] = if array(&result, "workspaces")
-                    .iter()
-                    .any(|w| w["id"] == selection["activeWorkspaceId"])
-                {
-                    selection["activeWorkspaceId"].clone()
-                } else {
-                    Value::Null
-                };
                 Ok(result)
             }
             "platform.workspaces.panels" => {
                 let key = string(&v, "pluginKey");
                 let operation = string(&v, "operation");
                 require(
-                    shape(&v, "pluginKey operation", "offset")
+                    shape(&v, "pluginKey operation", "cursor")
                         && plugin_key(key)
                         && plugin_key(operation),
                     INVALID,
                 )?;
-                let offset = v
-                    .get("offset")
-                    .map_or(Some(0), Value::as_u64)
-                    .ok_or(INVALID)? as usize;
+
                 let binding = self.binding(key).map_err(|_| DENIED)?;
                 require(self.external(ctx, &binding, operation), DENIED)?;
                 let descriptor = self
@@ -84,15 +86,45 @@ impl Host {
                     .ok_or(UNAVAILABLE)?;
                 let schema = argument(descriptor.input_schema.ok_or(INVALID)?.get().as_bytes())?;
                 require(schema["properties"].get("panel").is_some(), INVALID)?;
-                let snapshot = root.read_workbench()?;
-                let mut items=array(&snapshot,"panels").iter().filter(|p|p["moduleKey"]==key && array(&binding.package.manifest,"views").iter().any(|d|d["key"]==p["viewKey"])).skip(offset).take(21).map(|p|json!({"workspaceId":p["workspaceId"],"panelId":p["panelId"],"viewKey":p["viewKey"]})).collect::<Vec<_>>();
-                let next = (items.len() > 20).then(|| offset + 20);
-                items.truncate(20);
+                let (items, next) = {
+                    let stores = root.inner.lock().unwrap();
+                    stores.check()?;
+                    let tx = stores.db[1].unchecked_transaction()?;
+                    preferences::panel_directory(&tx)?;
+                    let scope = json!([
+                        "panel-references",
+                        self.context,
+                        key,
+                        operation,
+                        binding.installation,
+                        binding.revision,
+                        workbench_state(&stores.g, &tx)?
+                    ]);
+                    let start = root
+                        .page_seek(&scope, &v["cursor"])?
+                        .map(|(last, _)| last)
+                        .unwrap_or_default();
+                    let views = encode(
+                        &array(&binding.package.manifest, "views")
+                            .iter()
+                            .map(|view| string(view, "key"))
+                            .collect::<Vec<_>>(),
+                    )?;
+                    let mut q=tx.prepare_cached("SELECT workspace,panel,view FROM panel_directory WHERE module=? AND detached=0 AND panel>? AND view IN (SELECT value FROM json_each(CAST(? AS TEXT))) ORDER BY panel LIMIT 21")?;
+                    let mut items=q.query_map(params![key,start,views],|r|Ok(json!({"workspaceId":r.get::<_,String>(0)?,"panelId":r.get::<_,String>(1)?,"viewKey":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    let next = if items.len() == 21 {
+                        items.pop();
+                        root.page_ticket(&scope, string(&items[19], "panelId"), false)?
+                    } else {
+                        Value::Null
+                    };
+                    (items, next)
+                };
                 require(
                     binding.current() && self.external(ctx, &binding, operation),
                     DENIED,
                 )?;
-                Ok(json!({"items":items,"nextOffset":next}))
+                Ok(json!({"items":items,"nextCursor":next}))
             }
             "platform.workspaces.select" => {
                 require(shape(&v, "context selectionState workspaceId", ""), INVALID)?;
@@ -289,10 +321,9 @@ fn check_layout_states(
 ) -> Result<()> {
     let states = observed.as_object().ok_or(INVALID)?;
     require(
-        states.len() <= 2048
-            && states
-                .iter()
-                .all(|(panel, state)| is_id(panel) && state.as_str().is_some_and(valid_digest)),
+        states
+            .iter()
+            .all(|(panel, state)| is_id(panel) && state.as_str().is_some_and(valid_digest)),
         INVALID,
     )?;
     let mut query = stores.db[1].prepare(&format!("SELECT p.panel_id{PANEL_SCOPE}"))?;
@@ -470,26 +501,7 @@ impl Host {
         if matches!(action, "createPanel" | "movePanel" | "reparent") {
             require(input["state"] == workbench_state(g, db)?, CONFLICT)?;
         }
-        if matches!(action, "create" | "recover") {
-            require(
-                db.query_row(
-                    "SELECT count(*) FROM workspaces WHERE deleted_at IS NULL",
-                    [],
-                    |r| r.get::<_, usize>(0),
-                )? < 128,
-                LARGE,
-            )?;
-        }
-        if matches!(action, "createPanel" | "reparent" | "recover") {
-            let restoring = (action == "recover").then_some(workspace);
-            let members = db.query_row(
-                "SELECT count(*) FROM workspace_panels p JOIN workspaces w USING(workspace_id)
-                 WHERE p.deleted_at IS NULL AND (w.deleted_at IS NULL OR w.workspace_id=?)",
-                [restoring],
-                |row| row.get::<_, usize>(0),
-            )?;
-            require(members + usize::from(restoring.is_none()) <= 2048, LARGE)?;
-        }
+
         match action {
             "create" => {
                 reserve(db, workspace, "workspace")?;

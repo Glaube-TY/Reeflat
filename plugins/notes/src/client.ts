@@ -16,7 +16,7 @@ export function titleErrorText(reason:NoteNameError,zh:boolean):string {
 }
 
 export interface NoteRow {fileId:string;revision:number;title:string;parentId:string|null;icon:string|null;tags:string[];updated:string;path?:string;conflicted?:boolean}
-export interface NoteListPage {items:NoteRow[];nextCursor:string|null}
+export interface NoteListPage {items:NoteRow[];nextCursor:string|null;previousCursor?:string|null}
 export interface NotePage extends NoteListPage {totalCount:number}
 export type NoteCollection={kind:'all'}|{kind:'tag';tag:string}|{kind:'search'|'link-targets';query:string}|{kind:'path'|'backlinks'|'outgoing';fileId:string};
 export interface SearchRow extends NoteRow {matched?:boolean}
@@ -50,13 +50,13 @@ const invalid=():never=>{throw new OperationError('capability_unavailable');};
 export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authoritative'='local',runtime?:AssetRuntime) {
  const allocateId=runtime?.allocateId??newReeflatId;
  const call=<T>(operation:string,input:unknown):Promise<T>=>{if(new TextEncoder().encode(JSON.stringify(input)).length>12000)return Promise.reject(new OperationError('body_too_large'));return invoke(operation,input) as Promise<T>;};
- async function children(parentId:string|null,cursor?:string,onPreview?:(items:readonly NoteRow[])=>void,signal?:AbortSignal):Promise<NotePage> {
+ async function children(parentId:string|null,cursor?:string,onPreview?:(items:readonly NoteRow[])=>void,signal?:AbortSignal,around?:string):Promise<NotePage> {
   const preview:NoteRow[]=[],seen=new Set<string>();
   let continuation:string|undefined,completed=-1;
   for(;;){
    signal?.throwIfAborted();
    const page=await call<NotePage&{loading?:{cursor:string;completed:number};preview?:NoteRow[]}>('list-children',{
-    parentId,limit:5,...(cursor?{cursor}:{}),...(continuation?{continuation}:{}),...(onPreview?{previewOffset:preview.length}:{}),
+    parentId,limit:5,...(around?{around}:{}),...(cursor?{cursor}:{}),...(continuation?{continuation}:{}),...(onPreview?{previewOffset:preview.length}:{}),
    });
    signal?.throwIfAborted();
    if(!Array.isArray(page.items)||page.items.length>5||page.items.some(row=>!validRow(row)||row.parentId!==parentId))invalid();
@@ -202,12 +202,12 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
  }
  async function prepareLayout(operation='prepare-layout',input:Record<string,unknown>={}) {
   let continuation:string|undefined,completed=-1;
-  for(let step=0;step<=24000;step++){
+  for(;;){
    const result=await call<{status?:string;fileId?:string;revision?:number;currentRevision?:number;loading?:{cursor:string;completed:number}}>(operation,{...input,...(continuation?{continuation}:{})});
    if(!result.loading){if(result.status!=='ready'&&result.status!=='conflicted')invalid();return result;}
-   if(typeof result.loading.cursor!=='string'||!Number.isSafeInteger(result.loading.completed)||result.loading.completed<=completed||result.loading.completed>30000)invalid();
+   if(!result.loading.cursor||typeof result.loading.cursor!=='string'||result.loading.cursor===continuation||!Number.isSafeInteger(result.loading.completed)||result.loading.completed<=completed)invalid();
    continuation=result.loading.cursor;completed=result.loading.completed;
-  }return invalid();
+  }
  }
  async function checkTitle(fileId:string,title:string,parentId:string|null){
   const result=await preparedCall<{error:NoteNameError|null}>('check-title',{fileId,title,parentId});
@@ -275,7 +275,7 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   const note=mergeNote(selected.value.note,candidate.note,canonical.note);if(!note)throw new NoteMergeError();return {...canonical,note};
  }
  async function create(input:CreateNoteInput){
-  try{const value=await call<FileWriteOutcome&{source:string;published:boolean}>('create',input);receipt(value,input.noteId,input.requestId,0);if(typeof value.source!=='string'||typeof value.published!=='boolean')throw new OperationError('plugin_outcome_unknown');return value;}
+  try{const value=await preparedCall<FileWriteOutcome&{source:string;published:boolean}>('create',input);receipt(value,input.noteId,input.requestId,0);if(typeof value.source!=='string'||typeof value.published!=='boolean')throw new OperationError('plugin_outcome_unknown');return value;}
   catch(cause){if(cause instanceof WriteAttemptError)throw cause;throw new WriteAttemptError(cause instanceof OperationError&&cause.code==='plugin_index_not_ready'?'not-submitted':isKnownRejection(cause)?'rejected':'unknown',cause);}
  }
  async function importDocument(staged:StagedDocument){
@@ -345,20 +345,20 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
   return await complete(result);
   }catch(cause){if(cause instanceof NoteTitleError||cause instanceof WriteAttemptError)throw cause;throw new WriteAttemptError(!submitted?'not-submitted':isKnownRejection(cause)?'rejected':'unknown',cause);}
  }
- async function workspace<T>(input:NoteCollection|{kind:'tags';query:string},valid:(item:T)=>boolean,cursor?:string,onProgress?:(count:number)=>void,signal?:AbortSignal):Promise<{items:T[];totalCount:number;nextCursor:string|null}>{
+ async function workspace<T>(input:NoteCollection|{kind:'tags';query:string},valid:(item:T)=>boolean,cursor?:string,onProgress?:(count:number)=>void,signal?:AbortSignal,around?:string):Promise<{items:T[];totalCount:number|null;nextCursor:string|null;previousCursor?:string|null}>{
   let continuation:string|undefined,completed=-1;
   for(;;){
    signal?.throwIfAborted();
-   const page=await call<{items:T[];totalCount:number;nextCursor:string|null;loading?:{cursor:string;completed:number}}>('workspace',{...input,...(cursor?{cursor}:{}),...(continuation?{continuation}:{})});
+   const page=await call<{items:T[];totalCount:number|null;nextCursor:string|null;loading?:{cursor:string;completed:number}}>('workspace',{...input,...(around?{around}:{}),...(cursor?{cursor}:{}),...(continuation?{continuation}:{})});
    signal?.throwIfAborted();
    if(!Array.isArray(page.items)||page.items.length>5)invalid();
-   if(!page.loading){if(!Number.isSafeInteger(page.totalCount)||page.totalCount<0||page.nextCursor!==null&&(typeof page.nextCursor!=='string'||page.nextCursor.length>4096||page.nextCursor===cursor)||page.items.some(row=>!valid(row)))invalid();return page;}
+   if(!page.loading){if((page.totalCount===null?!["tags","search"].includes(input.kind):!Number.isSafeInteger(page.totalCount)||page.totalCount<0)||page.nextCursor!==null&&(typeof page.nextCursor!=='string'||page.nextCursor.length>4096||page.nextCursor===cursor)||page.items.some(row=>!valid(row)))invalid();return page;}
    if(page.items.length||page.nextCursor!==null||page.totalCount!==null||typeof page.loading.cursor!=='string'||page.loading.cursor.length>4096||page.loading.cursor===continuation||!Number.isSafeInteger(page.loading.completed)||page.loading.completed<=completed)invalid();
    continuation=page.loading.cursor;completed=page.loading.completed;onProgress?.(completed);
   }
  }
- const collection=(input:NoteCollection,cursor?:string,onProgress?:(count:number)=>void,signal?:AbortSignal)=>workspace<SearchRow>(input,row=>validRow(row)&&(input.kind!=='search'||typeof row.matched==='boolean')&&(input.kind!=='link-targets'||typeof row.path==='string'),cursor,onProgress,signal);
- const tags=(query:string,cursor?:string,onProgress?:(count:number)=>void,signal?:AbortSignal)=>workspace<NoteTag>({kind:'tags',query},row=>!!row&&typeof row.name==='string'&&Number.isSafeInteger(row.count)&&row.count>0,cursor,onProgress,signal);
+ const collection=(input:NoteCollection,cursor?:string,onProgress?:(count:number)=>void,signal?:AbortSignal,around?:string)=>workspace<SearchRow>(input,row=>validRow(row)&&(input.kind!=='search'||typeof row.matched==='boolean')&&(input.kind!=='link-targets'||typeof row.path==='string'),cursor,onProgress,signal,around);
+ const tags=(query:string,cursor?:string,onProgress?:(count:number)=>void,signal?:AbortSignal,around?:string)=>workspace<NoteTag>({kind:'tags',query},row=>!!row&&typeof row.name==='string'&&Number.isSafeInteger(row.count)&&row.count>0,cursor,onProgress,signal,around);
  async function readSettings():Promise<NotesSettingsSnapshot>{const value=await call<unknown>('settings-read',{});if(!validSettings(value))return invalid();return value;}
  async function writeSettings(requestId:string,revision:number,values:NotesSettings):Promise<NotesSettingsSnapshot>{
   const value=await call<unknown>('settings-write',{requestId,revision,values});

@@ -40,7 +40,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  const rows=computed(()=>current().workspaces);
  const displayed=signal<string|null>(null),entering=signal(""),requested=signal("");
  const queue=navigationQueue();
- type Place={id:string;used:number;actions?:BoardActions;settled?:boolean};
+ type Place={id:string;used:number;snapshot:Workbench;actions?:BoardActions;settled?:boolean};
  const seats=Array.from({length:8},()=>signal<Place|undefined>(undefined));
  let clock=0,alive=true,selecting=0,selectionIntent=0;
  const places=()=>seats.flatMap(seat=>seat()?[seat()!]:[]);
@@ -48,15 +48,15 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  const front=()=>find(displayed())?.actions;
  const background=()=>places().filter(place=>place.id!==displayed()&&place.id!==entering()).sort((a,b)=>a.used-b.used);
  const releaseBackground=()=>background().some(place=>place.actions?.releaseOne());
- function prepare(id:string){
+ function prepare(id:string,snapshot=current()){
   const existing=find(id);
-  if(existing)return existing;
+  if(existing){existing.snapshot=snapshot;return existing;}
   if(places().length===seats.length){
    const oldest=background().find(place=>place.actions?.canSwitch()&&!place.actions.protected());
    if(!oldest)return;
    seats.find(seat=>seat()===oldest)!.set(undefined);
   }
-  const place:Place={id,used:++clock};
+  const place:Place={id,snapshot,used:++clock};
   seats.find(seat=>!seat())!.set(place);
   return place;
  }
@@ -90,8 +90,8 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
    displayed.set(place.id);entering.set("");requested.set("");
   });
  }
- function preview(id:string){
-  const place=prepare(id);
+ function preview(id:string,snapshot=current()){
+  const place=prepare(id,snapshot);
   if(place)entering.set(displayed()===id?"":id);
   return place;
  }
@@ -107,21 +107,24 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   const context=current().context,access=authorization();
   const immediate=()=>{
    requested.set(workspaceId);
-   if(validTarget(current(),workspaceId)&&!editing()&&!layers.top()&&front()?.canSwitch())preview(workspaceId);
+   if((!current().panelWorkspace||current().panelWorkspace===workspaceId)&&validTarget(current(),workspaceId)&&!editing()&&!layers.top()&&front()?.canSwitch())preview(workspaceId);
   };
   return queue.schedule(pure,async latest=>{
    selecting++;
    try{
-    const valid=()=>alive&&latest()&&authorization()===access&&current().context===context&&validTarget(current(),workspaceId)&&
+    const cached=find(workspaceId)?.snapshot;
+    const destination=!current().panelWorkspace||current().panelWorkspace===workspaceId?current():
+     cached&&cached.state===current().state&&cached.context===context?cached:await readWorkbench({workspaceId});
+    const valid=()=>alive&&latest()&&authorization()===access&&current().context===context&&destination.context===context&&validTarget(destination,workspaceId)&&
      (!allowed||allowed()&&(displayed()===workspaceId||!front()?.protected()));
     if(!valid())throw Error("conflict");
     const source=front();
     if(displayed()!==workspaceId&&!prepared&&source&&!source.canSwitch()&&!await source.leave())throw Error("cancelled");
     if(source!==front()&&displayed()!==workspaceId)return;
     if(!valid())return;
-    const place=preview(workspaceId);
+    const place=preview(workspaceId,destination);
     if(!place)throw Error("view_unavailable");
-    await confirmSelection(snapshots,workspaceId,context,valid);
+    await confirmSelection(snapshots,workspaceId,context,valid,destination);
     if(!valid())return;
     if(find(workspaceId)!==place)throw Error("cancelled");
     present(place);
@@ -197,7 +200,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  function reorder(index:number,to:number,baseline=current()){
   const list=baseline.workspaces;
   if(to<0||to>=list.length||index===to||!list[index])return;
-  return change({action:"reorder",workspaceId:list[index].id,leftId:list[to-(to<index?1:0)]?.id??"",rightId:list[to+(to>index?1:0)]?.id??"",listGeneration:baseline.listGeneration},undefined,undefined,baseline);
+  return change({action:"reorder",workspaceId:list[index].id,leftId:list[to-(to<index?1:0)]?.id??baseline.leftId??"",rightId:list[to+(to>index?1:0)]?.id??baseline.rightId??"",listGeneration:baseline.listGeneration},undefined,undefined,baseline);
  }
  const needsAttention=()=>syncAttention(current().context);
  const syncLabel=()=>translate(props.locale,"settings.section.sync")+(needsAttention()?" · "+translate(props.locale,"settings.syncNeedsAttention"):"");
@@ -225,9 +228,13 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  if(host.params.action==="settings")requestAnimationFrame(()=>settings());
  let bell:ViewRef|undefined;
  const notices=(highlight?:string,permitted?:()=>boolean)=>presentNotificationCenter({locale:props.locale,trigger:hidden()?undefined:bell,compact:hidden(),navigate:openNotice,highlight,permitted});
- function existingPanel(moduleKey:string,viewKey:string){
-  const panels=current().panels.filter(panel=>panel.moduleKey===moduleKey&&panel.viewKey===viewKey);
-  return panels.find(panel=>panel.workspaceId===displayed())??panels[0];
+ async function existingPanel(moduleKey:string,viewKey:string){
+  const board=current();
+  const local=board.panels.find(panel=>panel.workspaceId===displayed()&&panel.moduleKey===moduleKey&&panel.viewKey===viewKey);
+  if(local||!board.panelWorkspace)return local;
+  const remote=await readWorkbench({moduleKey,viewKey});
+  if(board.context!==remote.context||board.state!==remote.state)throw Error("conflict");
+  return remote.panels.find(panel=>panel.moduleKey===moduleKey&&panel.viewKey===viewKey);
  }
  async function openNotice(route:NoticeRoute,permitted:()=>boolean=()=>true){
   const context=current().context,intent=selectionIntent,access=authorization(),layer=layers.top();
@@ -237,9 +244,9 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   if(route.center){await notices(route.jobId,authorized);return;}
   const {moduleKey,viewKey,detail}=route;
   if(!moduleKey||!viewKey)throw Error("view_unavailable");
-  const existing=existingPanel(moduleKey,viewKey);
+  const existing=await existingPanel(moduleKey,viewKey);
   const destination=existing?.workspaceId??displayed();
-  if(!destination||!validTarget(current(),destination))throw Error("view_unavailable");
+  if(!destination||!valid())throw Error("view_unavailable");
   if(destination!==displayed())await select(destination,false,true,valid);
   const board=front();
   const visible=()=>valid()&&board===front()&&displayed()===destination&&current().activeWorkspaceId===destination;
@@ -301,7 +308,7 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   return true;
  }
  async function toExisting(moduleKey:string,detail?:{operationKey:string;entityId:string},focus=false,create=false){
-  const existing=existingPanel(moduleKey,"main");
+  const existing=await existingPanel(moduleKey,"main");
   if(!existing&&!create)throw Error("main_view_required");
   if(existing&&existing.workspaceId!==displayed()){
    await select(existing.workspaceId);
@@ -351,12 +358,18 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
    const from=active.baseline.workspaces.findIndex(item=>item.id===active.id);
    if(from>=0)run(()=>reorder(from,target>from?target-1:target,active.baseline));
   }
+  async function restore(){
+   const baseline=current(),page=await readWorkbench({workspaceId:row.id,restore:true});
+   const anchors=page.workspaces.find(item=>item.id===row.id)?.restore;
+   if(!anchors||page.context!==baseline.context||page.state!==baseline.state||current()!==baseline)throw Error("conflict");
+   if(anchors.leftId!==(rows()[index-1]?.id??baseline.leftId??""))await change({action:"reorder",workspaceId:row.id,...anchors,listGeneration:baseline.listGeneration},undefined,undefined,baseline);
+  }
   const remove=()=>confirmAction(props.locale,t("removeWorkspace2")+row.name,t("removeWorkspace"),()=>change({action:"remove",workspaceId:row.id}),origin);
   return <View ref={node=>origin=node} role="button" focusable accessibilityLabel={row.name} accessibilityState={{selected:selected()}} focusVisibleStyle={ring()} class="justify-center"
    style={{height:32,paddingHorizontal:11,borderWidth:1,borderColor:requested()===row.id?theme().accent:"transparent",borderRadius:parseFloat(theme().radius),borderCurve:"continuous",backgroundColor:selected()?theme()["sidebar-selected-bg"]:"transparent"}}
    hoverStyle={{backgroundColor:selected()?theme()["sidebar-selected-bg"]:theme()["row-hover-bg"]}}
    onPress={()=>{if(!dragging)run(select(row.id,false,true));}}
-   onContextMenu={event=>contextMenu("sidebar",event.pagePosition,[{label:t("newWorkspace"),press:()=>begin()},{label:t("rename"),press:()=>begin(row)},...(row.previousIndex!==undefined&&row.previousIndex!==index?[{label:props.locale==="zh"?"恢复上次位置":"Restore previous position",press:()=>run(()=>reorder(index,row.previousIndex!))}]:[]),{label:t("removeWorkspace"),press:remove}],global(),props.locale,origin)}
+   onContextMenu={event=>contextMenu("sidebar",event.pagePosition,[{label:t("newWorkspace"),press:()=>begin()},{label:t("rename"),press:()=>begin(row)},...(row.restorable?[{label:zh()?"恢复上次位置":"Restore previous position",press:()=>run(restore)}]:[]),{label:t("removeWorkspace"),press:remove}],global(),props.locale,origin)}
    onKeyDown={event=>{if(event.modifiers.alt&&["ArrowUp","ArrowDown"].includes(event.key))run(()=>reorder(index,index+(event.key==="ArrowUp"?-1:1)));}}
    onBlur={()=>{if(gesture?.id===row.id)cancelMove();}}
    onTouchStart={event=>{cancelMove();gesture={id:row.id,start:event.pageY,baseline:current()};dragging=false;}}
@@ -370,6 +383,13 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
    {(drop()===index||drop()===rows().length&&index===drop()-1)&&<View class="absolute" style={{left:4,right:4,height:2,top:drop()===index?-2:31,backgroundColor:theme().accent}}/>}
   </View>;
  }
+ async function browse(cursor:string,orphans=false){
+  if(draft()||gesture||selecting)return;
+  const base=current(),ticket=snapshots.begin();
+  const page=await readWorkbench(orphans?{orphanCursor:cursor}:{cursor});
+  if(orphans)Object.assign(page,{workspaces:base.workspaces,previousCursor:base.previousCursor,nextCursor:base.nextCursor,leftId:base.leftId,rightId:base.rightId});
+  if(base.state!==page.state||base.selectionState!==page.selectionState||!snapshots.accept(page,ticket))throw Error("conflict");
+ }
  function sidebar(floating:boolean){
 
   return <View testID="workspace-island" style={{width:floating?Math.min(windowSize().width-16,sidebarWidth()):sidebarWidth()-16,
@@ -379,14 +399,18 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
    {props.seed.browser&&ready()&&<View class="flex-row items-center justify-end" style={{paddingRight:8,height:40}}><View><Button icon="reeflat-assistant" variant="icon" label={zh()?"AI 助理":"AI assistant"} bind={node=>assistantButton=node} press={async()=>{if(floating&&layers.top()?.key==="workspace-popover"&&!await layers.dismiss("programmatic"))return;openAssistant();}}/>{badge()>0&&<Text class="absolute" style={{right:0,top:0,color:theme().danger,fontSize:10,pointerEvents:"none"}}>{Math.min(99,badge())}</Text>}</View></View>}
    <Scroll class="flex-1" onContextMenu={event=>contextMenu("sidebar",event.pagePosition,[{label:t("newWorkspace"),press:()=>begin()}],global(),props.locale)}>
     <View style={{gap:4,paddingTop:4,paddingBottom:8}}>
+     {!!current().previousCursor&&<Button variant="text" label={zh()?"上一组":"Previous"} disabled={!!draft()} press={()=>browse(current().previousCursor!)}/>}
      {rows().map((row,index)=>draft()?.id===row.id?editor():workspace(row,index))}
+     {!!current().nextCursor&&<Button variant="text" label={zh()?"下一组":"Next"} disabled={!!draft()} press={()=>browse(current().nextCursor!)}/>}
      {draft()?.id===""&&editor()}
+     {!!current().orphanPrevious&&<Button variant="text" label={zh()?"上一组待归位":"Previous unassigned"} press={()=>browse(current().orphanPrevious!,true)}/>}
      {(current().displaced??[]).map(panel=><View style={{gap:4,paddingVertical:6}}>
       <Text style={{color:theme().text,fontSize:13}}>{(zh()?"待归位 · ":"Unassigned · ")+panel.parentName+" / "+panel.moduleKey}</Text>
       <Button label={zh()?"恢复工作区":"Restore workspace"} press={()=>change({action:"recover",workspaceId:panel.workspaceId})}/>
       {displayed()&&<Button label={zh()?"移到当前工作区":"Move here"} press={()=>front()?.reparent(panel)}/>}
       <Button label={zh()?"删除面板":"Delete panel"} press={()=>confirmAction(props.locale,panel.moduleKey,zh()?"删除面板":"Delete panel",()=>change({action:"discard",workspaceId:panel.workspaceId,panelId:panel.panelId}))}/>
      </View>)}
+     {!!current().orphanNext&&<Button variant="text" label={zh()?"下一组待归位":"Next unassigned"} press={()=>browse(current().orphanNext!,true)}/>}
     </View>
    </Scroll>
    <View testID="workspace-tools" class="flex-row items-center flex-wrap" style={{paddingTop:floating?14:8,justifyContent:"space-between",borderTopWidth:1,borderColor:theme()["border-soft"]}}>
@@ -406,10 +430,10 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
  }
  function reconcile(){
   const state=current();
-  for(const seat of seats)if(seat()&&!validTarget(state,seat()!.id))seat.set(undefined);
+  for(const seat of seats)if(seat()&&!state.nextCursor&&!state.previousCursor&&!validTarget(state,seat()!.id))seat.set(undefined);
   const id=state.activeWorkspaceId;
   const previous=displayed();
-  if(previous&&validTarget(state,previous)&&id&&validTarget(state,id)&&previous!==id){
+  if(previous&&(validTarget(state,previous)||state.previousCursor||state.nextCursor)&&id&&validTarget(state,id)&&previous!==id){
    if(!selecting)run(()=>select(id,false,true));
    return;
   }
@@ -436,10 +460,11 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   return untracked(()=>{
    const workspaceId=place.id,visible=()=>!entering()&&displayed()===workspaceId;
    const owner:AssistantNavigation={...navigation,identity:()=>current().context+"/"+workspaceId,handoff:()=>visible()?navigation.handoff():undefined};
+   const model=()=>{const value=current();if(!value.panelWorkspace||value.panelWorkspace===workspaceId)place.snapshot=value;return place.snapshot;};
    const preparing=()=>entering()===workspaceId;
    return <View class="absolute" accessibilityElementsHidden={!visible()} style={{left:0,top:0,bottom:0,right:0,visibility:visible()||preparing()?"visible":"hidden",pointerEvents:visible()?"auto":"none"}}>
     <Board workspaceId={workspaceId} releaseBackground={releaseBackground} minimum={windowMinimum} newWorkspace={()=>{editing.set(false);if(hidden()&&!drawerOpen())popup();begin();}}
-      visible={visible()} entering={entering()===workspaceId} assistant={owner} attach={actions=>place.actions=actions} mounted={()=>place.settled=true} current={current()} plugins={props.plugins} locale={props.locale} top={top()} settings={()=>settings()} edit={visible()&&editing()} setEdit={editing.set} change={(fields,after,append,allowed)=>change(fields,after,append,current(),undefined,allowed)}/>
+      visible={visible()} entering={entering()===workspaceId} assistant={owner} attach={actions=>place.actions=actions} mounted={()=>place.settled=true} current={model()} plugins={props.plugins} locale={props.locale} top={top()} settings={()=>settings()} edit={visible()&&editing()} setEdit={editing.set} change={(fields,after,append,allowed)=>change(fields,after,append,current(),undefined,allowed)}/>
    </View>;
   });
  }));

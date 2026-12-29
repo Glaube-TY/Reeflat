@@ -3,7 +3,7 @@ import {appearanceTokens as theme} from "./native-appearance";
 import {layers,presentLayer} from "./LayerHost";
 import {Button,confirmAction} from "./ShellControls";
 import type {Geometry} from "./layout";
-import type {Locale,Workbench} from "./workbench";
+import {readWorkbench,type Locale,type Workbench} from "./workbench";
 
 type Entry={panelId:string;name:string};
 type Options={locale:Locale;top:number};
@@ -43,17 +43,27 @@ export function previewTiles(props:Options,boxes:Geometry[],apply:()=>Promise<vo
   <Button variant="primary" label={zh?"确认平铺":"Apply tiles"} press={()=>accept(apply)}/>
  </View>);
 }
-export function manageOverflow(props:Options,entries:()=>Entry[],targets:Workbench["workspaces"],locate:(id:string)=>void,move:(id:string,target:string)=>Promise<void>,remove:(id:string)=>Promise<void>){
+export function manageOverflow(props:Options,entries:()=>Entry[],initial:Workbench,workspaceId:string,locate:(id:string)=>void,move:(id:string,target:string)=>Promise<void>,remove:(id:string)=>Promise<void>){
  const zh=props.locale==="zh",moving=signal("");
+ const page=signal(initial),targets=()=>page().workspaces.filter(row=>row.id!==workspaceId);
+ async function browse(cursor:string){
+  const before=page(),next=await readWorkbench({cursor});
+  if(next.context!==initial.context||next.state!==initial.state||next.selectionState!==initial.selectionState)throw Error("conflict");
+  if(page()===before)page.set(next);
+ }
  dialog(props,zh?"管理未显示的组件":"Manage hidden components",()=><View style={{gap:8}}>
   {entries().map((entry,index)=><View style={{gap:8,padding:10,backgroundColor:theme().canvas,borderRadius:8}}>
    <Text style={{fontSize:14,color:theme().text,fontWeight:500}}>{index+1} · {entry.name}</Text>
    <View class="flex-row flex-wrap" style={{gap:6}}>
     <Button label={zh?"定位":"Locate"} press={()=>accept(()=>locate(entry.panelId))}/>
-    <Button label={zh?"移动到":"Move to"} disabled={!targets.length} selected={entry.panelId===moving()} press={()=>moving.set(moving()===entry.panelId?"":entry.panelId)}/>
+    <Button label={zh?"移动到":"Move to"} disabled={!targets().length&&!page().previousCursor&&!page().nextCursor} selected={entry.panelId===moving()} press={()=>moving.set(moving()===entry.panelId?"":entry.panelId)}/>
     <Button label={zh?"移除":"Remove"} variant="text" press={()=>accept(()=>confirmAction(props.locale,zh?"移除此组件，保留插件和业务数据。":"Remove this component and keep its data?",zh?"移除":"Remove",()=>remove(entry.panelId)))}/>
    </View>
-   {moving()===entry.panelId&&targets.map(target=><Button label={target.name} press={()=>accept(()=>move(entry.panelId,target.id))}/>)}
+   {moving()===entry.panelId&&<View style={{gap:4}}>
+    {!!page().previousCursor&&<Button variant="text" label={zh?"上一组":"Previous"} press={()=>browse(page().previousCursor!)}/>}
+    {targets().map(target=><Button label={target.name} press={()=>accept(()=>move(entry.panelId,target.id))}/>)}
+    {!!page().nextCursor&&<Button variant="text" label={zh?"下一组":"Next"} press={()=>browse(page().nextCursor!)}/>}
+   </View>}
   </View>)}
  </View>);
 }

@@ -5,9 +5,9 @@ import {mergeNote} from './merge.ts';
 import {isDocumentIcon} from '../../../sdk/plugin/document-icon.js';
 import {noteNameError,notePaths,notePathSteps,proposedPaths,titleKey,validTopicFolder} from './paths.ts';
 import {isNoteFile,matchBodyChunk,searchNotePage} from './search.js';
-import {registerResources,repairReferenceFile,referenceLocation,prepareReferenceLocation} from './resources.js';
+import {registerResources,referenceEdits,repairReferenceFile,referenceLocation,prepareReferenceLocation} from './resources.js';
+import {ReferenceReader} from './reference-reader.ts';
 import {markdownReferences} from '../../../packages/markdown/src/references.ts';
-import {resolveWiki} from '../../../packages/markdown/src/wikilinks.ts';
 import {HeadingReader} from '../../../packages/markdown/src/headings.ts';
 import {parseNote,parseNotePrefix,createNote as buildNote,editNote,metadataEdits,formatTimestamp,utf8Length} from './markdown.ts';
 
@@ -75,9 +75,7 @@ function publicOutcome(outcome) {
   return result;
 }
 async function readAncestors(nodes,fileId) {
-  let depth=0;
   for(let id=fileId;id!==null&&!nodes.has(id);){
-    if(++depth>65)rejectOperation('invalid_argument');
     const header=await readNoteHeader(id);
     nodes.set(id,summary(header.file,header.fields));
     id=header.fields.parentId;
@@ -86,7 +84,9 @@ async function readAncestors(nodes,fileId) {
 async function creationPath(fileId,title,parentId) {
   const nodes=new Map([[fileId,{fileId,title,parentId}]]);
   await readAncestors(nodes,parentId);
-  return pathsFor({nodes}).get(fileId);
+  const path=pathsFor({nodes}).get(fileId);
+  if(path.startsWith('docs/_by-id/'))return pathsFor(await noteTree(),{fileId,title,parentId}).get(fileId);
+  return path;
 }
 async function referenceNodes(fileId,targetId) {
   const nodes=new Map();
@@ -102,7 +102,7 @@ async function referenceNodes(fileId,targetId) {
 }
 async function createNote(input) {
   const parentId=input.parentId??null;
-  const snapshot=parentId===null?null:await listFiles({limit:1,fileExtension:'md'});
+  const snapshot=parentId===null&&utf8Length(input.title+'.md')<=128?null:await listFiles({limit:1,fileExtension:'md'});
   let title=input.title,path;
   for(let suffix=1;suffix<=512;suffix++){
     path=await creationPath(input.noteId,title,parentId);
@@ -318,9 +318,6 @@ function addTreeNode(build, node) {
   build.nodes.set(node.fileId, node);
   const name=titleKey(node.title);
   build.titleCounts.set(name,(build.titleCounts.get(name)??0)+1);
-  let siblings = build.branches.get(node.parentId);
-  if (!siblings) build.branches.set(node.parentId, siblings = []);
-  siblings.push(node);
 }
 function treePending(build, scope) {
   const cursor = JSON.stringify({source: scope, done: build.scanned});
@@ -341,16 +338,19 @@ function* sortRows(rows,compare) {
     if(at%256===255)yield;
   }
 }
-function* indexTree(build) {
-  const paths=yield* notePathSteps(build.nodes);
-  let sorted=0;
-  for(const siblings of build.branches.values()){
-    if(siblings.length>1)yield* sortRows(siblings,(a,b)=>a.title.localeCompare(b.title));
-    sorted+=siblings.length;
-    if(sorted>=256){sorted=0;yield;}
-  }
-  return paths;
+function compareLabels(left,right){
+ const a=foldedTitle(left),b=foldedTitle(right);
+ if(a===b)return 0;
+ if(!/[\uD800-\uDFFF]/.test(a)&&!/[\uD800-\uDFFF]/.test(b))return a<b?-1:1;
+ const x=a[Symbol.iterator](),y=b[Symbol.iterator]();
+ for(;;){
+  const i=x.next(),j=y.next();
+  if(i.done||j.done)return i.done?-1:1;
+  const diff=i.value.codePointAt(0)-j.value.codePointAt(0);
+  if(diff)return diff;
+ }
 }
+const compareSummaries=(a,b)=>compareLabels(a.title??a.name,b.title??b.name)||compareLabels(a.fileId??a.name,b.fileId??b.name);
 let firstNotePage;
 async function currentNoteIndex(state) {
   if(!firstNotePage?.nextCursor||firstNotePage.state!==state)return false;
@@ -385,7 +385,7 @@ async function prepareTree(continuation) {
   if (!build) {
 
     if (treeBuilds.size >= 8) treeBuilds.delete(treeBuilds.keys().next().value);
-    build = {state: first.state, nodes: new Map(), branches: new Map(), titleCounts:new Map(), page: null, at: 0, next: undefined, scanned:0, conflicts:null, conflictAt:0, conflictNext:undefined};
+    build = {state: first.state, nodes: new Map(), titleCounts:new Map(), page: null, at: 0, next: undefined, scanned:0, conflicts:null, conflictAt:0, conflictNext:undefined};
     treeBuilds.set(scope, build);
   }
 
@@ -448,7 +448,7 @@ async function prepareTree(continuation) {
     }
     if(build.conflictAt<build.conflicts.length || build.conflictNext!==null) return treePending(build, scope);
   }
-  build.pathSteps??=indexTree(build);
+  build.pathSteps??=notePathSteps(build.nodes);
   let paths,steps=0;
   try{
     do{
@@ -458,7 +458,7 @@ async function prepareTree(continuation) {
     }while(++steps<4&&Date.now()-started<40);
   }catch(_){treeBuilds.delete(scope);rejectOperation('invalid_argument');}
   if(!paths)return treePending(build,scope);
-  completeTree = {nodes:build.nodes,branches:build.branches,state:build.state,paths,titleCounts:build.titleCounts,completed:build.scanned};
+  completeTree = {nodes:build.nodes,state:build.state,paths,titleCounts:build.titleCounts,completed:build.scanned};
   treeBuilds.delete(scope);
   return {tree: {...completeTree, sourceCursor: final.nextCursor}};
 }
@@ -489,95 +489,75 @@ function noteLocation(tree, parentId) {
     zh: (translate('zh', "notes.breadcrumbRoot") + (names.length ? ' / ' + names.join(' / ') : '')).slice(0,512)};
 }
 const branchLocations = new Map();
+function branchHeader(file){
+ return file.selection?readHeader(offset=>readFileConflict({...file.selection,encoding:'utf8',offset})):readNoteHeader(file.fileId,file.revision);
+}
+async function ancestorSummary(id){
+ try{
+  const header=await readNoteHeader(id);
+  return summary(header.file,header.fields);
+ }catch(error){
+  if(!['not_found','conflict'].includes(error?.code))throw error;
+  const page=await indexedChildren(null,1,{around:id},{kind:'all'});
+  if(page.items[0]?.fileId!==id)rejectOperation('conflict');
+  return page.items[0];
+ }
+}
 async function indexedBranchLocation(state, parentId) {
   if(parentId===null)return noteLocation({nodes:new Map()}, null);
-  const saved = branchLocations.get(state);
-  if(saved)return saved;
-  const nodes = new Map();
-  for(let id=parentId;id!==null;){
-    if(nodes.has(id))rejectOperation('invalid_argument');
-    const header = await readNoteHeader(id);
-    const note = summary(header.file,header.fields);
-    nodes.set(id,note);
-    id=note.parentId;
+  const key=id=>JSON.stringify([state,id]);
+  const chain=[],visited=new Set();
+  let id=parentId;
+  while(id!==null&&!branchLocations.has(key(id))){
+    if(visited.has(id))rejectOperation('invalid_argument');
+    visited.add(id);
+    const node=await ancestorSummary(id);
+    chain.push({id,title:node.title});
+    id=node.parentId;
   }
-  const location = noteLocation({nodes},parentId);
-  if(branchLocations.size>=64)branchLocations.delete(branchLocations.keys().next().value);
-  branchLocations.set(state,location);
+  let location=branchLocations.get(key(id))??noteLocation({nodes:new Map()},null);
+  for(const node of chain.reverse()){
+    location={en:(location.en+' / '+node.title).slice(0,512),zh:(location.zh+' / '+node.title).slice(0,512)};
+    if(branchLocations.size>=64)branchLocations.delete(branchLocations.keys().next().value);
+    branchLocations.set(key(node.id),location);
+  }
   return location;
 }
-async function indexedChildren(parentId, limit, cursor) {
-  const plan = {parentId:parentId??'',fileExtension:'md',mime:'text/markdown',limit,
-    ...(cursor?{state:cursor.index,offset:cursor.offset}:{})};
-  let page = await fileBranch(plan);
-  if(page.conflicted)return null;
+async function indexedChildren(parentId,limit,input,filter) {
+  const plan={parentId:parentId??'',fileExtension:'md',mime:'text/markdown',limit,
+    ...(input.cursor?{cursor:input.cursor}:{}),...(input.around?{around:input.around}:{}),
+    filter:{...filter,mime:'text/markdown',withConflicts:true}};
+  let page=await fileBranch(plan);
   if(page.missing.length){
     const projections=[];
     for(const file of page.missing){
-      const header=await readNoteHeader(file.fileId,file.revision);
-      if(header.file.versionId!==file.versionId||header.file.contentHash!==file.contentHash)rejectOperation('conflict');
-      projections.push(branchProjection(header.file,rememberSummary(header.file,header.fields)));
+      const header=await branchHeader(file);
+      if(!file.selection&&(header.file.versionId!==file.versionId||header.file.contentHash!==file.contentHash))rejectOperation('conflict');
+      const note=file.selection?summary(header.file,header.fields):rememberSummary(header.file,header.fields);
+      const projection=branchProjection(header.file,note);
+      if(file.selection)projection.selection=file.selection;
+      projections.push(projection);
     }
     await persistBranchProjections(projections);
-    page = await fileBranch(plan);
-    if(page.missing.length||page.conflicted)return null;
+    page=await fileBranch(plan);
+    if(page.conflicted)rejectOperation('conflict');
+    if(page.missing.length){
+      const completed=(input.continuation?Number(input.continuation.slice(7)):0)+projections.length;
+      if(!Number.isSafeInteger(completed)||completed<=0)rejectOperation('conflict');
+      return {items:[],totalCount:null,nextCursor:null,location:localizedLabels('notes.notes'),loading:{cursor:'branch:'+completed,completed}};
+    }
   }
-  const location = await indexedBranchLocation(page.state,parentId);
-  const offset = (cursor?.offset??0)+page.items.length;
-  return {items:page.items.map(row=>({...row,parentId})),totalCount:page.totalCount,location,
-    nextCursor:offset<page.totalCount?JSON.stringify({index:page.state,parentId,offset}):null};
+  const location=await indexedBranchLocation(page.catalog,parentId);
+  return {items:filter?.kind==='tags'?page.items:page.items.map(row=>({...row,parentId:row.parentId||null})),
+    totalCount:page.totalCount,location,nextCursor:page.nextCursor,previousCursor:page.previousCursor,backward:page.backward};
 }
 async function children(input) {
   const parentId = input.parentId ?? null, limit = input.limit ?? 5, previewOffset = input.previewOffset;
   if (!Number.isInteger(limit) || limit < 1 || limit > 5 ||
       previewOffset !== undefined && (!Number.isSafeInteger(previewOffset) || previewOffset < 0 || input.cursor))
     rejectOperation('invalid_argument');
-  if(input.continuation===undefined){
-    let indexed;
-    if(input.cursor){
-      try {indexed=JSON.parse(input.cursor);}catch (_) {rejectOperation('invalid_argument');}
-      if(indexed?.index&&(Object.keys(indexed).length!==3||indexed.parentId!==parentId||
-          typeof indexed.index!=='string'||!Number.isSafeInteger(indexed.offset)||indexed.offset<0))rejectOperation('invalid_argument');
-    }
-    if(!input.cursor||indexed?.index){
-      const result=await indexedChildren(parentId,limit,indexed);
-      if(result)return result;
-      if(indexed?.index)rejectOperation('conflict');
-    }
-  }
-  const prepared = await prepareTree(input.continuation);
-  if (!prepared.tree) {
-    const result = {items: [], totalCount: null, nextCursor: null,
-      loading: prepared.loading, location: localizedLabels("notes.notes")};
-    if (previewOffset === undefined) return result;
-    const {nodes,branches} = prepared.build, visited = new Set();
-    let ancestor = parentId;
-    while (ancestor !== null && nodes.has(ancestor) && !visited.has(ancestor)) {
-      visited.add(ancestor);
-      ancestor = nodes.get(ancestor).parentId;
-    }
-
-    const preview = ancestor === null ? branches.get(parentId)?.slice(previewOffset, previewOffset + limit) : null;
-    return preview?.length ? {...result, preview} : result;
-  }
-  const tree = prepared.tree;
-  if (parentId !== null && !tree.nodes.has(parentId)) rejectOperation('not_found');
-  let offset = 0;
-  if (input.cursor) {
-    let cursor;
-    try {cursor = JSON.parse(input.cursor);} catch (_) {rejectOperation('invalid_argument');}
-    if (!cursor || Object.keys(cursor).length !== 4 || cursor.parentId !== parentId ||
-        cursor.state !== tree.state || typeof cursor.source !== 'string' || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0) {
-      rejectOperation('conflict');
-    }
-
-    await listFiles({limit: 1,fileExtension:'md',cursor:cursor.source});
-    offset = cursor.offset;
-  }
-  const all = tree.branches.get(parentId)??[];
-  return {items: all.slice(offset, offset + limit), totalCount: all.length,
-    location: noteLocation(tree, parentId),
-    nextCursor: offset + limit < all.length ? JSON.stringify({state: tree.state, parentId, offset: offset + limit, source: tree.sourceCursor}) : null};
+  if(input.continuation&&!/^branch:[0-9]+$/.test(input.continuation))rejectOperation('invalid_argument');
+  return indexedChildren(parentId,limit,input);
 }
 async function moveNote(input) {
   const tree = await noteTree(), parentId = input.parentId ?? null;
@@ -940,7 +920,7 @@ async function publishLayout(input) {
     if(!layoutWork || layoutWork.state!==tree.state || input.continuation!==layoutWork.token)rejectOperation('conflict');
   } else {
     if(input.continuation && !input.continuation.startsWith('tree:'))rejectOperation('invalid_argument');
-    layoutWork={id:await newId(),state:tree.state,at:0,items:[...tree.nodes.values()].filter(node=>!hasConflictAncestor(tree,node)).sort((a,b)=>paths.get(a.fileId).split('/').length-paths.get(b.fileId).split('/').length)};
+    layoutWork={id:await newId(),state:tree.state,at:0,items:Array.from(paths.keys(),id=>tree.nodes.get(id)).filter(node=>!hasConflictAncestor(tree,node))};
   }
   const work=layoutWork,started=Date.now();let count=0;
   while(work.at<work.items.length) {
@@ -1005,17 +985,97 @@ registerNotes('outline',async({fileId,revision,offset=0,continuation})=>{
  const headings=page.reader.headings;
  return {revision:file.revision,items:headings.slice(offset,offset+5),nextOffset:offset+5<headings.length?offset+5:null};
 });
+function pendingReferences(){
+ return fileBranch({parentId:'',fileExtension:'md',mime:'text/markdown',limit:1,filter:{kind:'pending',mime:'text/markdown'}});
+}
+async function applyLinks(work,tree,inspectOnly){
+ const paths=tree.paths;
+ if(work.moves){
+  const changed=[];
+  for(let step=0;step<128&&changed.length<5;step++){
+   const next=work.moves.next();
+   if(next.done){work.moves=undefined;break;}
+   const node=next.value;
+   if(work.location.paths.get(node.fileId)!==paths.get(node.fileId))changed.push(node);
+  }
+  if(changed.length){
+   const records=await fileSummaries(changed.map(node=>node.fileId));
+   await persistBranchProjections(changed.map(node=>{
+    const file=records.find(record=>record.fileId===node.fileId);
+    if(file?.versionId!==node.versionId)rejectOperation('conflict');
+    return {...branchProjection(file,node),links:{relocated:work.location.version}};
+   }));
+  }
+  if(work.moves||changed.length)return false;
+ }
+ const page=await pendingReferences();
+ if(page.conflicted)rejectOperation('conflict');
+ if(page.missing.length){
+  const projections=[];
+  for(const file of page.missing){
+   const header=await readNoteHeader(file.fileId,file.revision);
+   if(file.versionId!==header.file.versionId)rejectOperation('conflict');
+   projections.push(branchProjection(header.file,rememberSummary(header.file,header.fields)));
+  }
+  await persistBranchProjections(projections);
+  return false;
+ }
+ if(!page.items.length)return true;
+ const file=page.items[0],prior=tree.nodes.get(file.fileId);
+ if(inspectOnly&&(referenceWork||file.cause!==file.versionId))rejectOperation('conflict');
+ if(!prior||hasConflictAncestor(tree,prior))rejectOperation('conflict');
+ const node=prior.versionId===file.versionId?prior:await noteSummary(file);
+ if(prior.title!==node.title||prior.parentId!==node.parentId)rejectOperation('conflict');
+ if(!work.scan||work.scan.version!==file.versionId){
+  const header=await readNoteHeader(file.fileId,file.revision);
+  if(header.file.versionId!==file.versionId)rejectOperation('conflict');
+  const offset=header.fields.bodyOffset;
+  work.scan={version:file.versionId,offset,reader:new ReferenceReader(offset,markdownReferences)};
+ }
+ const scan=work.scan;
+ if(scan.offset<file.size){
+  const part=await readTextFileChunk(file.fileId,{revision:file.revision,offset:scan.offset,maxTextBytes:8192,...(scan.ticket?{readTicket:scan.ticket}:{})});
+  if(part.versionId!==file.versionId||part.offset!==scan.offset||part.contentHash!==file.contentHash)rejectOperation('conflict');
+  scan.reader.push(part.text,part.nextOffset===null);
+  if(part.nextOffset!==null){
+   if(!Number.isSafeInteger(part.nextOffset)||part.nextOffset<=scan.offset)rejectOperation('conflict');
+   scan.offset=part.nextOffset;
+   scan.ticket=part.readTicket;
+   return false;
+  }
+ }
+ const links=scan.reader.links,targets=new Set(),before=node===prior?work.location?.paths:undefined;
+ work.scan=undefined;
+ if(inspectOnly)await referenceEdits(node,paths,links,undefined,targets,true);
+ else if(await repairReferenceFile(node,paths,links,before,targets))return false;
+ const ids=Array.from(targets);
+ for(let offset=0;;offset+=128){
+  const links={targets:ids.slice(offset,offset+128),start:offset===0,complete:offset+128>=ids.length};
+  await cacheFileDisplays([{...branchProjection(file,node),links}]);
+  if(links.complete)break;
+ }
+ return false;
+}
 let referenceWork;
 async function publishReferences(input){
  const continuation=input.continuation?.startsWith('refs:')?input.continuation:undefined;
- if(continuation){if(!referenceWork||referenceWork.token!==continuation)rejectOperation('conflict');}else referenceWork={id:await newId(),at:0,step:0,changed:false,treeCursor:undefined};
- const work=referenceWork,prepared=await prepareTree(work.treeCursor);work.treeCursor=prepared.loading?.cursor;
- if(prepared.tree){const tree=prepared.tree,paths=pathsFor(tree),nodes=[...tree.nodes.values()].filter(node=>!hasConflictAncestor(tree,node)).sort((a,b)=>a.fileId.localeCompare(b.fileId));
-  if(!work.locationLoaded){work.location=await referenceLocation(input,tree);work.locationLoaded=true;}
-  if(work.at<nodes.length){const node=nodes[work.at],before=work.location?.versions.get(node.fileId)===node.revision?work.location.paths:undefined;if(await repairReferenceFile(node,paths,readCompleteSource,before))work.changed=true;work.at++;}
-  else if(work.changed){work.at=0;work.changed=false;}else {await work.location?.finish();return {status:'ready'};}
+ if(continuation){
+  if(!referenceWork||referenceWork.token!==continuation||referenceWork.fileId!==input.fileId||referenceWork.revision!==input.revision)rejectOperation('conflict');
+ }else{
+  const tree=await noteTree(),location=await referenceLocation(input,tree);
+  if(!location)return {status:'ready'};
+  await pendingReferences();
+  referenceWork={id:await newId(),step:0,fileId:input.fileId,revision:input.revision,tree,location,moves:tree.nodes.values()};
  }
- work.step++;if(work.step>20000)rejectOperation('body_too_large');work.token='refs:'+JSON.stringify({id:work.id,step:work.step});return {loading:{cursor:work.token,completed:4608+work.step}};
+ const work=referenceWork;
+ if(await applyLinks(work,work.tree,false)){
+  await work.location.finish();
+  referenceWork=undefined;
+  return {status:'ready'};
+ }
+ work.step++;
+ work.token='refs:'+work.id+':'+work.step;
+ return {loading:{cursor:work.token,completed:work.tree.completed+work.tree.nodes.size+work.step}};
 }
 registerNotes('conflicts',input=>listFileConflicts(input));
 registerNotes('conflict-versions',input=>listFileConflictVersions(input));
@@ -1073,26 +1133,107 @@ registerNotes('rebuild',input=>rebuildFileTextIndex(input));
 registerNotes('search',searchNotes);
 
 function* orderWorkspace(build,tree,kind) {
-  if(kind==='search'){
-    const visible=new Set();
-    for(const row of build.items){
-      for(let id=row.fileId;id!==null&&!visible.has(id);id=tree.nodes.get(id).parentId){
-        visible.add(id);
-        if(visible.size%256===0)yield;
-      }
-    }
-    build.items=[];
-    for(const id of visible){
-      build.items.push({...tree.nodes.get(id),matched:build.matches.has(id)});
-      if(build.items.length%128===0)yield;
-    }
-  }else if(kind==='tags')build.items=[...build.tags].map(([name,count])=>({name,count}));
   if(kind==='link-targets'){
-    yield* sortRows(build.items,(a,b)=>build.ranks.get(a.fileId)-build.ranks.get(b.fileId)||tree.paths.get(a.fileId).localeCompare(tree.paths.get(b.fileId)));
+    yield* sortRows(build.items,(a,b)=>build.ranks.get(a.fileId)-build.ranks.get(b.fileId)||compareLabels(tree.paths.get(a.fileId),tree.paths.get(b.fileId)));
     build.ranks.clear();
-  }else if(kind!=='path')yield* sortRows(build.items,(a,b)=>(a.title??a.name).localeCompare(b.title??b.name));
+  }else yield* sortRows(build.items,compareSummaries);
 }
 const viewQueries = new Map();
+const matchesByVersion=new Map();
+async function matchingWindow(input,needle){
+ const tags=input.kind==='tags';
+ const key=JSON.stringify([input.kind,needle,input.cursor,input.around]);
+ let scan=viewQueries.get(key);
+ if(input.continuation){
+  if(!scan||scan.token!==input.continuation)rejectOperation('conflict');
+ }else{
+  if(viewQueries.size>=8)viewQueries.delete(viewQueries.keys().next().value);
+  scan={id:await newId(),step:0,items:[],cursor:input.cursor,around:input.around};
+  viewQueries.set(key,scan);
+ }
+ if(!scan.page){
+  const page=await indexedChildren(null,5,{cursor:scan.cursor,around:scan.around,continuation:scan.branch},
+    {kind:tags?'tags':'all',query:needle});
+  if(page.loading)scan.branch=page.loading.cursor;
+  else{
+   scan.page=page;scan.at=0;scan.branch=undefined;
+   scan.snapshot=await noteIndex();
+  }
+ }
+ const started=Date.now();
+ for(let inspected=0;scan.page&&scan.at<scan.page.items.length&&inspected<5;inspected++){
+  const row=scan.page.items[scan.at];
+  const version=tags?undefined:row.versionId+'|'+needle;
+  let match=tags?titleKey(row.name).includes(needle):matchesByVersion.get(version);
+  if(match===undefined){
+   if(!scan.range){
+    const header=await branchHeader(row);
+    if(header.file.versionId!==row.versionId)rejectOperation('conflict');
+    match=titleKey(header.fields.title).includes(needle);
+    if(!match&&header.fields.bodyOffset<header.file.size)scan.range={offset:header.fields.bodyOffset,tail:''};
+   }
+   if(scan.range){
+    const part=await matchBodyChunk(row,scan.range,needle);
+    scan.range=part.next;
+    if(scan.range)break;
+    match=part.snippet!==undefined;
+   }
+   if(matchesByVersion.size>=4096)matchesByVersion.delete(matchesByVersion.keys().next().value);
+   matchesByVersion.set(version,match);
+  }
+  if(match)scan.items.push(tags?row:{...row,matched:true});
+  scan.at++;
+  if(Date.now()-started>=80)break;
+ }
+ if(scan.page&&scan.at===scan.page.items.length){
+  if((await noteIndex()).state!==scan.snapshot.state)rejectOperation('conflict');
+  const {nextCursor,previousCursor,backward}=scan.page;
+  const more=backward?previousCursor:nextCursor;
+  if(scan.items.length||!more){
+   viewQueries.delete(key);
+   return {items:scan.items,totalCount:!previousCursor&&!nextCursor?scan.items.length:null,nextCursor,previousCursor};
+  }
+  scan.cursor=more;
+  scan.around=undefined;
+  scan.page=undefined;
+ }
+ scan.token='scan:'+scan.id+':'+(++scan.step);
+ return {items:[],totalCount:null,nextCursor:null,loading:{cursor:scan.token,completed:scan.step}};
+}
+async function ancestorPage(input) {
+  const record=await noteIndex(),token=input.cursor??input.continuation;
+  if(input.cursor&&input.continuation)rejectOperation('invalid_argument');
+  let listing;
+  if(token){
+    listing=viewQueries.get(token);
+    if(!listing||listing.fileId!==input.fileId||listing.state!==record.state||!!input.cursor!==(listing.parent===null))rejectOperation('conflict');
+    viewQueries.delete(token);
+  }else{
+    listing={fileId:input.fileId,state:record.state,parent:input.fileId,seen:new Set(),items:[],next:0};
+  }
+  if(listing.parent!==null){
+    for(let count=0;count<5&&listing.parent!==null;count++){
+      if(listing.seen.has(listing.parent))rejectOperation('conflict');
+      listing.seen.add(listing.parent);
+      const node=await ancestorSummary(listing.parent);
+      listing.items.push(node);
+      listing.parent=node.parentId;
+    }
+    if((await noteIndex()).state!==record.state)rejectOperation('conflict');
+    if(listing.parent===null)listing.items.reverse();
+  }
+  if(viewQueries.size>=8)viewQueries.delete(viewQueries.keys().next().value);
+  if(listing.parent!==null){
+    const cursor='ancestors:'+await newId();
+    viewQueries.set(cursor,listing);
+    return {items:[],totalCount:null,nextCursor:null,loading:{cursor,completed:listing.items.length}};
+  }
+  const start=listing.next;
+  listing.next+=5;
+  const nextCursor=listing.next<listing.items.length?await newId():null;
+  if(nextCursor)viewQueries.set(nextCursor,listing);
+  return {items:listing.items.slice(start,listing.next),totalCount:listing.items.length,nextCursor};
+}
 registerNotes('workspace', async input => {
   const {kind,tag,fileId} = input, query = input.query ?? '';
   if (!['all','tag','search','tags','path','backlinks','outgoing','link-targets'].includes(kind) ||
@@ -1100,6 +1241,9 @@ registerNotes('workspace', async input => {
       (['path','backlinks','outgoing'].includes(kind) ? typeof fileId !== 'string' : fileId !== undefined) ||
       typeof query !== 'string' || query.length > 256 || !['search','tags','link-targets'].includes(kind) && input.query !== undefined || kind === 'search' && !query.trim()) rejectOperation('invalid_argument');
   const continuation = input.continuation;
+  if(kind==='path')return ancestorPage(input);
+  if(kind==='search'||kind==='tags'&&query)return matchingWindow(input,titleKey(query.trim()));
+  if(kind==='tag'||kind==='tags')return indexedChildren(null,5,input,{kind,...(tag?{tag}:{})});
   if (continuation !== undefined && (typeof continuation !== 'string' || !/^[tf]:/.test(continuation))) rejectOperation('invalid_argument');
   const prepared = await prepareTree(continuation?.startsWith('t:') ? continuation.slice(2) : undefined);
   if (!prepared.tree) {
@@ -1107,29 +1251,40 @@ registerNotes('workspace', async input => {
     return {items:[],totalCount:null,nextCursor:null,loading:{...prepared.loading,cursor:'t:'+prepared.loading.cursor}};
   }
   const tree = prepared.tree, paths=pathsFor(tree), scope = tree.sourceCursor ?? tree.state;
+  if(kind==='backlinks'||kind==='outgoing'){
+    if(!tree.nodes.has(fileId))rejectOperation('not_found');
+    const relationKey=JSON.stringify([tree.state,kind,fileId,'references']);
+    let work=viewQueries.get(relationKey);
+    if(continuation?.startsWith('f:')){
+      if(!work||work.token!==continuation)rejectOperation('conflict');
+    }else{
+      if(viewQueries.size>=8)viewQueries.delete(viewQueries.keys().next().value);
+      work={id:await newId(),step:0};
+      viewQueries.set(relationKey,work);
+    }
+    if(!await applyLinks(work,tree,true)){
+      work.token='f:'+work.id+':'+(++work.step);
+      return {items:[],totalCount:null,nextCursor:null,loading:{cursor:work.token,completed:tree.completed+work.step}};
+    }
+    viewQueries.delete(relationKey);
+    return indexedChildren(null,5,input,{kind,fileId});
+  }
   const key = JSON.stringify([tree.state,scope,kind,tag,fileId,query]);
   let build = viewQueries.get(key);
   if (continuation?.startsWith('f:') && (!build || continuation !== build.continuation)) rejectOperation('conflict');
   if (!build) {
     if (input.cursor) rejectOperation('conflict');
     if (viewQueries.size >= 8) viewQueries.delete(viewQueries.keys().next().value);
-    build = {id:await newId(),nodes:[...tree.nodes.values()],items:[],matches:new Set(),tags:new Map(),at:0,work:0,state:tree.state};
-    if(['backlinks','outgoing'].includes(kind)&&!tree.nodes.has(fileId))rejectOperation('not_found');
-    if(kind==='outgoing')build.nodes=[tree.nodes.get(fileId)];
+    build = {id:await newId(),nodes:[...tree.nodes.values()],items:[],at:0,work:0,state:tree.state};
     if(kind==='link-targets')build.ranks=new Map();
-    if (kind === 'path') {
-      if (!tree.nodes.has(fileId)) rejectOperation('not_found');
-      for (let id=fileId;id!==null;id=tree.nodes.get(id).parentId) build.items.unshift(tree.nodes.get(id));
-      build.at=build.nodes.length;
-    }
     viewQueries.set(key,build);
   }
   if (build.state !== tree.state) rejectOperation('conflict');
   const started = Date.now(), needle = kind==='link-targets'?titleKey(query.trim()):query.trim().toLowerCase();
   let inspected = 0;
-  while (build.at < build.nodes.length && inspected < (['all','link-targets'].includes(kind) ? 20 : 4)) {
+  while (build.at < build.nodes.length && inspected < 20) {
     const node = build.nodes[build.at];
-    let matches = kind === 'all', advance = true;
+    let matches = kind === 'all';
     if(kind==='link-targets'){
       matches=titleKey(paths.get(node.fileId)).includes(needle);
       if(matches){
@@ -1137,31 +1292,8 @@ registerNotes('workspace', async input => {
         build.ranks.set(node.fileId,title===needle?0:title.startsWith(needle)?1:title.includes(needle)?2:3);
       }
     }
-    else if (kind === 'tag' || kind === 'tags') {
-      const header = await readNoteHeader(node.fileId,node.revision);
-      if (kind === 'tags') for (const name of new Set(header.fields.tags)) {
-        if (name.toLowerCase().includes(needle)) build.tags.set(name,(build.tags.get(name) ?? 0)+1);
-      }
-      else matches = header.fields.tags.includes(tag);
-    } else if(['backlinks','outgoing'].includes(kind)){
-      if(node.conflicted){build.at++;build.work++;inspected++;continue;}
-      if(!build.body){const header=await readNoteHeader(node.fileId,node.revision);build.body={offset:header.fields.bodyOffset,text:''};}
-      const chunk=await readTextFileChunk(node.fileId,{revision:node.revision,offset:build.body.offset});build.body.text+=chunk.text;
-      if(chunk.nextOffset!==null){build.body.offset=chunk.nextOffset;advance=false;}else{const ids=new Set(markdownReferences(build.body.text).filter(reference=>reference.kind==='note').map(reference=>resolveWiki(paths.get(node.fileId),reference.href,paths)).filter(Boolean));if(kind==='backlinks')matches=ids.has(fileId);else for(const id of ids){const target=tree.nodes.get(id);if(target&&!build.matches.has(id)){build.items.push(target);build.matches.add(id);}}}
-    } else if (kind === 'search') {
-      if (!build.body) {
-        const header = await readNoteHeader(node.fileId,node.revision);
-        matches = header.fields.title.toLowerCase().includes(needle);
-        if (!matches) build.body = {offset:header.fields.bodyOffset,tail:''};
-      }
-      if (build.body) {
-        const result = await matchBodyChunk(node,build.body,needle);
-        matches = result.snippet !== undefined;
-        if (result.next) {build.body = result.next;advance = false;}
-      }
-    }
-    if (matches) {build.items.push(node);build.matches.add(node.fileId);}
-    if (advance) {build.at++;build.body=undefined;}
+    if (matches) build.items.push(node);
+    build.at++;
     inspected++;build.work++;
     if (Date.now()-started >= 100) break;
   }

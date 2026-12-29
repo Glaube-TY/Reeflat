@@ -55,6 +55,7 @@ struct Snapshot {
     state: Connection,
     generation: Generation,
     revision: i64,
+    related_revision: Option<i64>,
 }
 impl Session<'_> {
     pub(in crate::workspace::records::session) fn read_page(
@@ -75,23 +76,42 @@ impl Session<'_> {
         #[cfg(test)]
         measurements::observe(&state);
         state.execute_batch("BEGIN")?;
-        let revision = {
+        let (revision, related_revision) = {
             let stores = read_lock(self.root);
             stores.check()?;
             require(stores.g == generation, CHANGED)?;
             database::verify_generation(&state, 1, &generation)?;
             if operation != "data.get" {
                 let writer = &stores.db[1];
-                writer
-                    .prepare_cached(
-                        "INSERT OR IGNORE INTO record_heads(collection,revision) VALUES(?,0)",
-                    )?
-                    .execute([&group])?;
-                writer
-                    .prepare_cached("SELECT revision FROM record_heads WHERE collection=?")?
-                    .query_row([&group], |row| row.get(0))?
+                let head = |name: &str| -> Result<i64> {
+                    writer
+                        .prepare_cached(
+                            "INSERT OR IGNORE INTO record_heads(collection,revision) VALUES(?,0)",
+                        )?
+                        .execute([name])?;
+                    Ok(writer
+                        .prepare_cached("SELECT revision FROM record_heads WHERE collection=?")?
+                        .query_row([name], |row| row.get(0))?)
+                };
+                let related = if let Some(link) = v.get("related") {
+                    let child = string(link, "typeKey");
+                    validate_key(child)?;
+                    require(
+                        child != key
+                            && self
+                                .authority
+                                .record_indexes()
+                                .iter()
+                                .any(|hint| hint["collection"] == child),
+                        ARG,
+                    )?;
+                    Some(head(&collection(&self.module, child))?)
+                } else {
+                    None
+                };
+                (head(&group)?, related)
             } else {
-                0
+                (0, None)
             }
         };
         let snapshot = Snapshot {
@@ -99,8 +119,9 @@ impl Session<'_> {
             state,
             generation,
             revision,
+            related_revision,
         };
-        let result = self.query_records(&snapshot, v, operation, exact);
+        let result = self.query_records(&snapshot, v, operation, exact && v["window"] != true);
         snapshot.state.execute_batch("ROLLBACK")?;
         let stores = read_lock(self.root);
         stores.check()?;
@@ -216,6 +237,12 @@ impl Session<'_> {
             db.query_row("SELECT revision FROM sparse_clock", [], |r| r.get(0))?;
         let mut query = v.clone();
         query.as_object_mut().ok_or(ARG)?.remove("cursor");
+        query.as_object_mut().ok_or(ARG)?.remove("around");
+        let window = v["window"] == true;
+        let grouped = v["grouped"] == true;
+        let around = v["around"].as_str();
+        require(around.is_none() || window && v["cursor"].is_null(), ARG)?;
+        require(!grouped || v["descending"] != true, ARG)?;
         let g = &snapshot.generation;
         let scope = hash(&(
             &g.space_id,
@@ -228,24 +255,49 @@ impl Session<'_> {
             &names,
             exact,
             snapshot.revision,
+            snapshot.related_revision,
             query,
         ))?;
         let message = |entity: &str| format!("{scope}/{entity}");
         let signer = &self.root.cursor_key;
-        let anchor = if let Some(token) = v["cursor"].as_str() {
-            let (entity, tag) = token.split_once('.').ok_or(ARG)?;
+        let mut backward = false;
+        let mut anchor = if let Some(token) = v["cursor"].as_str() {
+            let (position, tag) = token.split_once('.').ok_or(ARG)?;
+            backward = position.starts_with('-');
+            require(!backward || window, ARG)?;
+            let entity = position.strip_prefix('-').unwrap_or(position);
             require(is_id(entity) && tag.len() == 44, ARG)?;
             let signature = URL_SAFE.decode(tag).map_err(|_| ARG)?;
-            ring::hmac::verify(signer, message(entity).as_bytes(), &signature)
+            ring::hmac::verify(signer, message(position).as_bytes(), &signature)
                 .map_err(|_| CONFLICT)?;
             Some(row(entity, load_row(db, &group, entity)?.ok_or(CONFLICT)?)?.0)
+        } else if let Some(entity) = around {
+            load_row(db, &group, entity)?
+                .filter(|r| r.deleted == (v["deleted"] == true))
+                .map(|r| row(entity, r).map(|entry| entry.0))
+                .transpose()?
         } else {
             None
         };
+        let accept = |item: &Value| {
+            let test = |filter: &Value| matches(item, filter);
+            common.iter().all(test)
+                && (groups.is_empty() || groups.iter().any(|group| group.iter().all(test)))
+        };
+        if around.is_some() && anchor.as_ref().is_some_and(|a| !accept(a)) {
+            anchor = None;
+        }
         let compare_rows = |a: &Value, b: &Value| {
             let ordering = compare(&a[order], &b[order])
+                .then_with(|| {
+                    if grouped {
+                        compare(&a["createdAt"], &b["createdAt"])
+                    } else {
+                        Ordering::Equal
+                    }
+                })
                 .then_with(|| string(a, id_key).cmp(string(b, id_key)));
-            if v["descending"] == true && a[order].is_null() == b[order].is_null() {
+            if backward ^ (v["descending"] == true && a[order].is_null() == b[order].is_null()) {
                 ordering.reverse()
             } else {
                 ordering
@@ -253,14 +305,21 @@ impl Session<'_> {
         };
         let mut total = 0usize;
         let mut items = Vec::with_capacity(limit + 2);
-        if groups.is_empty()
-            && valid_field(order)
-            && names.contains_key(&field(&self.module, key, order))
-            && !self.authority.record_indexes().is_empty()
-            && let Ok((ids, count)) =
-                self.indexed_page(snapshot, v, plan.as_ref(), anchor.as_ref(), exact)
+        let mandatory = window || grouped || snapshot.related_revision.is_some();
+        let indexed = if order == "createdAt"
+            || valid_field(order) && names.contains_key(&field(&self.module, key, order))
         {
+            self.indexed_page(snapshot, v, plan.as_ref(), anchor.as_ref(), exact, backward)
+        } else {
+            Err(ARG)
+        };
+        let mut previous = anchor.is_some();
+        if let Ok((ids, count, prior)) = indexed {
             total = usize::try_from(count).map_err(|_| BAD)?;
+            if around.is_some() {
+                previous = prior;
+                anchor = None;
+            }
             let mut fetch=db.prepare("SELECT revision,created_at,updated_at,deleted,payload,entity_id FROM json_each(?) j CROSS JOIN sparse_records r ON r.entity_id=j.value WHERE collection=? AND deleted=?")?;
             let mut found = fetch.query(params![
                 serde_json::to_string(&ids)?,
@@ -272,7 +331,7 @@ impl Session<'_> {
                 require(source.get_ref(5)?.as_str().map_err(|_| BAD)? == id, CHANGED)?;
                 let item = row(id, stored_row(source)?)?.0;
                 require(
-                    common.iter().all(|f| matches(&item, f))
+                    accept(&item)
                         && items
                             .last()
                             .or(anchor.as_ref())
@@ -284,6 +343,9 @@ impl Session<'_> {
             #[cfg(test)]
             measurements::visited(ids.len(), true);
         } else {
+            if mandatory {
+                return Err(indexed.err().ok_or(BAD)?);
+            }
             let mut statement=db.prepare("SELECT revision,created_at,updated_at,deleted,payload,entity_id FROM sparse_records WHERE collection=? AND deleted=?")?;
             let mut rows = statement.query(params![group, v["deleted"] == true])?;
             while let Some(source) = rows.next()? {
@@ -315,16 +377,31 @@ impl Session<'_> {
         let mut more = items.len() > limit;
         items.truncate(limit);
         loop {
-            let cursor = if more {
-                let entity = string(items.last().ok_or(LIMIT)?, id_key);
-                let tag = ring::hmac::sign(signer, message(entity).as_bytes());
-                let next = format!("{entity}.{}", URL_SAFE.encode(tag));
+            let sign = |row: Option<&Value>, reverse: bool| -> Result<String> {
+                let entity = string(row.ok_or(LIMIT)?, id_key);
+                let position = if reverse {
+                    format!("-{entity}")
+                } else {
+                    entity.to_owned()
+                };
+                let tag = ring::hmac::sign(signer, message(&position).as_bytes());
+                let next = format!("{position}.{}", URL_SAFE.encode(tag));
                 require(v["cursor"] != next, CONFLICT)?;
-                Some(next)
-            } else {
-                None
+                Ok(next)
             };
+            let cursor = more.then(|| sign(items.last(), backward)).transpose()?;
+            let other = (window && previous && !items.is_empty())
+                .then(|| sign(items.first(), !backward))
+                .transpose()?;
             let mut page = json!({"items":items,"nextCursor":cursor,"queryVector":{"platform":{"epoch":g.state_id,"revision":generation}}});
+            if window {
+                page["previousCursor"] = json!(other);
+                if backward {
+                    page["items"].as_array_mut().ok_or(BAD)?.reverse();
+                    page["previousCursor"] = page["nextCursor"].take();
+                    page["nextCursor"] = json!(other);
+                }
+            }
             if exact {
                 page["totalCount"] = json!(total);
             }

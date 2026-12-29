@@ -585,13 +585,75 @@ mod tests {
             fixture(&tx, &ids[128..])?;
             tx.commit()?;
         }
+        let first = root.read_workbench()?;
+        let mut request = json!({"limit":32});
+        let mut page = first.clone();
+        let mut seen = BTreeSet::new();
+        loop {
+            for row in page["workspaces"].as_array().ok_or(BAD)? {
+                assert!(seen.insert(row["id"].as_str().unwrap().to_owned()));
+            }
+            if page["nextCursor"].is_null() {
+                break;
+            }
+            request["cursor"] = page["nextCursor"].clone();
+            page = root.workbench_page(&request, "")?;
+        }
+        assert_eq!(seen.len(), 129);
+        assert!(!page["previousCursor"].is_null());
         assert_eq!(
-            root.read_workbench()?["workspaces"]
-                .as_array()
-                .ok_or(BAD)?
-                .len(),
-            129
+            root.workbench_page(&json!({"limit":31,"cursor":first["nextCursor"]}), ""),
+            Err(CONFLICT)
         );
+        let target = &ids[128];
+        {
+            let stores = root.inner.lock().unwrap();
+            let tx = stores.db[1].unchecked_transaction()?;
+            for i in 0..2049 {
+                tx.execute(
+                    "INSERT INTO workspace_panels VALUES(?,?,'notes','main',1,1,NULL)",
+                    params![id()?, &ids[1 + i % 128]],
+                )?;
+            }
+            tx.commit()?;
+        }
+        let window = root.workbench_page(&json!({"workspaceId":target}), "")?;
+        assert_eq!(window["panels"].as_array().unwrap().len(), 16);
+        let stores = root.inner.lock().unwrap();
+        let db = &stores.db[1];
+        let total: i64 = db.query_row("SELECT count(*) FROM panel_directory", [], |r| r.get(0))?;
+        assert!(total >= 2049);
+        for query in [
+            "SELECT workspace_id FROM workspaces INDEXED BY workspace_positions WHERE deleted_at IS NULL AND (position,workspace_id) > ('','') ORDER BY position,workspace_id LIMIT 32",
+            "SELECT panel FROM panel_directory WHERE workspace='board' AND detached=0 ORDER BY stamp,panel",
+        ] {
+            let plan: String =
+                db.query_row(&format!("EXPLAIN QUERY PLAN {query}"), [], |r| r.get(3))?;
+            println!(
+                "WORKBENCH_PAGE {}",
+                json!({"summaryIds":seen.len(),"panels":total,"expanded":16,"plan":plan})
+            );
+            assert!(plan.contains("SEARCH"));
+        }
+        drop(stores);
+        {
+            let stores = root.inner.lock().unwrap();
+            stores.db[1].execute(
+                "UPDATE workspaces SET deleted_at=2 WHERE workspace_id IN (?,?,?)",
+                params![ids[2], ids[3], ids[4]],
+            )?;
+        }
+        let orphans = root.read_workbench()?;
+        assert_eq!(orphans["displaced"].as_array().unwrap().len(), 32);
+        let tail = root.workbench_page(&json!({"orphanCursor":orphans["orphanNext"]}), "")?;
+        assert_eq!(tail["displaced"].as_array().unwrap().len(), 16);
+        let back = root.workbench_page(&json!({"orphanCursor":tail["orphanPrevious"]}), "")?;
+        assert_eq!(back["displaced"], orphans["displaced"]);
+        assert_eq!(
+            root.workbench_page(&json!({"cursor":orphans["orphanNext"]}), ""),
+            Err(CONFLICT)
+        );
+        println!("WORKBENCH_ORPHANS first=32 last=16 back=32 wrongDomain=conflict");
         Ok(())
     }
 }

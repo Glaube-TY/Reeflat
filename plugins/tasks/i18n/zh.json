@@ -1,7 +1,11 @@
 {
   "tasks.reminderRegistration": "已登记提醒 · {0}",
   "tasks.reminderCollision": "该时间已有 {0} 条提醒。{1}",
-  "tasks.8Selected": "已选 {0} / 8",
+  "tasks.selectionCount": "已选 {0} 项",
+  "tasks.batchProgress": "已处理 {0} / {1} 项",
+  "tasks.continueBatch": "继续批量操作",
+  "tasks.previousTasks": "加载前面的任务",
+  "tasks.moreAssignedTags": "查看下一页已选标签",
   "tasks.action": "操作",
   "tasks.actions": "操作：",
   "tasks.activeReminders": "当前提醒",

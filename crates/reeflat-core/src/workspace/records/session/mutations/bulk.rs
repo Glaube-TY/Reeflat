@@ -43,6 +43,19 @@ impl Job {
         json!({"jobId":key,"typeKey":self.collection,"sourceHash":self.source,"expectedHash":self.expected,"offset":self.rows,"batches":self.batches,"state":state,"error":self.error})
     }
     fn persist(&self, s: &Stores, scope: &str, key: &str) -> Result<()> {
+        if self.terminal.is_some() {
+            let archive = s.db[0].unchecked_transaction()?;
+            archive.execute(
+                "INSERT INTO app_settings VALUES(?1||':receipt',?2,?3,?4)",
+                params![scope, key, body(self)?, now()],
+            )?;
+            archive.execute(
+                "DELETE FROM app_settings WHERE scope=? AND setting_key=?",
+                params![scope, key],
+            )?;
+            archive.commit()?;
+            return Ok(());
+        }
         s.db[0].execute(
             "INSERT OR REPLACE INTO app_settings VALUES(?,?,?,?)",
             params![scope, key, body(self)?, now()],
@@ -140,7 +153,7 @@ impl Session<'_> {
         let db = &s.db[0];
         let saved: Option<String> = db
             .query_row(
-                "SELECT value_json FROM app_settings WHERE scope=? AND setting_key=?",
+                "SELECT value_json FROM app_settings WHERE scope IN (?1,?1||':receipt') AND setting_key=?2",
                 params![scope, key],
                 |r| r.get(0),
             )
@@ -190,7 +203,7 @@ impl Session<'_> {
             "data.import.clear" => {
                 require(job.terminal.is_some(), CONFLICT)?;
                 db.execute(
-                    "DELETE FROM app_settings WHERE scope=? AND setting_key=?",
+                    "DELETE FROM app_settings WHERE scope=?1||':receipt' AND setting_key=?2",
                     params![scope, key],
                 )?;
                 return Ok(Value::Null);

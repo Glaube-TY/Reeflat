@@ -27,6 +27,7 @@ pub(super) const UNSUP: Error = Error("unsupported_plugin_declaration");
 const BUNDLED_JSON_LIMIT: usize = 4 << 20;
 pub struct Package {
     pub(super) manifest: Value,
+    configuration_index: std::sync::OnceLock<BTreeMap<String, usize>>,
     pub(super) digest: String,
     pub(super) files: BTreeMap<String, Vec<u8>>,
     pub(super) operations: BTreeMap<String, Operation>,
@@ -99,6 +100,19 @@ fn inline(manifest: &Value, path: &str, length: u64) -> Result<bool> {
 }
 
 impl Package {
+    pub(super) fn configuration_position(&self, name: &str) -> Result<usize> {
+        self.configuration_index
+            .get_or_init(|| {
+                array(&self.manifest, "configuration")
+                    .iter()
+                    .enumerate()
+                    .map(|(index, field)| (string(field, "key").to_owned(), index))
+                    .collect()
+            })
+            .get(name)
+            .copied()
+            .ok_or(INVALID)
+    }
     pub const MARKET_LIMIT: u64 = 64 << 20;
 
     pub fn open(path: &Path, market: bool) -> Result<Self> {
@@ -185,6 +199,7 @@ impl Package {
         }
         let mut package = Self {
             manifest,
+            configuration_index: Default::default(),
             digest: hash,
             files,
             operations,
@@ -297,6 +312,7 @@ impl Package {
         let store = Store::new(Cursor::new(source.to_vec()), None, false, &mut hash)?;
         Ok(Self {
             manifest,
+            configuration_index: Default::default(),
             digest: hash.ok_or(PACKAGE)?,
             files,
             operations,

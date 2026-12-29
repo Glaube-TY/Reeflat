@@ -891,6 +891,36 @@ fn cold_index_windows() -> Result<()> {
     assert_eq!(warm["totalCount"], 10);
     assert_eq!(warm["items"][0]["fileId"], uid(3));
     assert_eq!(warm["items"][1]["fileId"], uid(4));
+    let mut around = branch.clone();
+    around["offset"] = json!(0);
+    around["around"] = json!(uid(7));
+    let center = tree(around.clone())?;
+    assert_eq!(center["items"][0]["fileId"], uid(6));
+    assert_eq!(center["items"][1]["fileId"], uid(7));
+    around.as_object_mut().unwrap().remove("around");
+    around["cursor"] = center["nextCursor"].clone();
+    let forward = tree(around.clone())?;
+    assert_eq!(forward["items"][0]["fileId"], uid(8));
+    around["cursor"] = forward["previousCursor"].clone();
+    assert_eq!(tree(around.clone())?["items"], center["items"]);
+    around["descending"] = json!(true);
+    assert_eq!(tree(around.clone()), Err(Error("conflict")));
+    around["descending"] = json!(false);
+    around["parentId"] = json!(uid(1));
+    assert_eq!(tree(around.clone()), Err(Error("conflict")));
+    around["parentId"] = json!("");
+    let token = around.as_object_mut().unwrap().remove("cursor").unwrap();
+    around["filter"] = json!({"kind":"tags","mime":"text/markdown"});
+    around["around"] = json!("t");
+    assert_eq!(
+        tree(around.clone())?["items"],
+        json!([{"name":"t","count":11}])
+    );
+    around.as_object_mut().unwrap().remove("around");
+    around["filter"] = json!({"kind":"tag","tag":"t","mime":"text/markdown"});
+    assert_eq!(tree(around.clone())?["totalCount"], 11);
+    around["cursor"] = token;
+    assert_eq!(tree(around), Err(Error("conflict")));
     req["filter"]["scanAfter"] = Value::Null;
     req["ascendingWindow"] = json!(5);
     req["offset"] = json!(1);
@@ -904,6 +934,45 @@ fn cold_index_windows() -> Result<()> {
         invalid[key] = json!(value);
         assert_eq!(tree(invalid), Err(Error("invalid_argument")));
     }
+    let protected = uid(7);
+    let conflict = json!([{"id":uid(902),"requestId":uid(903),"kind":"concurrent","incoming":{"body":{"value":{"baseSha256":projections[6]["contentHash"],"sha256":projections[6]["contentHash"],"bytes":"5"}}}}]);
+    root.inner.lock().unwrap().db[1].execute("INSERT INTO sync_entity_clock VALUES('platform','managed-file',?,1,0,NULL,x'7b7d',x'7b7d',x'5b5d',?)",params![protected,encode(&conflict)?])?;
+    let visible = json!({"fileExtension":"md","mime":"text/markdown","parentId":"","limit":1,"around":protected,"filter":{"mime":"text/markdown","withConflicts":true}});
+    let choice = tree(visible.clone())?["missing"][0]["selection"].clone();
+    assert_eq!(choice["base"], true);
+    let mut display = projections[6].clone();
+    display["selection"] = choice;
+    let mut forged = display.clone();
+    forged["selection"]["fingerprint"] = json!("invalid");
+    assert_eq!(cache(json!([forged])), Err(Error("conflict")));
+    cache(json!([display]))?;
+    let guarded = tree(visible.clone())?;
+    assert_eq!(guarded["totalCount"], 10);
+    assert_eq!(guarded["items"][0]["fileId"], protected);
+    assert_eq!(guarded["items"][0]["conflicted"], true);
+    root.inner.lock().unwrap().db[1].execute(
+        "DELETE FROM sync_entity_clock WHERE entity_id=?",
+        [&protected],
+    )?;
+    assert!(tree(visible.clone())?["items"][0]["conflicted"].is_null());
+    call(
+        &plugin,
+        "files.delete",
+        json!({"fileId":protected,"requestId":id()?,"expectedRevision":1}),
+    )?;
+    assert_eq!(tree(branch.clone())?["totalCount"], 9);
+    assert_eq!(tree(visible.clone()), Err(Error("conflict")));
+    call(
+        &plugin,
+        "files.restore",
+        json!({"fileId":protected,"requestId":id()?,"expectedRevision":2}),
+    )?;
+    let restored = tree(visible.clone())?;
+    let mut display = projections[6].clone();
+    display["versionId"] = restored["missing"][0]["versionId"].clone();
+    cache(json!([display]))?;
+    assert_eq!(tree(visible)?["totalCount"], 10);
+    println!("branch-conflict displayed=10 forged=denied deleted=9 restored=10");
     let mut stale = branch;
     stale["state"] = warm["state"].clone();
     write_note(13, "text/markdown")?;

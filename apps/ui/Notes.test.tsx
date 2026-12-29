@@ -1,12 +1,15 @@
 import {createAssetClient} from "../../sdk/plugin/assets-client";
 import {taskOffset} from "./markdown/tasks";
 import {validParents} from "../../plugins/notes/src/Actions";
+import {noteNameError,notePaths,type NotePathNode} from "../../plugins/notes/src/paths";
+import {streamWindow} from "./StreamList";
+import {ReferenceReader} from "../../plugins/notes/src/reference-reader";
 import {createNote,parseNote} from "../../plugins/notes/src/markdown";
 import {newReeflatId} from "../../packages/contracts/src/index";
 import {imageCache} from "../../plugins/notes/src/Resources";
 import {expect,open,test} from "nsh/test";
 import {OperationError} from "../../packages/contracts/src/index";
-import {createNotesClient,isKnownRejection} from "../../plugins/notes/src/client";
+import {createNotesClient,isKnownRejection,type NoteRow} from "../../plugins/notes/src/client";
 import {connectView,type Surface} from "./view-host";
 
 test("资源选择器查看与插入使用独立触控目标",async()=>{
@@ -87,6 +90,72 @@ test("新建文档保留标题、标签与正文",()=>{
  const id=newReeflatId(),initial=createNote(id,"文档",new Date().toISOString(),"正文",["阅读"],null);
  expect(parseNote(initial.source,id).body).toBe("正文");
  expect(initial.fields.tags).toEqual(["阅读"]);
+});
+
+test("深层中文标题保留父子图，物化路径由文件标识安全还原",()=>{
+ const rows=new Map<string,NotePathNode>();
+ let parentId:string|null=null;
+ for(let level=0;level<130;level++){
+  const fileId=newReeflatId();
+  rows.set(fileId,{fileId,title:"中文标题".repeat(level%2?5:18)+level,parentId});
+  parentId=fileId;
+ }
+ const paths=notePaths(new Map(Array.from(rows).reverse()));
+ expect(paths.size).toBe(rows.size);
+ let fallbacks=0;
+ const length=(value:string)=>new TextEncoder().encode(value).length;
+ for(const [fileId,path] of paths){
+  expect(length(path)<=512&&path.split("/").every(part=>length(part)<=128)).toBe(true);
+  if(path==="docs/_by-id/"+fileId+".md")fallbacks++;
+ }
+ expect(fallbacks>=65).toBe(true);
+ expect(noteNameError("_BY-id")).toBe("reserved");
+ expect(noteNameError("NUL.md")).toBe("reserved");
+ expect(noteNameError("../目录")).toBe("invalid");
+ const first=rows.values().next().value!;
+ first.parentId=parentId;
+ let rejected=false;
+ try{notePaths(rows);}catch{rejected=true;}
+ expect(rejected).toBe(true);
+ console.log("notes-path depth=130 mapped="+fallbacks+" cycle=rejected");
+});
+
+test("移动目录跨过第五百二十一项，首屏只读一个窗口并可直接定位",async()=>{
+ const candidates=Array.from({length:537},(_,index)=>({fileId:newReeflatId(),title:"候选"+index,revision:1,parentId:null,tags:[],icon:null,updated:""}));
+ let calls=0;
+ const api=createNotesClient(async(operation,input)=>{
+  calls++;
+  expect(operation).toBe("list-children");
+  const {cursor,around}=input as {cursor?:string;around?:string};
+  const start=around?candidates.findIndex(row=>row.fileId===around):Number(cursor??0);
+  return {items:candidates.slice(start,start+5),totalCount:candidates.length,nextCursor:start+5<candidates.length?String(start+5):null,previousCursor:start?String(start-5):null};
+ });
+ const window=streamWindow<NoteRow>(row=>row.fileId);
+ const read=()=>window.start(({cursor,signal,around})=>api.children(null,cursor,undefined,signal,around));
+ await read();
+ expect(calls).toBe(1);
+ let peak=0;
+ for(let page=0;page<104;page++){
+  await window.next();
+  peak=Math.max(peak,window.rows().length);
+ }
+ expect(window.rows().at(-5)?.fileId).toBe(candidates[520].fileId);
+ expect(peak).toBe(25);
+ const target=candidates[520].fileId;
+ await window.start(({cursor,signal,around})=>api.children(null,cursor,undefined,signal,around),target);
+ expect(calls).toBe(106);
+ expect(window.rows()[0].fileId).toBe(target);
+ await window.previous();
+ expect(window.rows()[0].fileId).toBe(candidates[515].fileId);
+ console.log("notes-move candidates=537 initial=1 around=1 peak="+peak+" bidirectional=true");
+});
+
+test("超长正文分片按原始字节映射解析器命中，跳过围栏",()=>{
+ const large="中".repeat(32767)+"[[跨界]]\r\n~~~\n"+"[[不改]]\r\n".repeat(150000)+"~~~\n"+"内联 \x60[[不改]]\x60 和 [[尾部]]";
+ const reader=new ReferenceReader(41,text=>Array.from(text.matchAll(/(?<!\x60)\[\[([^\]]+)\]\]/g),hit=>({from:hit.index+2,to:hit.index+2+hit[1].length})));
+ for(let n=0;n<large.length;n+=8192)reader.push(large.slice(n,n+8192),n+8192>=large.length);
+ const bytes=new TextEncoder().encode(large);
+ expect(reader.links.map(link=>new TextDecoder().decode(bytes.slice(link.from-41,link.to-41)))).toEqual(["跨界","尾部"]);
 });
 
 test("移动排除自身、后代、断链、循环及冲突分支",()=>{

@@ -2,10 +2,12 @@ import {invalid,object,text,utc,utcMicros,uuid,calendarDay} from './validation.t
 export type TaskCollection='inbox'|'today'|'plan'|'upcoming'|'all'|'completed'|'someday'|'deferred'|'trash';
 export const taskCollections:TaskCollection[]=['inbox','today','plan','upcoming','all','completed','someday','deferred','trash'];
 export type TaskSort='created'|'manual'|'title'|'due'|'priority'|'completed';
-export interface TaskQuery {collection:TaskCollection;query?:string;from?:string;until?:string;day?:string;cursor?:string;limit?:number;projectId?:string|null;sectionId?:string|null;parentId?:string|null;tagId?:string;priority?:string|null;status?:string;dueFrom?:string;dueUntil?:string;sort?:TaskSort;descending?:boolean;viewId?:string;asOf?:string;group?:'project'|'section'|'priority'|'date'}
+export interface TaskQuery {collection:TaskCollection;query?:string;from?:string;until?:string;day?:string;cursor?:string;around?:string;window?:boolean;limit?:number;projectId?:string|null;sectionId?:string|null;parentId?:string|null;tagId?:string;priority?:string|null;status?:string;dueFrom?:string;dueUntil?:string;sort?:TaskSort;descending?:boolean;viewId?:string;asOf?:string;group?:'project'|'section'|'priority'|'date'}
+export function tagRelation(tagId:unknown){return {typeKey:"tag-page",owner:"bucket",until:"until",prefix:37,field:"members",source:"tagIds",value:uuid(tagId)};}
 type Predicate={field:string;op:'eq'|'ne'|'gte'|'lt'|'contains';value:string|number|boolean|null};
 export function taskQuery(input:unknown){
- const value=object(input);if(Object.keys(value).some(key=>!['collection','query','from','until','day','cursor','limit','projectId','sectionId','parentId','tagId','priority','status','dueFrom','dueUntil','sort','descending','viewId','group','asOf'].includes(key))||!taskCollections.includes(value.collection as TaskCollection))return invalid();
+ const value=object(input);if(Object.keys(value).some(key=>!['collection','query','from','until','day','cursor','around','window','limit','projectId','sectionId','parentId','tagId','priority','status','dueFrom','dueUntil','sort','descending','viewId','group','asOf'].includes(key))||!taskCollections.includes(value.collection as TaskCollection))return invalid();
+ if(value.window!==undefined&&typeof value.window!=='boolean'||value.around!==undefined&&(!value.window||value.cursor!==undefined))return invalid();
  const collection=value.collection as TaskCollection,query=value.query===undefined?'':text(value.query).trim(),limit=value.limit??5;
  if(!Number.isSafeInteger(limit)||Number(limit)<1||Number(limit)>5||query.length>512||value.descending!==undefined&&typeof value.descending!=='boolean')return invalid();
  const filters:Predicate[]=[],anyFilters:Predicate[][]=[];
@@ -23,7 +25,7 @@ export function taskQuery(input:unknown){
   if(collection==='today'){const day=calendarDay(value.day);if(!day)invalid();anyFilters.push([{field:'planDay',op:'eq',value:day}]);}
  }
  for(const field of ['projectId','sectionId','parentId'] as const)if(Object.hasOwn(value,field))filters.push({field,op:'eq',value:value[field]===null?null:uuid(value[field])});
- if(value.tagId!==undefined)filters.push({field:'tagIds',op:'contains',value:uuid(value.tagId)});
+ const relation=value.tagId===undefined?{}:{related:tagRelation(value.tagId)};
  if(value.priority!==undefined)filters.push({field:'priorityKey',op:'eq',value:value.priority===null?null:text(value.priority)});
  if(value.status!==undefined)filters.push({field:'statusKey',op:'eq',value:text(value.status)});
  if(value.dueFrom!==undefined)filters.push({field:'dueAt',op:'gte',value:utc(value.dueFrom)});
@@ -32,7 +34,7 @@ export function taskQuery(input:unknown){
  if(filters.length+anyFilters.flat().length>32)invalid();
  if(value.cursor!==undefined&&(typeof value.cursor!=='string'||!value.cursor||value.cursor.length>4096))invalid();
  const order=value.group?({project:'projectId',section:'sectionId',priority:'priorityOrder',date:'dueAt'}[text(value.group)]??invalid()):{created:'createdAt',manual:'sortKey',title:'title',due:'dueAt',priority:'priorityOrder',completed:'completedAt'}[text(value.sort??(collection==='completed'?'completed':'created'))];if(!order)invalid();
- return {limit:Number(limit),descending:value.group?false:value.descending??['created','completed'].includes(String(value.sort??(collection==='completed'?'completed':'created'))),orderBy:order,deleted:collection==='trash',filters,...(anyFilters.length?{anyFilters}:{}),...(value.cursor===undefined?{}:{cursor:value.cursor as string})};
+ return {limit:Number(limit),descending:value.group?false:value.descending??['created','completed'].includes(String(value.sort??(collection==='completed'?'completed':'created'))),orderBy:order,deleted:collection==='trash',filters,...relation,...(value.group?{grouped:true}:{}),...(value.window?{window:true}:{}),...(value.around===undefined?{}:{around:uuid(value.around)}),...(anyFilters.length?{anyFilters}:{}),...(value.cursor===undefined?{}:{cursor:value.cursor as string})};
 }
 export function localDay(now=new Date()){const pad=(n:number)=>String(n).padStart(2,'0');return now.getFullYear()+'-'+pad(now.getMonth()+1)+'-'+pad(now.getDate());}
 export function taskDueState(dueAt:string|null,status:string,now=new Date()):'today'|'overdue'|undefined{

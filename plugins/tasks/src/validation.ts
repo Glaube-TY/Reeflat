@@ -31,8 +31,20 @@ export function utc(input:unknown):string {return utcString(utcMicros(input));}
 export function nullableUtc(input:unknown):string|null {return input===null?null:utc(input);}
 export const organizationDefaults={projectId:null,sectionId:null,parentId:null,tagIds:'[]',planDay:null,deferUntil:null,someday:false};
 export function calendarDay(input:unknown):string|null {if(input===null)return null;const value=text(input);const date=new Date(value+'T00:00:00Z');if(!/^\d{4}-\d{2}-\d{2}$/.test(value)||!Number.isFinite(date.valueOf())||date.toISOString().slice(0,10)!==value)return invalid();return value;}
-export function taskTags(input:unknown):string[]{let parsed;try{parsed=JSON.parse(text(input));}catch{return invalid();}if(!Array.isArray(parsed)||parsed.length>16||new Set(parsed).size!==parsed.length)return invalid();return parsed.map(uuid).sort();}
-export function organizationValues(input:Record<string,unknown>){return {projectId:input.projectId===null?null:uuid(input.projectId),sectionId:input.sectionId===null?null:uuid(input.sectionId),parentId:input.parentId===null?null:uuid(input.parentId),tagIds:JSON.stringify(taskTags(input.tagIds)),planDay:calendarDay(input.planDay),deferUntil:nullableUtc(input.deferUntil),someday:typeof input.someday==='boolean'?input.someday:invalid()};}
+export function tagBucket(input:unknown){
+ const value=text(input);
+ if(!value.startsWith('@'))return null;
+ uuid(value.slice(1,37));
+ if(value.length>37&&!/^#[0-9]{20}$/.test(value.slice(37)))invalid();
+ return value;
+}
+export function nextTagSnapshot(value:string){
+ const bucket=tagBucket(value);
+ if(!bucket)return value;
+ return bucket.slice(0,37)+'#'+(BigInt(bucket.slice(38)||'0')+1n).toString().padStart(20,'0');
+}
+export function taskTags(input:unknown):string[]{if(tagBucket(input))return [];let parsed;try{parsed=JSON.parse(text(input));}catch{return invalid();}if(!Array.isArray(parsed)||new Set(parsed).size!==parsed.length)return invalid();return parsed.map(uuid).sort();}
+export function organizationValues(input:Record<string,unknown>){return {projectId:input.projectId===null?null:uuid(input.projectId),sectionId:input.sectionId===null?null:uuid(input.sectionId),parentId:input.parentId===null?null:uuid(input.parentId),tagIds:tagBucket(input.tagIds)??JSON.stringify(taskTags(input.tagIds)),planDay:calendarDay(input.planDay),deferUntil:nullableUtc(input.deferUntil),someday:typeof input.someday==='boolean'?input.someday:invalid()};}
 export const taskValueKeys=['title','statusKey','priorityKey','startAt','dueAt','sortKey'] as const;
 export function validateTaskValues(input:unknown){
  const raw=object(input);if(Object.keys(raw).some(key=>!taskValueKeys.includes(key as typeof taskValueKeys[number])&&!Object.hasOwn(organizationDefaults,key)))return invalid();const value:Record<string,unknown>={...organizationDefaults,...raw},statusKey=machineKey(value.statusKey),priorityKey=value.priorityKey===null?null:machineKey(value.priorityKey),startAt=nullableUtc(value.startAt),dueAt=nullableUtc(value.dueAt);

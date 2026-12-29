@@ -6,8 +6,8 @@ const bytes=(value:string)=>utf8Length(value);
 export function noteNameError(title:string):NoteNameError|null {
  if(!title.trim())return 'empty';
  if(/[\\/:<>"|?*\u0000-\u001f\u007f]/.test(title)||/[. ]$/.test(title)||title==='.'||title==='..')return 'invalid';
- if(/^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(title)||['.local','.reeflat','.nosync'].includes(titleKey(title)))return 'reserved';
- try{if(bytes(title+'.md')>128)return 'long';}catch{return 'invalid';}
+ if(/^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(title)||['.local','.reeflat','.nosync','_by-id'].includes(titleKey(title)))return 'reserved';
+ try{bytes(title);}catch{return 'invalid';}
  return null;
 }
 export function validTopicFolder(folder:string){
@@ -24,18 +24,33 @@ export function* notePathSteps(nodes:Map<string,NotePathNode>):Generator<void,Ma
   if(siblings.has(key))throw Error('duplicate');siblings.add(key);
   if(++checked%128===0)yield;
  }
- function visit(id:string):string {
-  const known=paths.get(id);if(known)return known;
-  const node=nodes.get(id);if(!node||visiting.has(id))throw Error('path');
-  visiting.add(id);
-  const prefix=node.parentId===null?'docs':visit(node.parentId).slice(0,-3);
-  const location=prefix+'/'+node.title+'.md';if(bytes(location)>512)throw Error('path');
-  paths.set(id,location);visiting.delete(id);return location;
- }
  const files=new Set<string>();
  for(const id of nodes.keys()){
-  files.add(titleKey(visit(id)));
-  if(++checked%128===0)yield;
+  const chain:NotePathNode[]=[];
+  for(let cursor:string|null=id;cursor!==null&&!paths.has(cursor);){
+   const node=nodes.get(cursor);
+   if(!node||visiting.has(cursor))throw Error('path');
+   visiting.add(cursor);
+   chain.push(node);
+   cursor=node.parentId;
+   if(++checked%128===0)yield;
+  }
+  while(chain.length){
+   const node=chain.pop()!;
+   const prefix=node.parentId===null?'docs':paths.get(node.parentId)!.slice(0,-3);
+   const name=node.title+'.md';
+   let location=prefix+'/'+name;
+   if(bytes(name)>128||bytes(location)>512){
+    if(!/^[a-zA-Z0-9-]+$/.test(node.fileId)||bytes(node.fileId+'.md')>128)throw Error('path');
+    location='docs/_by-id/'+node.fileId+'.md';
+   }
+   const key=titleKey(location);
+   if(files.has(key))throw Error('duplicate');
+   files.add(key);
+   paths.set(node.fileId,location);
+   visiting.delete(node.fileId);
+   if(++checked%128===0)yield;
+  }
  }
  for(const node of nodes.values()){
   if(node.parentId!==null&&files.has(titleKey(paths.get(node.parentId)!.slice(0,-3))))throw Error('duplicate');

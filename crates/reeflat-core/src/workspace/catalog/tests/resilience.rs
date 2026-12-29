@@ -1,6 +1,7 @@
 use super::*;
 mod author;
 mod bulk;
+mod configuration;
 mod hardening;
 mod large;
 

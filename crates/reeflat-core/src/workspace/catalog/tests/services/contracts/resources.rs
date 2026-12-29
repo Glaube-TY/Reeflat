@@ -426,7 +426,7 @@ fn check_resource_directory() -> Result<()> {
             ("files", 10),
             ("launcher", 31),
             ("notes", 71),
-            ("tasks", 94),
+            ("tasks", 96),
             ("accounting", 16),
             ("calendar", 10),
             ("capsules", 22),

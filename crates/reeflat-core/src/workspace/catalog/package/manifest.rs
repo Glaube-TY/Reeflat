@@ -422,7 +422,6 @@ pub(super) fn admit(
     for (k, limit) in [
         ("operations", 128),
         ("views", 16),
-        ("configuration", 12),
         ("intervals", 8),
         ("dependencies", 64),
     ] {
@@ -630,10 +629,19 @@ pub(super) fn admit(
             DECL,
         )?
     }
+    unique(m, "configuration", array(m, "configuration").len())?;
     for item in array(m, "configuration") {
         require(
-            shape(item, "key kind label initial", "options")
+            shape(item, "key kind label initial", "options group")
                 && names(&item["label"])
+                && item.get("group").is_none_or(|v| {
+                    v.as_str().is_some_and(|group| {
+                        !group.is_empty()
+                            && group.trim() == group
+                            && group.encode_utf16().count() <= 128
+                            && !group.chars().any(char::is_control)
+                    })
+                })
                 && valid_choices(item)
                 && config_valid(item, &item["initial"]),
             DECL,
@@ -726,12 +734,11 @@ fn display(m: &Value, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
         return require(m.get("appearance").is_none(), DECL);
     }
     let a = &m["appearance"];
-    let resources = strings(&a["resources"], 256)?;
+    let resources = strings(&a["resources"], m["files"].as_object().ok_or(DECL)?.len())?;
     let icons = a["icons"].as_object().ok_or(DECL)?;
     require(
         !resources.is_empty()
-            && resources.len() + display.len() == m["files"].as_object().ok_or(DECL)?.len()
-            && icons.len() <= 256,
+            && resources.len() + display.len() == m["files"].as_object().ok_or(DECL)?.len(),
         DECL,
     )?;
     if !a["entry"].is_null() {
@@ -756,16 +763,37 @@ fn display(m: &Value, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
             DECL,
         )?
     }
+    let declared = resources.into_iter().collect::<BTreeSet<_>>();
     for (k, name) in icons {
         require(
             plugin_key(k)
                 && k.len() <= 64
-                && resources
-                    .iter()
-                    .any(|r| r == name && !r.ends_with(".css") && !r.ends_with(".woff2")),
+                && name.as_str().is_some_and(|r| {
+                    declared.contains(r) && !r.ends_with(".css") && !r.ends_with(".woff2")
+                }),
             DECL,
-        )?
+        )?;
     }
+    Ok(())
+}
+
+#[test]
+fn theme_directory_is_limited_by_declared_files() -> Result<()> {
+    let mut manifest = json!({"runtime":"static","files":{},"appearance":{"entry":"style.css","icons":{},"resources":["style.css"]}});
+    manifest["files"]["style.css"] = json!({});
+    for i in 0..257 {
+        let name = format!("icons/{i}.png");
+        manifest["files"][&name] = json!({});
+        manifest["appearance"]["resources"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(name));
+        manifest["appearance"]["icons"][format!("icon-{i}")] = json!(name);
+    }
+    display(&manifest, &BTreeMap::new())?;
+    manifest["appearance"]["icons"]["unlisted"] = json!("extra.png");
+    assert!(display(&manifest, &BTreeMap::new()).is_err());
+    println!("THEME_DIRECTORY resources=258 icons=257 undeclared=rejected");
     Ok(())
 }
 fn safe_svg(bytes: &[u8]) -> bool {

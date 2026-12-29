@@ -1,7 +1,7 @@
 import {View,Text,signal,cleanup} from "nsh";
-import {Select} from "../../../apps/ui/FormControls";
+import {StreamList,streamWindow} from "../../../apps/ui/StreamList";
 import {allocate} from "../../../apps/ui/workbench";
-import {Button,Icon} from "../../../apps/ui/ShellControls";
+import {Button,Icon,ring} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {isKnownRejection,type NotesClient,type NoteRow,type OpenNote,type NoteMutation} from "./client";
 import {translate} from "../i18n/messages.mts";
@@ -24,29 +24,30 @@ export function validParents(rows:NoteRow[],id:string){
 export function NoteAction(p:{kind:"move"|"delete";api:NotesClient;value:OpenNote;locale:"zh"|"en";readOnly:boolean;cancel:()=>void;done:()=>Promise<void>}){
  const t=(key:string,args?:string[])=>translate(p.locale,"notes."+key,args);
  const move=p.kind==="move",original=p.value,from=String(original.note.fields.parentId??"");
- const rows=signal<NoteRow[]>([]),parent=signal(from),loading=signal(false),failed=signal(false),busy=signal(false),refused=signal(false),uncertain=signal(false);
+ const tree=streamWindow<NoteRow>(row=>row.fileId),path=signal<NoteRow[]>([]);
+ const parent=()=>path().at(-1)?.fileId??"";
+ const loading=tree.busy,failed=tree.error,busy=signal(false),refused=signal(false),uncertain=signal(false);
  let request:NoteMutation|undefined,timer:ReturnType<typeof setTimeout>,alive=true;
- const reader=new AbortController();
- cleanup(()=>{alive=false;reader.abort();clearTimeout(timer);});
- async function load(){
-  if(!move||request||loading())return;
-  loading.set(true);failed.set(false);
-  const all:NoteRow[]=[];
-  try{
-   let cursor:string|undefined;
-   for(let step=0;step<=103;step++){
-    const page=await p.api.collection({kind:"all"},cursor,undefined,reader.signal);
-    all.push(...page.items);
-    if(!page.nextCursor){rows.set(validParents(all,original.file.fileId));return;}
-    cursor=page.nextCursor;
-   }
-   throw Error("limit");
-  }catch{if(alive)failed.set(true);}finally{loading.set(false);}
+ cleanup(()=>{alive=false;tree.cancel();clearTimeout(timer);});
+ async function navigate(next:NoteRow[],around?:string){
+  if(!move||request)return;
+  path.set(next);
+  const id=parent()||null;
+  await tree.start(({cursor,signal,around})=>p.api.children(id,cursor,undefined,signal,around),around);
  }
- if(move)void load();
- const disabled=()=>p.readOnly||busy()||loading()||refused()||failed()||uncertain();
- const triggerColor=()=>disabled()?theme()["button-disabled-text"]:theme().text;
- const cannotSubmit=()=>disabled()||move&&(parent()===from||!!parent()&&!rows().some(row=>row.fileId===parent()));
+ if(move)void navigate([]);
+ const locked=()=>p.readOnly||busy()||refused()||uncertain();
+ const cannotSubmit=()=>locked()||move&&(parent()===from||loading()||!!failed());
+ function candidate(row:NoteRow){
+  const invalid=()=>locked()||!!row.conflicted||row.fileId===original.file.fileId||path().some(item=>item.fileId===row.fileId);
+  return <View role="button" focusable disabled={invalid()} accessibilityLabel={row.title} focusVisibleStyle={ring(2)}
+   onPress={()=>{if(!invalid())void navigate([...path(),row]);}} class="flex-row items-center"
+   style={{height:40,paddingHorizontal:10,gap:8,borderRadius:6}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
+   <Icon name="reeflat-note-tree" size={14} color={theme()["text-muted"]}/>
+   <Text style={{flex:1,color:invalid()?theme()["button-disabled-text"]:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{row.title||t("untitled")}</Text>
+   {!invalid()&&<Icon name="reeflat-chevron-right" size={14} color={theme()["text-muted"]}/>}
+  </View>;
+ }
  async function check(){
   if(!request||!alive)return;
   try{
@@ -76,11 +77,19 @@ export function NoteAction(p:{kind:"move"|"delete";api:NotesClient;value:OpenNot
  return <View style={{paddingHorizontal:24,paddingVertical:12,gap:6,borderTopWidth:1,borderBottomWidth:1,borderColor:theme().border,backgroundColor:theme()["surface-soft"]}}>
   <Text style={{color:theme().text,fontWeight:600}}>{t(move?"moveNote":"moveToTrashPrompt")}</Text>
   <Text style={{color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{String(original.note.fields.title)}</Text>
-  {move&&<View style={{gap:4}}><Text style={{color:theme().text}}>{t("parentNote")}</Text>
-   <Select trigger={<View class="flex-row items-center" style={{height:34,paddingHorizontal:10,gap:8}}><Text style={{flex:1,color:triggerColor(),numberOfLines:1,textOverflow:"ellipsis"}}>{parent()?rows().find(row=>row.fileId===parent())?.title??t("loading"):t("documentsRoot")}</Text><Icon name="reeflat-chevron-down" size={14} color={triggerColor()}/></View>} itemStyle={{padding:6}} style={{height:36,borderRadius:6,backgroundColor:disabled()?theme()["button-disabled-bg"]:theme()["input-bg"],borderWidth:1,borderColor:theme()["input-border"]}} accessibilityLabel={t("parentNote")} value={parent()} disabled={disabled()} items={[{value:"",title:t("documentsRoot")},...rows().map(row=>({value:row.fileId,title:row.title||t("untitled")}))]} onChange={event=>parent.set(event.value??"")}/>
+  {move&&<View style={{gap:4}}>
+   <View class="flex-row items-center" style={{height:36,gap:8}}>
+    {path().length>0&&<Button variant="icon" icon="reeflat-chevron-left" label={t("parentNote")} width={36} height={36} disabled={locked()} press={()=>navigate(path().slice(0,-1),parent())}/>}
+    <Text style={{color:theme()["text-secondary"]}}>{t("parentNote")}</Text>
+    <Text style={{flex:1,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{path().at(-1)?.title||t("documentsRoot")}</Text>
+    {loading()&&<Text style={{color:theme()["text-muted"]}}>{t("loading")}</Text>}
+   </View>
+   {tree.rows().length>0&&<View style={{height:136,borderRadius:8,padding:4,backgroundColor:theme()["input-bg"],borderWidth:1,borderColor:theme()["input-border"]}}>
+    <StreamList rows={tree.rows()} identify={row=>row.fileId} render={candidate} estimatedItemSize={40}
+     onVisible={tree.mark} onEnd={()=>void tree.next()} onStart={()=>void tree.previous()}/>
+   </View>}
+   {!!failed()&&<View class="flex-row items-center"><Text role="alert" style={{color:theme().danger}}>{p.locale==="zh"?"无法读取父文档。":"Cannot read parent notes."}</Text><Button label={t("retry")} variant="text" press={()=>tree.retry()}/></View>}
   </View>}
-  {loading()&&<Text style={{color:theme()["text-secondary"]}}>{t("loading")}</Text>}
-  {failed()&&<View class="flex-row items-center"><Text role="alert" style={{color:theme().danger}}>{p.locale==="zh"?"无法读取父文档。":"Cannot read parent notes."}</Text><Button label={t("retry")} variant="text" press={load}/></View>}
   {(refused()||uncertain())&&<Text role="alert" style={{color:theme().danger}}>{t(refused()?"changeRefusedWithoutRetryCancelAndReadThe":"theOperationIsUnconfirmedTheNoteAndOriginal")}</Text>}
   {!uncertain()&&<View class="flex-row" style={{gap:8}}><Button label={t(move?"move":"moveToTrash")} disabled={cannotSubmit()} press={submit}/><Button label={t("cancel")} disabled={busy()} press={p.cancel}/></View>}
  </View>;

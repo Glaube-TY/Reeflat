@@ -32,9 +32,9 @@ export function invokeApi(provider, apiContractKey, operationId, input) {
 export function watchApi(provider, apiContractKey, operationId, input, handler) {
   return globalThis.reeflat.watchApi(provider, apiContractKey, operationId, input, handler);
 }
-export function readConfiguration() { return globalThis.reeflat.readConfiguration(); }
-export function writeConfiguration(requestId, revision, values) {
-  return globalThis.reeflat.writeConfiguration(requestId, revision, values);
+export function readConfiguration(page) { return globalThis.reeflat.readConfiguration(page); }
+export function writeConfiguration(requestId, revision, values, patch) {
+  return globalThis.reeflat.writeConfiguration(requestId, revision, values, patch);
 }
 export function onConfigurationChanged(handler) {
   return globalThis.reeflat.onConfigurationChanged(handler);

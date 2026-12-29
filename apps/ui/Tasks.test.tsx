@@ -1,4 +1,6 @@
-import {createTasksClient} from "../../plugins/tasks/src/client";
+import {batchOrder,createTasksClient} from "../../plugins/tasks/src/client";
+import {taskQuery} from "../../plugins/tasks/src/collections";
+import {taskTags} from "../../plugins/tasks/src/validation";
 import {todayTime} from "../../plugins/tasks/src/views/today";
 import {needsTaskRefresh,recurrenceZone} from "../../plugins/tasks/src/views/main";
 import {expect,open,test} from "nsh/test";
@@ -20,15 +22,64 @@ test("任务日程保留秒和毫秒，拒绝半截时间和溢出日期",()=>{
  expect(utcDate("")).toBe("");
  expect(!!taskError({code:"conflict"},true)).toBe(true);
 });
-test("切换范围清空锚点，分页后不从负下标选择，周期行不可选",()=>{
+test("按范围选择跨越八条并保留已离窗的选择，周期行不可选",()=>{
  const rows=Array.from({length:13},(_,i)=>({taskId:String(i),seriesId:i===4?"s":null}));
  const first=selectRange(resetSelection(),rows,"1",false);
  const missing=selectRange(first,rows.slice(2),"6",true);
- expect([...missing.checked]).toEqual(["6"]);
+ expect([...missing.checked]).toEqual(["1","6"]);
  const range=selectRange(first,rows,"12",true);
- expect(range.checked.size).toBe(8);
+ expect(range.checked.size).toBe(11);
  expect(range.checked.has("4")).toBe(false);
  expect(resetSelection().rangeStart).toBe("");
+});
+test("任务查询按组定位并保留日期分支、标签与原文子串",()=>{
+ const tags=Array.from({length:33},(_,i)=>"01812345-0000-7000-8000-"+String(i+1).padStart(12,"0"));
+ expect(taskTags(JSON.stringify(tags))).toEqual(tags);
+ const request=taskQuery({collection:"today",query:"eeF",group:"section",window:true,around:tags[0],tagId:tags[16],day:"2026-12-30",from:"2026-12-30T00:00:00.000Z",until:"2026-12-31T00:00:00.000Z"});
+ expect(request.anyFilters?.length).toBe(6);
+ expect(request.grouped).toBe(true);
+ expect(request.around).toBe(tags[0]);
+ expect(request.related?.value).toBe(tags[16]);
+ expect(request.filters[0]).toEqual({field:"title",op:"contains",value:"eeF"});
+});
+test("任务批量保留子项顺序，只核对丢失响应的原请求，续办不重发",async()=>{
+ const rows=Array.from({length:13},(_,i)=>({taskId:String(i),parentId:i?String(i-1):null,seriesId:null,revision:1}));
+ expect(batchOrder(rows,"delete").map(row=>row.taskId)).toEqual(rows.map(row=>row.taskId).reverse());
+ expect(batchOrder([...rows].reverse(),"restore")).toEqual(rows);
+ let sequence=0;
+ const committed=new Map<string,string[]>(),forgotten:string[]=[],progress=new Set<string>();
+ const api=createTasksClient(async(operation,input)=>{
+  const {requestId,items}=input as {requestId:string;items:{taskId:string}[]};
+  if(operation==="forget-write"){forgotten.push(requestId);return;}
+  if(operation==="outcome")return {outcome:"confirmed",operation:"commit",mutations:committed.get(requestId)!.map(entityId=>({entityId,typeKey:"task"})),result:committed.get(requestId)!.map(()=>2)};
+  if(operation!=="batch"||committed.has(requestId))throw Error("duplicate");
+  committed.set(requestId,items.map(item=>item.taskId));
+  if(requestId==="frame2")throw Error("lost");
+  return {requestId,records:items.map(({taskId})=>({taskId,revision:2}))};
+ },{allocateId:async()=>"frame"+ ++sequence});
+ const resume=()=>api.batch(rows.filter(row=>!progress.has(row.taskId)),{someday:true},"update",ids=>ids.forEach(id=>progress.add(id)));
+ expect(await resume().then(()=>"unexpected",error=>error.message)).toBe("lost");
+ expect(api.uncertain).toBe(true);
+ await api.reconcile();
+ await resume();
+ expect([...committed.values()].flat()).toEqual(rows.map(row=>row.taskId));
+ expect([...committed.keys()]).toEqual(forgotten);
+ expect(progress.size).toBe(13);
+});
+test("任务批量中断后结清已发帧，拒发申请期间失效的下一帧",async()=>{
+ const rows=Array.from({length:9},(_,index)=>({taskId:String(index),parentId:null,seriesId:null,revision:1}));
+ const operations:string[]=[],confirmed:string[]=[];
+ let allocations=0;
+ const api=createTasksClient(async(operation,input)=>{
+  operations.push(operation);
+  if(operation==="forget-write")return;
+  const {requestId,items}=input as {requestId:string;items:{taskId:string}[]};
+  return {requestId,records:items.map(({taskId})=>({taskId,revision:2}))};
+ },{allocateId:async()=>"frame"+ ++allocations});
+ expect(await api.batch(rows,{someday:true},"update",ids=>confirmed.push(...ids),()=>allocations<2)).toBe(false);
+ expect(operations).toEqual(["batch","forget-write"]);
+ expect(confirmed).toEqual(["0","1","2","3"]);
+ expect(api.uncertain).toBe(false);
 });
 test("批量日期只确认一次，失败保留，换选后不提交",async()=>{
  let scope="one",calls=0;

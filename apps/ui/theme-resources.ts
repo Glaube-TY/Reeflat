@@ -108,7 +108,7 @@ export async function readAppIcon(binding:Binding,path:string,current:()=>boolea
 export function installedTheme(row:ThemeRow,command:Command=invoke):ThemePackage{
  return {...row,revision:String(row.revision),issue:row.issue??row.syncError,async load(mode="system",system="light",current=()=>true,revoke=()=>{}){
   const definition=row.appearance;
-  if(!definition||definition.resources.length>256)throw Error("appearance_unavailable");
+  if(!definition)throw Error("appearance_unavailable");
   const declared=new Set(definition.resources);
   const read=resourceReader(row,current,command);
   let style:Partial<Record<Token,string>>|undefined;
@@ -157,17 +157,17 @@ export function installedTheme(row:ThemeRow,command:Command=invoke):ThemePackage
   return {style,icons:assets};
  }};
 }
-export async function listThemes(command:Command=invoke,current:()=>boolean=()=>true){
+export async function listThemes(command:Command=invoke,current:()=>boolean=()=>true,key?:string){
  const packages:ThemePackage[]=[];
  let cursor:string|undefined;
  const cursors=new Set<string>();
  do{
   if(!current())throw Error("appearance_cancelled");
-  const result=await command("platform.plugins.list",{kind:"theme",limit:16,...(cursor?{cursor}:{})});
+  const result=await command("platform.plugins.list",{kind:"theme",limit:16,key,...(cursor?{cursor}:{})});
   const page=result.result as {items:ThemeRow[];nextCursor?:string}|undefined;
   if(!result.ok||!page||!Array.isArray(page.items))throw Error("appearance_unavailable");
   for(const row of page.items)packages.push(installedTheme(row,command));
-  if(packages.length>256||page.nextCursor&&(cursors.has(page.nextCursor)||!page.items.length))throw Error("appearance_budget");
+  if(key&&page.nextCursor||page.nextCursor&&(cursors.has(page.nextCursor)||!page.items.length))throw Error("appearance_budget");
   cursor=page.nextCursor||undefined;
   if(cursor)cursors.add(cursor);
  }while(cursor);
@@ -175,26 +175,26 @@ export async function listThemes(command:Command=invoke,current:()=>boolean=()=>
 }
 
 export function themeDirectory(publish:(rows:ThemePackage[])=>void,command:Command=invoke){
- let generation=0,identity="",loaded="";
+ let generation=0,identity="",loaded="",cached:ThemePackage[]=[];
  return async (context:string,key:string|undefined,revision:string,allowed:boolean,visible=true)=>{
   const wanted=allowed&&context&&key&&key!==defaultTheme?JSON.stringify([context,key,revision]):"";
   const directory=wanted?JSON.stringify([context,revision]):"";
   const next=visible?wanted:"";
   if(loaded&&loaded!==directory){
-   loaded="";
+   loaded="";cached=[];
    publish([]);
   }
   if(identity===next)return;
   identity=next;
   const ticket=++generation;
-  if(!next||loaded===directory)return;
+  if(!next||loaded===directory&&cached.some(row=>row.key===key))return;
   const current=()=>ticket===generation;
   try{
-   const rows=await listThemes(command,current);
+   const rows=await listThemes(command,current,key);
    if(!current())return;
    if(rows.some(row=>row.context!==context))throw Error("appearance_context");
    loaded=directory;
-   publish(rows);
+   cached=rows;publish(rows);
   }catch{
    if(current())identity="";
   }

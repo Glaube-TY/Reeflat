@@ -1488,7 +1488,7 @@ fn desktop_workbench() -> Result<()> {
     assert_eq!(selected["workbenchState"], initial["state"]);
     assert_eq!(selected["selectionState"], read()["selectionState"]);
     assert_eq!(read()["activeWorkspaceId"], *workspace);
-    let blocked = json!({"pluginKey":"welcome","operation":"read","offset":0});
+    let blocked = json!({"pluginKey":"welcome","operation":"read"});
     assert!(
         api.invoke(
             &Context::default(),
@@ -1717,11 +1717,11 @@ fn desktop_workbench() -> Result<()> {
     let listing = call(
         &api,
         "platform.workspaces.panels",
-        json!({"pluginKey":"provider","operation":"read","offset":0}),
+        json!({"pluginKey":"provider","operation":"read"}),
     );
     assert_eq!(
         listing,
-        json!({"items":[{"workspaceId":workspace,"panelId":reference,"viewKey":"main"}],"nextOffset":null})
+        json!({"items":[{"workspaceId":workspace,"panelId":reference,"viewKey":"main"}],"nextCursor":null})
     );
     assert!(
         api.invoke(

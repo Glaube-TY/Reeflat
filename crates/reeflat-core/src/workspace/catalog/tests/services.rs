@@ -414,12 +414,28 @@ fn desktop_panel_move_is_idempotent_and_requires_a_canvas() -> Result<()> {
         let confirmed = call(api, change, moving.clone());
         assert_eq!(confirmed, call(api, change, moving.clone()));
         assert_eq!(rejected(&adding), Err(CONFLICT));
-        let after = read();
+        let after = call(
+            api,
+            "platform.workspaces.read",
+            json!({"workspaceId":notes["workspaceId"]}),
+        );
+        let destination = call(
+            api,
+            "platform.workspaces.read",
+            json!({"workspaceId":target}),
+        );
+        assert_eq!(after["state"], destination["state"]);
+        assert!(
+            !array(&after, "panels")
+                .iter()
+                .any(|panel| panel["panelId"] == notes["panelId"])
+        );
         assert_eq!(
             array(&initial, "panels").len(),
-            array(&after, "panels").len()
+            array(&after, "panels").len() + array(&destination, "panels").len()
         );
-        let member = array(&after, "panels")
+        assert_eq!(array(&destination, "panels").len(), 1);
+        let member = array(&destination, "panels")
             .iter()
             .find(|panel| panel["panelId"] == notes["panelId"])
             .unwrap();
@@ -537,14 +553,22 @@ fn workspace_restore_and_reparent_respect_capacity_and_instances() -> Result<()>
         let full = host.root.read_workbench()?;
         assert_eq!(array(&full, "panels").len(), 2048);
         let recover = json!({"action":"recover","workspaceId":source});
-        assert_eq!(change(recover.clone()), Err(LARGE));
-        assert_eq!(change(welcome), Err(LARGE));
+        assert_eq!(change(welcome), Err(CONFLICT));
         assert_eq!(host.root.read_workbench()?, full);
-        change(json!({"action":"removePanel","workspaceId":target,"panelId":second}))?;
         change(recover)?;
-        let recovered = host.root.read_workbench()?;
-        assert_eq!(array(&recovered, "panels").len(), 2048);
+        let snapshot = |workspace: &Value| {
+            host.root
+                .workbench_page(&json!({"workspaceId":workspace}), "")
+        };
+        let recovered = snapshot(source)?;
+        let restored = snapshot(&json!(target))?;
+        assert_eq!(array(&restored, "panels").len(), 2048);
+        assert_eq!(array(&recovered, "panels").len(), 1);
+        assert_eq!(recovered["panels"][0]["panelId"], first["panelId"]);
         assert!(array(&recovered, "displaced").is_empty());
+        change(json!({"action":"removePanel","workspaceId":target,"panelId":second}))?;
+        assert_eq!(array(&snapshot(&json!(target))?, "panels").len(), 2047);
+        assert_eq!(snapshot(source)?["panels"], recovered["panels"]);
         Ok(())
     })
 }
@@ -858,7 +882,10 @@ fn builtin_service_round_trip() -> Result<()> {
             .filter(|d| !d.provider.is_empty())
             .map(|d| (d.operation_id.clone(), d))
             .collect::<BTreeMap<_, _>>();
-        assert_eq!(descriptors.len(), 165);
+        assert_eq!(descriptors.len(), 167);
+        for operation in ["tasks/task-tags", "tasks/change-tag"] {
+            assert!(descriptors.contains_key(operation));
+        }
         println!(
             "SERVICE_DESCRIPTORS {}",
             serde_json::to_string(&descriptors)?
@@ -1289,6 +1316,58 @@ fn documents_and_references() -> Result<()> {
             "available"
         );
         note("task-links", json!({"id":file}))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn notes_branch_repair() -> Result<()> {
+    with_services(|_, api, notes, _| {
+        let call = |key: &str, payload| view_call(api, &notes, &format!("notes/{key}"), payload);
+        let complete = |key: &str, mut payload: Value| -> Result<Value> {
+            let mut done = None;
+            loop {
+                let page = call(key, payload.clone())?;
+                let Some(cursor) = page["loading"]["cursor"].as_str() else {
+                    return Ok(page);
+                };
+                let step = page["loading"]["completed"].as_i64().unwrap();
+                assert!(done.is_none_or(|previous| previous < step));
+                done = Some(step);
+                payload["continuation"] = json!(cursor);
+            }
+        };
+        let name = id()?;
+        let backlink = id()?;
+        let saved = call(
+            "create",
+            json!({"noteId":name,"requestId":id()?,"title":"旧标题","body":"内容","tags":["组"]}),
+        )?;
+        call(
+            "create",
+            json!({"noteId":backlink,"requestId":id()?,"title":"引用文档","body":"参考 [[旧标题]]","tags":["组"]}),
+        )?;
+        let related = json!({"kind":"backlinks","fileId":name});
+        let old = complete("workspace", related.clone())?;
+        assert_eq!(old["items"][0]["fileId"], backlink);
+        let text = string(&saved, "source").replace("旧标题", "新标题");
+        call(
+            "replace",
+            json!({"fileId":name,"requestId":id()?,"expectedRevision":1,"expectedVersionId":saved["versionId"],"source":text}),
+        )?;
+        let publish = json!({"fileId":name,"revision":2});
+        assert_eq!(complete("publish", publish.clone())?["status"], "ready");
+        assert_eq!(complete("publish", publish)?["status"], "ready");
+        let updated = call("read", json!({"fileId":backlink}))?;
+        assert_eq!(updated["revision"], 2);
+        assert!(string(&updated, "text").contains("[[新标题]]"));
+        let new = complete("workspace", related)?;
+        assert_eq!(new["items"][0]["fileId"], backlink);
+        let tags = complete("workspace", json!({"kind":"tags","query":""}))?;
+        assert_eq!(tags["items"], json!([{"name":"组","count":2}]));
+        let search = complete("workspace", json!({"kind":"search","query":"参考"}))?;
+        assert_eq!(search["items"][0]["fileId"], backlink);
+        println!("notes-branch old=1 new=2 replay=2 backlinks=1 tags=2 search=1");
         Ok(())
     })
 }

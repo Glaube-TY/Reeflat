@@ -117,9 +117,9 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  function Panel(props:{tab:SettingsTab}){
   const {key,page:Component}=props.tab,mounted=mountedTabs.get(key)!;
   effect(()=>{if(selected()===key)mounted.set(true);});
-  return <View role="tabpanel" accessibilityElementsHidden={selected()!==key} style={{display:selected()===key?"flex":"none",pointerEvents:selected()===key?"auto":"none",flex:1}}><Scroll testID={"settings-content-"+key}>
+  return <View role="tabpanel" accessibilityElementsHidden={selected()!==key} style={{display:selected()===key?"flex":"none",pointerEvents:selected()===key?"auto":"none",flex:1}}>{key==="extensions"?<View testID="settings-content-extensions" style={{flex:1,minHeight:0,width:Math.max(0,size()-2-railWidth()),paddingHorizontal:narrow()?16:28,paddingTop:narrow()?12:16}}>{mounted()&&<Component scope={scope}/>}</View>:<Scroll testID={"settings-content-"+key}>
    <View style={{width:size()-2-railWidth(),paddingHorizontal:narrow()?16:28,paddingVertical:narrow()?12:16,gap:narrow()?16:20}}>{mounted()&&<Component scope={scope}/>}</View>
-  </Scroll></View>;
+  </Scroll>}</View>;
  }
  presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top,beforeClose,initialFocus:focus,returnFocus:()=>requestAnimationFrame(restore),
  content:()=><View role="dialog" style={{flexDirection:narrow()?"column":"row",width:size(),height:Math.min(680,windowSize().height-top-48),borderRadius:16,borderCurve:"continuous",overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border,boxShadow:theme()["dialog-shadow"]}}>

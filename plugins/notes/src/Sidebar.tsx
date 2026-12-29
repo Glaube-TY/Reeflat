@@ -2,7 +2,7 @@ import {View,Text,Scroll,signal,cleanup,effect,untracked,type ViewRef} from "nsh
 import type {JSX} from "nsh/jsx-runtime";
 import {Input} from "../../../apps/ui/FormControls";
 import {Button,Icon,ring} from "../../../apps/ui/ShellControls";
-import {VirtualList} from "../../../apps/ui/SharedControls";
+import {StreamList,streamWindow,type WindowRequest} from "../../../apps/ui/StreamList";
 import {DocumentIcon} from "../../../apps/ui/DocumentIcon";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import type {Point} from "../../../apps/ui/layers";
@@ -10,8 +10,10 @@ import {translate} from "../i18n/messages.mts";
 import type {NotesClient,NoteRow,NoteTag} from "./client";
 import {noteSettings,type NotePreferences} from "./Settings";
 
-type Branch={items:NoteRow[];version:string;filter:string;tags?:NoteTag[];next?:string|null;busy?:boolean;error?:boolean};
-type Entry={key:string;depth:number;row?:NoteRow;tag?:NoteTag;branch?:string};
+type BranchItem=NoteRow|NoteTag;
+const identity=(row:BranchItem)=>"fileId" in row?row.fileId:row.name;
+type Branch={window:ReturnType<typeof streamWindow<BranchItem>>;version:string;filter:string;request:number};
+type Entry={key:string;depth:number;row?:NoteRow;tag?:NoteTag;branch?:string;owner?:string;back?:boolean};
 const tabs=["documents","outline","tags"] as const;
 type Tab=typeof tabs[number];
 type Controls={showTag:(tag:string)=>void;reveal:()=>void};
@@ -28,53 +30,55 @@ export function NotesSidebar(p:{api:NotesClient;preferences:NotePreferences;id:s
  let timer:ReturnType<typeof setTimeout>,composing=false,origin:ViewRef,scroll:(index:number)=>void,locating=0;
  const size=()=>p.touch?48:32,rowHeight=()=>p.touch?48:30;
  const invalidate=()=>revision.set(untracked(revision)+1);
- cleanup(()=>{clearTimeout(timer);reader.abort();locating++;});
+ cleanup(()=>{clearTimeout(timer);reader.abort();locating++;for(const key of branches.keys())forget(key);});
  let last="";
- const pending=new Set<string>();
- async function readBranch<T>(request:(cursor?:string)=>Promise<{items:T[];nextCursor:string|null}>,cursor:string|undefined,limit:number,abort:AbortSignal){
-  const page=await request(cursor);
-  while(!abort.aborted&&page.nextCursor&&page.items.length<limit){
-   const next=await request(page.nextCursor);
-   page.items.push(...next.items);page.nextCursor=next.nextCursor;
-   if(!next.items.length)break;
-  }
-  return page;
- }
- async function load(key:string,more=false,refresh=false){
+ async function load(key:string,around?:string){
   const filter=key==="tags"||key==="search"?query():"";
-  let before=branches.get(key);
-  if(before&&before.filter!==filter){
-   pending.delete(key);before=undefined;
-  }
-  if(before&&before.version!==last)refresh=true;
-  if(before?.busy){if(refresh)pending.add(key);return;}
-  if(!refresh&&before&&!before.error&&(!more||!before.next))return;
-  const branch:Branch=before??{items:[],version:last,filter},cursor=refresh?undefined:branch.next??undefined,abort=reader.signal;
-  branches.set(key,branch);branch.version=last;branch.busy=true;branch.error=false;invalidate();
-  try{
-   if(key==="tags"){
-    const page=await readBranch<NoteTag>(next=>p.api.tags(filter,next,undefined,abort),cursor,refresh?branch.tags?.length??0:0,abort);
-    if(abort.aborted)return;
-    branch.tags=refresh?page.items:[...branch.tags??[],...page.items];branch.next=page.nextCursor;
-   }else{
-    const page=await readBranch<NoteRow>(next=>key.startsWith("#")?p.api.collection({kind:"tag",tag:key.slice(1)},next,undefined,abort):
-     key==="search"?p.api.collection({kind:"search",query:filter},next,undefined,abort):p.api.children(key||null,next,undefined,abort),cursor,refresh?branch.items.length:0,abort);
-    if(abort.aborted)return;
-    if(refresh)branch.items=page.items;else branch.items.push(...page.items);
-    branch.next=page.nextCursor;
-    if(!refresh&&!key&&!cursor&&page.items.length)p.first(page.items[0]);
-   }
-  }catch{if(!abort.aborted)branch.error=true;}
-  finally{branch.busy=false;if(!abort.aborted&&branches.get(key)===branch){invalidate();if(pending.delete(key)&&p.visible&&(key===root()||expanded().has(key)))void load(key,false,true);}}
+  let branch=branches.get(key);
+  if(branch&&branch.filter!==filter){branch.window.cancel();branches.delete(key);branch=undefined;}
+  if(!branch){
+   branch={filter,version:last,window:streamWindow<BranchItem>(identity),request:0};
+   branches.set(key,branch);
+  }else if(branch.version===last&&(!around||branch.window.rows().some(row=>"fileId" in row&&row.fileId===around)))return;
+  const window=branch.window,ticket=++branch.request;
+  const read=({cursor,signal,around}:WindowRequest)=>{
+   if(key==="tags")return p.api.tags(filter,cursor,undefined,signal,around);
+   if(key.startsWith("#"))return p.api.collection({kind:"tag",tag:key.slice(1)},cursor,undefined,signal,around);
+   if(key==="search")return p.api.collection({kind:"search",query:filter},cursor,undefined,signal,around);
+   return p.api.children(key||null,cursor,undefined,signal,around);
+  };
+  const refresh=!!window.page()&&!around;
+  branch.version=last;
+  invalidate();
+  if(refresh)await window.refresh(read);else await window.start(read,around);
+  if(reader.signal.aborted||branches.get(key)!==branch||branch.request!==ticket)return;
+  if(refresh&&window.error()&&!window.busy())await window.start(read);
+  if(reader.signal.aborted||branches.get(key)!==branch||branch.request!==ticket)return;
+  const first=window.rows()[0];
+  if(!refresh&&!around&&!key&&first&&"fileId" in first)p.first(first);
+ }
+ function advance(key:string,back=false,manual=false){
+  const window=branches.get(key)?.window;
+  if(!window||window.busy())return;
+  if(window.error()){if(manual)void window.retry();return;}
+  if(back)void window.previous();else void window.next();
+ }
+ function forget(key:string){
+  branches.get(key)?.window.cancel();
+  branches.delete(key);
  }
  const root=()=>tab()==="tags"?"tags":query()?"search":"";
  function reset(){
+  for(const key of branches.keys())if(tab()==="outline"||key!==root()&&(key.startsWith("#")!==(tab()==="tags")||!expanded().has(key)||root()==="search"))forget(key);
   invalidate();failed.set(false);
   if(tab()==="outline"){p.query(query());return;}
   const page=tab(),key=root();
   void load(key).then(()=>{
    if(reader.signal.aborted||!p.visible||tab()!==page||root()!==key||key==="search")return;
-   for(const child of expanded())if(child.startsWith("#")===(page==="tags"))void load(child);
+   for(const item of entries()){
+    const child=item.row?.fileId??item.key;
+    if((item.row||item.tag)&&expanded().has(child)&&child.startsWith("#")===(page==="tags"))void load(child);
+   }
   });
  }
  function switchTo(next:Tab){
@@ -82,40 +86,69 @@ export function NotesSidebar(p:{api:NotesClient;preferences:NotePreferences;id:s
  }
  function search(value:string){
   drafts.set({...drafts(),[tab()]:value});clearTimeout(timer);
+  if(tab()!=="outline"&&value.trim()!==query()){
+   locating++;
+   for(const key of branches.keys())if(branches.get(key)?.window.busy())forget(key);
+  }
   if(!composing)timer=setTimeout(()=>{locating++;nodes.clear();query.set(value.trim());reset();},200);
  }
  function toggle(key:string){
   const next=new Set(expanded());
   if(!next.delete(key)){next.add(key);if(root()!=="search")void load(key);}
+  else forget(key);
   expanded.set(next);
  }
  function entries(){
   revision();
   const list:Entry[]=[],seen=new Set<string>(),search=root()==="search";
   function visit(key:string,depth:number){
-   const branch=branches.get(key);
-   if(!branch||seen.has(key))return;
+   const window=branches.get(key)?.window;
+   if(!window||seen.has(key))return;
    seen.add(key);
-   for(const tag of branch.tags??[]){
-    const group="#"+tag.name;
-    list.push({key:group,depth,tag});
-    if(expanded().has(group))visit(group,depth+1);
+   const rows=window.rows();
+   if(window.back())list.push({key:"back:"+key+":"+(rows.length?identity(rows[0]):""),depth,branch:key,back:true});
+   const children=new Map<string|null,NoteRow[]>();
+   for(const item of window.rows()){
+    if("fileId" in item){
+     const parent=search&&item.parentId&&window.rows().some(row=>"fileId" in row&&row.fileId===item.parentId)?item.parentId:null;
+     const siblings=children.get(parent)??[];
+     siblings.push(item);
+     children.set(parent,siblings);
+    }else{
+     const group="#"+item.name;
+     list.push({key:group,depth,tag:item,owner:key});
+     if(expanded().has(group))visit(group,depth+1);
+    }
    }
-   function append(parent:string|null){
-    for(const row of branch!.items){
-     if(search&&row.parentId!==parent)continue;
+   const visible=new Set<string>();
+   function append(parent:string|null,level:number){
+    for(const row of children.get(parent)??[]){
      const id=row.fileId;
-     list.push({key:key+"/"+id,depth:search?seen.size-1:depth,row});
+     if(visible.has(id))continue;
+     visible.add(id);
+     list.push({key:key+"/"+id,depth:level,row,owner:key});
      if(!key.startsWith("#")&&expanded().has(id)){
-      if(search&&!seen.has(id)){seen.add(id);append(id);seen.delete(id);}
-      else if(!search)visit(id,depth+1);
+      if(search)append(id,level+1);else visit(id,level+1);
      }
     }
    }
-   append(null);
-   if(branch.busy&&!branch.items.length&&!branch.tags?.length||branch.error||branch.next)list.push({key:"more:"+key,depth,branch:key});
+   append(null,depth);
+   if(window.busy()&&!window.rows().length||window.error()||window.more())list.push({key:"more:"+key+":"+(rows.length?identity(rows.at(-1)!):""),depth,branch:key});
   }
-  visit(root(),0);return list;
+  visit(root(),0);
+  return list;
+ }
+ function mark(id:string){
+  const rows=entries(),row=rows.find(item=>item.key===id);
+  if(row?.owner!==undefined)branches.get(row.owner)?.window.mark(row.row?.fileId??row.tag!.name);
+  const keys=new Set(rows.map(item=>item.key));
+  for(const key of nodes.keys())if(!keys.has(key))nodes.delete(key);
+  const parents=new Set(rows.map(item=>item.row?.fileId??item.key));
+  for(const key of branches.keys())if(key!==root()&&!parents.has(key)&&!branches.get(key)?.window.busy())forget(key);
+ }
+ function edge(back:boolean){
+  const row=entries().at(back?0:-1);
+  if(row?.branch!==undefined&&!!row.back===back)advance(row.branch,back);
  }
  async function reveal(){
   if(!p.id)return;
@@ -133,13 +166,9 @@ export function NotesSidebar(p:{api:NotesClient;preferences:NotePreferences;id:s
     if(ticket!==locating||abort.aborted)return;
     const key=row.parentId??"";
     if(key)expanded.set(new Set(expanded()).add(key));
-    if(branches.get(key)?.busy)await new Promise<void>(resolve=>{const poll=()=>{if(abort.aborted||!branches.get(key)?.busy)resolve();else setTimeout(poll,30);};poll();});
+    await load(key,row.fileId);
     if(ticket!==locating||abort.aborted)return;
-    if(branches.get(key)?.version!==last)await load(key);
-    while(ticket===locating&&!abort.aborted&&!branches.get(key)?.items.some(item=>item.fileId===row.fileId)){
-     if(!branches.get(key)?.next||branches.get(key)?.error)throw Error("missing");
-     await load(key,true);
-    }
+    if(!branches.get(key)?.window.rows().some(item=>"fileId" in item&&item.fileId===row.fileId))throw Error("missing");
    }
    if(!abort.aborted&&ticket===locating)scroll?.(entries().findIndex(item=>item.row?.fileId===id));
   }catch{if(!abort.aborted&&ticket===locating)failed.set(true);}
@@ -161,7 +190,7 @@ export function NotesSidebar(p:{api:NotesClient;preferences:NotePreferences;id:s
   const rows=entries();
   for(let next=index+direction;next>=0&&next<rows.length;next+=direction){
    const target=rows[next];
-   if(target.branch!==undefined){void load(target.branch,true);return;}
+   if(target.branch!==undefined){advance(target.branch,target.back,true);return;}
    if(!target.row)continue;
    scroll?.(next);setTimeout(()=>nodes.get(target.key)?.focus(),0);return;
   }
@@ -169,16 +198,18 @@ export function NotesSidebar(p:{api:NotesClient;preferences:NotePreferences;id:s
  function render(entry:Entry,index:number){
   const {row,tag,depth,key}=entry;
   if(!row&&!tag){
-   const branch=()=>{revision();return branches.get(entry.branch!);};
-   return <View onLayout={()=>{if(branch()?.next&&!branch()?.error&&!branch()?.busy)void load(entry.branch!,true);}}>{branch()?.error&&<Text role="alert" style={{color:theme().danger}}>{t("cannotReadResultsYourSearchIsKept")}</Text>}
-    <Button label={t(branch()?.busy?"loading":branch()?.error?"retry":"moreNotes")} variant="text" disabled={branch()?.busy} press={()=>load(entry.branch!,true)}/></View>;
+   const window=()=>{revision();return branches.get(entry.branch!)?.window;};
+   return <View onLayout={()=>{if(!entry.back&&entry.branch!==root()&&(window()?.rows().length??0)<10)advance(entry.branch!);}}>
+    {!!window()?.error()&&<Text role="alert" style={{color:theme().danger}}>{t("cannotReadResultsYourSearchIsKept")}</Text>}
+    <Button label={t(window()?.busy()?"loading":window()?.error()?"retry":"moreNotes")} variant="text" disabled={window()?.busy()} press={()=>advance(entry.branch!,entry.back,true)}/></View>;
   }
-  if(tag)return <View class="flex-row items-center" role="button" focusable focusVisibleStyle={ring(2)} accessibilityLabel={tag.name} onPress={()=>toggle(key)} style={{height:size(),gap:6,paddingHorizontal:4}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
+  const restore=()=>{const child=row?.fileId??key;if(root()!=="search"&&expanded().has(child)&&!branches.has(child))void load(child);};
+  if(tag)return <View onLayout={restore} class="flex-row items-center" role="button" focusable focusVisibleStyle={ring(2)} accessibilityLabel={tag.name} onPress={()=>toggle(key)} style={{height:size(),gap:6,paddingHorizontal:4}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
     <Icon name={expanded().has(key)?"reeflat-chevron-down":"reeflat-chevron-right"} size={14}/><Icon name="reeflat-tag" size={15}/>
     <Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,color:theme().text}}>{tag.name}</Text>{p.preferences.values().show_tag_counts&&<Text style={{color:theme()["text-muted"]}}>{tag.count}</Text>}</View>;
   const id=row!.fileId,title=row!.title||t("untitled"),selected=()=>p.id===id;
   let node:ViewRef;
-  return <View class="flex-row items-center" style={{paddingLeft:Math.min(depth,4)*16,borderRadius:10,backgroundColor:p.single&&selected()?theme()["accent-soft"]:"transparent"}} onContextMenu={event=>p.menu(row!,event.pagePosition,node)}>
+  return <View onLayout={restore} class="flex-row items-center" style={{paddingLeft:Math.min(depth,4)*16,borderRadius:10,backgroundColor:p.single&&selected()?theme()["accent-soft"]:"transparent"}} onContextMenu={event=>p.menu(row!,event.pagePosition,node)}>
    {tab()==="documents"&&<Button variant="icon" icon={expanded().has(id)?"reeflat-chevron-down":"reeflat-chevron-right"} label={t(expanded().has(id)?"collapse":"expand")+title} size={14} width={p.touch?48:16} height={rowHeight()} press={()=>toggle(id)}/>}
    <View ref={element=>{node=element;nodes.set(key,node);}} role="button" focusable accessibilityLabel={title} class="flex-1 flex-row items-center" captureKeys={["ArrowUp","ArrowDown"]}
     onKeyDown={event=>{if(!event.isComposing&&["ArrowUp","ArrowDown"].includes(event.key))navigate(index,event.key==="ArrowUp"?-1:1);}}
@@ -208,7 +239,7 @@ export function NotesSidebar(p:{api:NotesClient;preferences:NotePreferences;id:s
    </View>)}
   </View>}
   {failed()&&<Button variant="text" label={t("cannotRevealTheCurrentNote")} press={reveal}/>}
-  {tab()==="outline"?<Scroll class="flex-1">{p.outline()}</Scroll>:entries().length?<VirtualList rows={entries()} render={render} identify={item=>item.key} bind={move=>scroll=move} onEnd={()=>{const key=entries().at(-1)?.branch;if(key!==undefined&&!branches.get(key)?.error)void load(key,true);}}/>:
+  {tab()==="outline"?<Scroll class="flex-1">{p.outline()}</Scroll>:entries().length?<StreamList rows={entries()} render={render} identify={item=>item.key} estimatedItemSize={rowHeight()} bind={move=>scroll=move} onStart={()=>edge(true)} onEnd={()=>edge(false)} onVisible={mark}/>:
    <View class="flex-1">{(tab()==="tags"||!!query())&&<Text style={{fontSize:13,color:theme()["text-muted"]}}>{t(tab()==="tags"?query()?"noMatchingTags":"noTagsYet":"noMatchingNotes")}</Text>}</View>}
   {tab()==="documents"&&<>
    {!!p.importError&&<Text role="alert" style={{fontSize:13,color:theme().danger}}>{p.importError}</Text>}

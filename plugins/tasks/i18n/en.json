@@ -1,7 +1,11 @@
 {
   "tasks.reminderRegistration": "Reminder scheduled · {0}",
   "tasks.reminderCollision": "{0} reminders scheduled for this time. {1}",
-  "tasks.8Selected": "{0} / 8 selected",
+  "tasks.selectionCount": "{0} selected",
+  "tasks.batchProgress": "Processed {0} / {1}",
+  "tasks.continueBatch": "Resume batch",
+  "tasks.previousTasks": "Load previous tasks",
+  "tasks.moreAssignedTags": "View next assigned tags",
   "tasks.action": "Action",
   "tasks.actions": "Actions: ",
   "tasks.activeReminders": "Active reminders",

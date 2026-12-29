@@ -1,9 +1,9 @@
 import {openFile,newId,rejectOperation,beginFileWrite,appendFileWrite,fileWriteState,readFileWriteChunk,commitFileWrite,readFileChunk,readTextFile,writeTextFile,materializeFile,prepareTextFileEdits,listFiles,loadData,saveData,pendingScopedData,reconcileScopedData,cancelScopedData,forgetScopedData} from '@reeflat/plugin';
-import {referenceTitle,referenceMarkdown,relativeReference,resolveRelative,markdownReferences} from '../../../packages/markdown/src/references.ts';
-import {notePaths,titleKey} from './paths.ts';
+import {referenceTitle,referenceMarkdown,relativeReference,resolveRelative} from '../../../packages/markdown/src/references.ts';
+import {proposedPaths,titleKey} from './paths.ts';
 import {isReeflatId} from '../../../packages/contracts/src/index.ts';
 import {resolveWiki,wikiTarget,wikiMarkdown,validWikiTarget,rewrittenWikiTarget} from '../../../packages/markdown/src/wikilinks.ts';
-import {parseNote,utf8Length} from './markdown.ts';
+import {utf8Length} from './markdown.ts';
 import {createAssetService} from '../../../sdk/plugin/assets.js';
 const {registerAssets,assetRecord,currentAsset,assetPath}=createAssetService('application/vnd.reeflat.note-resource+json');
 async function reconcileRepairs(){for(const value of await pendingScopedData()){if(value.scope!=='device'||!value.path.startsWith('reference-rewrites/')&&!value.path.startsWith('reference-locations/'))continue;if(value.status==='uploading')await cancelScopedData(value.requestId);else {const outcome=await reconcileScopedData(value.requestId);if(outcome?.status!=='committed'&&outcome?.status!=='rejected')rejectOperation('plugin_outcome_unknown');await forgetScopedData(value.requestId);}}}
@@ -41,48 +41,59 @@ export async function prepareReferenceLocation(fileId,revision,tree){
  await reconcileRepairs();
  const path='reference-locations/'+fileId+'/'+revision+'.json';
  if(await loadData(path,{scope:'device'})!==null)return;
- if(tree.nodes.size>512)return;
- const paths=notePaths(tree.nodes),versions=[...tree.nodes].map(([id,note])=>[id,id===fileId?revision:note.revision]);
- await saveData(path,{job:{paths:[...paths],versions}},{scope:'device',requestId:await newId()});
+ const prior=tree.nodes.get(fileId);
+ if(!prior||prior.revision+1!==revision)rejectOperation('conflict');
+ const job={fileId,oldVersion:prior.versionId,oldRevision:prior.revision,newRevision:revision,title:prior.title,parentId:prior.parentId};
+ await saveData(path,{job},{scope:'device',requestId:await newId()});
 }
 
 export async function referenceLocation(input,tree){
  if(input.revision<2||!tree.nodes.has(input.fileId))return null;
  await reconcileRepairs();
  const path='reference-locations/'+input.fileId+'/'+input.revision+'.json',control=await loadData(path,{scope:'device'});
- if(control===null)return null;
- const job=control?.job;if(!control||!Object.hasOwn(control,'job')||job!==null&&(!job||!Array.isArray(job.paths)||!Array.isArray(job.versions)||job.paths.length>512||job.versions.length!==job.paths.length||job.paths.some(row=>!Array.isArray(row)||row.length!==2||!isReeflatId(row[0])||typeof row[1]!=='string'||!row[1].startsWith('docs/'))||job.versions.some(row=>!Array.isArray(row)||row.length!==2||!isReeflatId(row[0])||!Number.isSafeInteger(row[1])||row[1]<1)))rejectOperation('invalid_argument');
- if(job===null)return null;const paths=new Map(job.paths),versions=new Map(job.versions);if(paths.size!==job.paths.length||versions.size!==paths.size||[...paths.keys()].some(id=>!versions.has(id)))rejectOperation('invalid_argument');
- return {paths,versions,finish:async()=>{await loadData(path,{scope:'device'});await saveData(path,{job:null},{scope:'device',requestId:await newId()});}};
+ if(control===null||control.job===null)return null;
+ const job=control.job,current=tree.nodes.get(input.fileId);
+ if(!job||job.fileId!==input.fileId||!isReeflatId(job.oldVersion)||job.oldRevision+1!==job.newRevision||
+    job.newRevision!==input.revision||typeof job.title!=='string'||job.parentId!==null&&!isReeflatId(job.parentId))rejectOperation('invalid_argument');
+ if(current.revision!==job.newRevision)rejectOperation('conflict');
+ const paths=proposedPaths(tree.nodes,job);
+ return {paths,version:current.versionId,finish:async()=>{
+  const saved=await loadData(path,{scope:'device'});
+  if(saved?.job?.oldVersion!==job.oldVersion)rejectOperation('conflict');
+  await saveData(path,{job:null},{scope:'device',requestId:await newId()});
+ }};
 }
 
-const referenceCache=new Map();let referenceCacheUnits=0;
-async function referenceEdits(node,paths,readSource,before){
- let cached=referenceCache.get(node.fileId);if(cached?.revision!==node.revision){const source=await readSource(node.fileId,node.revision),note=parseNote(source,node.fileId);cached={revision:node.revision,bodyStart:note.bodyStart,refs:markdownReferences(note.body)};const size=cached.refs.reduce((sum,reference)=>sum+reference.href.length+64,0);if(referenceCache.has(node.fileId)){referenceCacheUnits-=referenceCache.get(node.fileId).units;referenceCache.delete(node.fileId);}if(size<=32768){while(referenceCache.size>=512||referenceCacheUnits+size>131072){const oldest=referenceCache.keys().next().value;referenceCacheUnits-=referenceCache.get(oldest).units;referenceCache.delete(oldest);}cached.units=size;referenceCache.set(node.fileId,cached);referenceCacheUnits+=size;}}
+export async function referenceEdits(node,paths,links,before,targets,inspectOnly=false){
  const changes=[];
- for(const reference of cached.refs){
+ for(const reference of links){
   let href;
-  if(reference.kind==='note')href=rewrittenWikiTarget(node.fileId,reference.href,paths,before);
+  if(reference.kind==='note'){
+   const id=before&&resolveWiki(before.get(node.fileId),reference.href,before)||resolveWiki(paths.get(node.fileId),reference.href,paths);
+   if(id)targets.add(id);
+   if(inspectOnly)continue;
+   href=rewrittenWikiTarget(node.fileId,reference.href,paths,before);
+  }else if(inspectOnly)continue;
   else{
    let asset;
    try{asset=await assetRecord(reference.id);}
    catch(error){if(error?.code==='not_found')continue;throw error;}
    href=relativeReference(paths.get(node.fileId),assetPath(asset));
   }
-  if(href&&href!==reference.href)changes.push({from:cached.bodyStart+reference.from,to:cached.bodyStart+reference.to,text:href});
+  if(href&&href!==reference.href)changes.push({start:reference.from,end:reference.to,text:href});
  }
- if(!changes.length)return [];const source=await readSource(node.fileId,node.revision);return changes.map(edit=>({start:utf8Length(source.slice(0,edit.from)),end:utf8Length(source.slice(0,edit.to)),text:edit.text}));
+ return changes;
 }
 
-export async function repairReferenceFile(node,paths,readSource,before){
+export async function repairReferenceFile(node,paths,links,before,targets){
  await reconcileRepairs();const jobPath='reference-rewrites/'+node.fileId+'.json';let control=await loadData(jobPath,{scope:'device'}),job=control?.job,edits;
  if(control!==null&&(!control||!Object.hasOwn(control,'job')||job&&(!isReeflatId(job.fileId)||job.fileId!==node.fileId||!isReeflatId(job.fileRequest)||!Number.isSafeInteger(job.baseRevision))))rejectOperation('invalid_argument');
- if(!job){edits=await referenceEdits(node,paths,readSource,before);if(!edits.length)return false;job={fileId:node.fileId,fileRequest:await newId(),baseRevision:node.revision};await saveData(jobPath,{job},{scope:'device',requestId:await newId()});}
+ if(!job){edits=await referenceEdits(node,paths,links,before,targets);if(!edits.length)return false;job={fileId:node.fileId,fileRequest:await newId(),baseRevision:node.revision};await saveData(jobPath,{job},{scope:'device',requestId:await newId()});}
  const finish=async()=>{await loadData(jobPath,{scope:'device'});await saveData(jobPath,{job:null},{scope:'device',requestId:await newId()});};
  let state;try{state=await fileWriteState(job.fileRequest);}catch(error){if(error?.code!=='not_found')throw error;}
  if(state?.status==='unknown'&&!state.fileId)state=undefined;
  if(!state){
-  if(node.revision!==job.baseRevision){await finish();return true;}edits??=await referenceEdits(node,paths,readSource,before);if(!edits.length){await finish();return true;}
+  if(node.revision!==job.baseRevision){await finish();return true;}edits??=await referenceEdits(node,paths,links,before,targets);if(!edits.length){await finish();return true;}
   const selected=[];let bytes=0;for(const edit of edits){const size=utf8Length(JSON.stringify(edit));if(bytes+size>6000)break;selected.push(edit);bytes+=size;}if(!selected.length)rejectOperation('body_too_large');
   state=await prepareTextFileEdits({fileId:node.fileId,requestId:job.fileRequest,expectedRevision:job.baseRevision,edits:selected});
  }

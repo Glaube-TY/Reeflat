@@ -501,8 +501,77 @@ pub(super) fn workbench_state(g: &Generation, state: &Connection) -> Result<Stri
         g.core_id, g.state_id, epoch, revision
     ]))?))
 }
+pub(super) fn panel_directory(db: &Connection) -> Result<()> {
+    let version: i64 = db.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
+    if !db
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='panel_directory'",
+        )?
+        .exists([])?
+    {
+        db.execute_batch("
+            CREATE TEMP TABLE panel_directory(panel TEXT PRIMARY KEY,workspace TEXT NOT NULL,module TEXT NOT NULL,view TEXT NOT NULL,stamp INTEGER NOT NULL,detached INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE INDEX temp.board_members ON panel_directory(workspace,stamp,panel);
+            CREATE INDEX temp.board_route ON panel_directory(module,view,detached,stamp,panel);
+            CREATE INDEX temp.board_provider ON panel_directory(module,detached,panel);
+            CREATE INDEX temp.board_orphans ON panel_directory(detached,panel);
+            CREATE TEMP TABLE board_version(source INTEGER NOT NULL);
+            CREATE TEMP TRIGGER observe_panel_insert AFTER INSERT ON main.workspace_panels WHEN NEW.deleted_at IS NULL BEGIN
+                INSERT OR REPLACE INTO panel_directory SELECT NEW.panel_id,NEW.workspace_id,NEW.module_key,NEW.view_key,NEW.created_at,deleted_at IS NOT NULL FROM workspaces WHERE workspace_id=NEW.workspace_id;
+            END;
+            CREATE TEMP TRIGGER observe_panel_update AFTER UPDATE ON main.workspace_panels BEGIN
+                DELETE FROM panel_directory WHERE panel=OLD.panel_id;
+                INSERT INTO panel_directory SELECT NEW.panel_id,NEW.workspace_id,NEW.module_key,NEW.view_key,NEW.created_at,deleted_at IS NOT NULL FROM workspaces WHERE workspace_id=NEW.workspace_id AND NEW.deleted_at IS NULL;
+            END;
+            CREATE TEMP TRIGGER observe_panel_delete AFTER DELETE ON main.workspace_panels BEGIN
+                DELETE FROM panel_directory WHERE panel=OLD.panel_id;
+            END;
+            CREATE TEMP TRIGGER observe_board_update AFTER UPDATE OF deleted_at ON main.workspaces BEGIN
+                UPDATE panel_directory SET detached=NEW.deleted_at IS NOT NULL WHERE workspace=NEW.workspace_id;
+            END;")?;
+    }
+    if !db
+        .prepare_cached("SELECT 1 FROM board_version WHERE source=?")?
+        .exists([version])?
+    {
+        db.execute_batch("DELETE FROM board_version; DELETE FROM panel_directory;
+            INSERT INTO panel_directory SELECT panel_id,workspace_id,module_key,view_key,p.created_at,w.deleted_at IS NOT NULL FROM workspace_panels p JOIN workspaces w USING(workspace_id) WHERE p.deleted_at IS NULL;")?;
+        db.execute("INSERT INTO board_version VALUES(?)", [version])?;
+    }
+    Ok(())
+}
 impl Root {
+    pub(super) fn page_ticket(&self, scope: &Value, last: &str, reverse: bool) -> Result<Value> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as url;
+        let payload = encode(&(scope, last, reverse))?;
+        let tag = ring::hmac::sign(&self.cursor_key, &payload);
+        Ok(json!(format!(
+            "{}.{}",
+            url.encode(payload),
+            url.encode(tag.as_ref())
+        )))
+    }
+    pub(super) fn page_seek(&self, scope: &Value, token: &Value) -> Result<Option<(String, bool)>> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as url;
+        if token.is_null() {
+            return Ok(None);
+        }
+        let (body, mac) = token
+            .as_str()
+            .and_then(|s| s.split_once('.'))
+            .ok_or(INVALID)?;
+        let payload = url.decode(body).map_err(|_| INVALID)?;
+        let tag = url.decode(mac).map_err(|_| INVALID)?;
+        ring::hmac::verify(&self.cursor_key, &payload, &tag).map_err(|_| INVALID)?;
+        let (identity, key, reverse): (Value, String, bool) =
+            serde_json::from_slice(&payload).map_err(|_| INVALID)?;
+        require(identity == *scope, CONFLICT)?;
+        Ok(Some((key, reverse)))
+    }
     pub fn read_workbench(&self) -> Result<Value> {
+        self.workbench_page(&Value::Null, "")
+    }
+    pub(super) fn workbench_page(&self, request: &Value, active: &str) -> Result<Value> {
         let stores = self.inner.lock().unwrap();
         stores.check()?;
         let tx = stores.db[1].unchecked_transaction()?;
@@ -511,44 +580,164 @@ impl Root {
             require(service::valid_preferences(v) && v["revision"] != 0, BAD)?
         }
         let preferences=prefs.unwrap_or_else(||json!({"id":null,"revision":0,"globalThemeKey":"reeflat-default","workspaceSidebarVisible":true,"panelHeadersVisible":true}));
-        let conflicts=tx.prepare("SELECT type,entity_id FROM sync_entity_clock WHERE domain='platform' AND type IN ('workspace','workspace-panel','user-preferences') AND length(conflicts)>4")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        let mut workspaces = database::rows(
-            &tx,
-            "SELECT workspace_id AS id,name FROM workspaces WHERE deleted_at IS NULL ORDER BY position,workspace_id",
-        )?;
-        let mut panels = database::rows(
-            &tx,
-            "SELECT p.workspace_id AS workspaceId,p.panel_id AS panelId,p.module_key AS moduleKey,p.view_key AS viewKey FROM workspace_panels p JOIN workspaces w ON w.workspace_id=p.workspace_id WHERE p.deleted_at IS NULL AND w.deleted_at IS NULL ORDER BY p.created_at,p.panel_id LIMIT 2049",
-        )?;
-        require(panels.len() <= 2048, Error("body_too_large"))?;
-        let order = position::slots(&tx)?;
-        for w in &mut workspaces {
-            if let Some(rank) = position::previous_index(&tx, &order, w["id"].as_str().ok_or(BAD)?)?
-            {
-                w["previousIndex"] = json!(rank);
+        let state = workbench_state(&stores.g, &tx)?;
+        panel_directory(&tx)?;
+        let limit = request["limit"].as_u64().unwrap_or(32);
+        require((1..=64).contains(&limit), INVALID)?;
+        let context = json!(["workspace-order", state, limit, request["reader"]]);
+        let seek = self.page_seek(&context, &request["cursor"])?;
+        let selected = tx
+            .query_row(
+                "SELECT workspace_id FROM workspaces WHERE workspace_id=? AND deleted_at IS NULL",
+                [active],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let first=tx.query_row("SELECT workspace_id FROM workspaces INDEXED BY workspace_positions WHERE deleted_at IS NULL ORDER BY position,workspace_id LIMIT 1",[],|r|r.get::<_,String>(0)).optional()?;
+        let picked = selected.or(first).unwrap_or_default();
+        let module = request["moduleKey"].as_str();
+        let destination = if let Some(module) = module {
+            tx.query_row("SELECT workspace FROM panel_directory WHERE module=? AND view=? AND detached=0 ORDER BY stamp,panel LIMIT 1",params![module,request["viewKey"].as_str().ok_or(INVALID)?],|r|r.get::<_,String>(0)).optional()?
+        } else {
+            request["workspaceId"].as_str().map(String::from)
+        };
+        let focus = destination.as_deref().unwrap_or(&picked);
+        let (anchor, backwards) = seek.clone().unwrap_or_else(|| (focus.to_string(), false));
+        let position = if anchor.is_empty() {
+            String::new()
+        } else {
+            tx.query_row(
+                "SELECT position FROM workspaces WHERE workspace_id=? AND deleted_at IS NULL",
+                [&anchor],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or(CONFLICT)?
+        };
+        let read = |cmp: &str, sort: &str, count: u64| -> Result<Vec<Value>> {
+            let mut q=tx.prepare_cached(&format!("SELECT workspace_id,name FROM workspaces INDEXED BY workspace_positions WHERE deleted_at IS NULL AND (position,workspace_id) {cmp} (?,?) ORDER BY position {sort},workspace_id {sort} LIMIT ?"))?;
+            Ok(q.query_map(params![position, anchor, count], |r| {
+                Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?}))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+        };
+        let mut workspaces = if seek.is_none() {
+            let mut earlier = read("<", "DESC", limit / 2)?;
+            earlier.reverse();
+            earlier.extend(read(">=", "ASC", limit - earlier.len() as u64)?);
+            earlier
+        } else if backwards {
+            let mut previous = read("<", "DESC", limit)?;
+            previous.reverse();
+            previous
+        } else {
+            read(">", "ASC", limit)?
+        };
+        let neighbour = |back: bool| -> Result<Option<String>> {
+            let Some(row) = (if back {
+                workspaces.first()
+            } else {
+                workspaces.last()
+            }) else {
+                return Ok(None);
+            };
+            let (cmp, order) = if back { ("<", "DESC") } else { (">", "ASC") };
+            Ok(tx.query_row(&format!("SELECT workspace_id FROM workspaces INDEXED BY workspace_positions WHERE deleted_at IS NULL AND (position,workspace_id){cmp}(SELECT position,workspace_id FROM workspaces WHERE workspace_id=?) ORDER BY position {order},workspace_id {order} LIMIT 1"),[row["id"].as_str().ok_or(BAD)?],|r|r.get(0)).optional()?)
+        };
+        let left = neighbour(true)?;
+        let right = neighbour(false)?;
+        let ticket = |row: Option<&Value>, reverse: bool| -> Result<Value> {
+            self.page_ticket(
+                &context,
+                row.and_then(|w| w["id"].as_str()).ok_or(BAD)?,
+                reverse,
+            )
+        };
+        let previous = if left.is_some() {
+            ticket(workspaces.first(), true)?
+        } else {
+            Value::Null
+        };
+        let next = if right.is_some() {
+            ticket(workspaces.last(), false)?
+        } else {
+            Value::Null
+        };
+        let conflict = |kind: &str, id: &str| -> Result<bool> {
+            Ok(tx.prepare_cached("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type=? AND entity_id=? AND length(conflicts)>4")?.exists([kind,id])?)
+        };
+        for row in &mut workspaces {
+            let id = row["id"].as_str().ok_or(BAD)?.to_owned();
+            if conflict("workspace", &id)? {
+                row["conflicted"] = json!(true);
             }
-            if conflicts.contains(&("workspace".into(), w["id"].as_str().ok_or(BAD)?.into())) {
-                w["conflicted"] = json!(true)
+            if tx.prepare_cached("SELECT count(*)=2 FROM (SELECT 1 FROM workspace_moves WHERE workspace_id=? LIMIT 2)")?.query_row([&id], |r|r.get::<_,bool>(0))? {
+                row["restorable"] = json!(true);
+                if id!=focus || request["restore"]!=true {
+                    continue;
+                }
+                let rows = position::slots(&tx)?;
+                if let Some(rank) = position::previous_index(&tx, &rows, &id)? {
+                    let mut others = rows.iter().filter(|(key, _)| *key != id);
+                    let prior = rank
+                        .checked_sub(1)
+                        .and_then(|i| others.nth(i))
+                        .map_or("", |r| r.0.as_str());
+                    let following = others.next().map_or("", |r| r.0.as_str());
+                    row["restore"] = json!({"leftId":prior,"rightId":following});
+                }
             }
         }
-        for p in &mut panels {
-            if conflicts.contains(&(
-                "workspace-panel".into(),
-                p["panelId"].as_str().ok_or(BAD)?.into(),
-            )) {
-                p["conflicted"] = json!(true)
+        let mut panels = vec![];
+        let mut q=tx.prepare_cached("SELECT panel,module,view FROM panel_directory WHERE workspace=? AND detached=0 ORDER BY stamp,panel")?;
+        for row in q.query_map([focus], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, module, view) = row?;
+            let mut panel =
+                json!({"workspaceId":focus,"panelId":id,"moduleKey":module,"viewKey":view});
+            if conflict("workspace-panel", &id)? {
+                panel["conflicted"] = json!(true);
             }
+            panels.push(panel);
         }
-        let displaced = database::rows(
-            &tx,
-            "SELECT p.workspace_id AS workspaceId,w.name AS parentName,p.panel_id AS panelId,p.module_key AS moduleKey,p.view_key AS viewKey FROM workspace_panels p JOIN workspaces w USING(workspace_id) WHERE p.deleted_at IS NULL AND w.deleted_at IS NOT NULL ORDER BY p.panel_id",
-        )?;
-        let mut result = json!({"listGeneration":position::generation(&tx, &stores.g.space_id)?,"displaced":displaced,"preferences":preferences,"state":workbench_state(&stores.g,&tx)?,"workspaces":workspaces,"panels":panels});
-        if !conflicts.is_empty() {
-            result["conflictCount"] = json!(conflicts.len())
+        drop(q);
+        let orphan_scope = json!(["displaced", state, request["reader"]]);
+        let orphan_seek = self.page_seek(&orphan_scope, &request["orphanCursor"])?;
+        let reverse = orphan_seek.as_ref().is_some_and(|(_, back)| *back);
+        let (compare, order) = if reverse { ("<", "DESC") } else { (">", "ASC") };
+        let mut query=tx.prepare_cached(&format!("SELECT p.workspace,w.name,p.panel,p.module,p.view FROM panel_directory p JOIN workspaces w ON w.workspace_id=p.workspace WHERE p.detached=1 AND p.panel {compare} ? ORDER BY p.panel {order} LIMIT 32"))?;
+        let mut displaced=query.query_map([orphan_seek.as_ref().map_or("",|(key,_)|key.as_str())],|r|Ok(json!({"workspaceId":r.get::<_,String>(0)?,"parentName":r.get::<_,String>(1)?,"panelId":r.get::<_,String>(2)?,"moduleKey":r.get::<_,String>(3)?,"viewKey":r.get::<_,String>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        if reverse {
+            displaced.reverse()
         }
-        if conflicts.iter().any(|(kind, _)| kind == "user-preferences") {
-            result["preferencesConflicted"] = json!(true)
+        let boundary = |item: Option<&Value>, back: bool| -> Result<Value> {
+            if let Some(panel) = item.and_then(|v| v["panelId"].as_str()) {
+                let cmp = if back { "<" } else { ">" };
+                if tx
+                    .prepare_cached(&format!(
+                        "SELECT 1 FROM panel_directory WHERE detached=1 AND panel {cmp} ? LIMIT 1"
+                    ))?
+                    .exists([panel])?
+                {
+                    return self.page_ticket(&orphan_scope, panel, back);
+                }
+            }
+            Ok(Value::Null)
+        };
+        let orphan_previous = boundary(displaced.first(), true)?;
+        let orphan_next = boundary(displaced.last(), false)?;
+        let mut result = json!({"listGeneration":position::generation(&tx,&stores.g.space_id)?,"activeWorkspaceId":picked,"panelWorkspace":focus,"orphanPrevious":orphan_previous,"orphanNext":orphan_next,"orphanCursor":request["orphanCursor"],"displaced":displaced,"preferences":preferences,"state":state,"workspaces":workspaces,"panels":panels,"previousCursor":previous,"nextCursor":next,"leftId":left,"rightId":right});
+        if picked.is_empty() {
+            result["activeWorkspaceId"] = Value::Null;
+        }
+        if tx.prepare_cached("SELECT 1 FROM sync_entity_clock WHERE domain='platform' AND type='user-preferences' AND length(conflicts)>4")?.exists([])?{
+            result["preferencesConflicted"]=json!(true);
         }
         tx.commit()?;
         Ok(result)

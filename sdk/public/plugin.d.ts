@@ -10,7 +10,8 @@ export function registerSettings():void;
 export function newId():Promise<string>;
 export function readPackageResource(key:string,offset?:number,length?:number):Promise<{offset:number;totalBytes:number;sha256:string;base64:string}>;
 export function readConfiguration():Promise<ConfigurationSnapshot>;
-export function writeConfiguration(requestId:string, revision:number, values:ConfigurationSnapshot["values"]):Promise<ConfigurationSnapshot>;
+export function readConfiguration(page:{limit:number; after?:string; before?:string; revision?:number}):Promise<{fields:readonly {key:string; kind:"text"|"number"|"toggle"; group?:string; label:{en:string; zh:string}; options?:readonly {value:number; label:{en:string; zh:string}}[]}[]; snapshot:ConfigurationSnapshot; hasNext:boolean; hasPrevious:boolean}>;
+export function writeConfiguration(requestId:string, revision:number, values:ConfigurationSnapshot["values"], patch?:boolean):Promise<ConfigurationSnapshot>;
 export function onConfigurationChanged(listener:(snapshot:ConfigurationSnapshot)=>void|Promise<void>):()=>void;
 
 export type Subscription = {stop():Promise<void>};

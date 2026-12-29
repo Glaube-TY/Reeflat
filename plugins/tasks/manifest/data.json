@@ -1,4 +1,15 @@
 {
+  "recordIndexes": [
+    {"collection":"task","field":"title","direction":"asc"},
+    {"collection":"task","field":"dueAt","direction":"asc"},
+    {"collection":"task","field":"sortKey","direction":"asc"},
+    {"collection":"task","field":"priorityOrder","direction":"asc"},
+    {"collection":"task","field":"completedAt","direction":"desc"},
+    {"collection":"task","field":"projectId","direction":"asc"},
+    {"collection":"task","field":"sectionId","direction":"asc"},
+    {"collection":"tag-page","field":"bucket","direction":"asc"}
+  ],
+  "recordSearch": [{"collection":"task","fields":["title"]}],
   "storage": {
     "format": 1,
     "types": [
@@ -357,6 +368,16 @@
             "minimum": 0,
             "maximum": 9007199254740991
           }
+        }
+      },
+      {
+        "key": "tag-page",
+        "idKey": "pageId",
+        "fields": {
+          "bucket": {"type":"text","nullable":false,"minLength":37,"maxLength":64},
+          "until": {"type":"text","nullable":false,"minLength":38,"maxLength":64},
+          "version": {"type":"text","nullable":false,"minLength":36,"maxLength":36},
+          "members": {"type":"text","nullable":false,"minLength":2,"maxLength":2048}
         }
       },
       {

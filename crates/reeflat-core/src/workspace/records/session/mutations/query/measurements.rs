@@ -36,6 +36,23 @@ pub(super) struct Costs {
     steps: i32,
 }
 thread_local! {pub(super) static PAGE: std::cell::RefCell<Costs>=std::cell::RefCell::default();}
+thread_local! {static PLANS: std::cell::RefCell<Option<Keys>>=std::cell::RefCell::default();}
+pub(super) fn explain(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<()> {
+    PLANS.with_borrow_mut(|plans| {
+        if let Some(plans) = plans {
+            let mut statement = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            for detail in statement.query_map(args, |row| row.get::<_, String>(3))? {
+                let detail = detail?;
+                assert!(
+                    !detail.contains("SCAN ") && !detail.contains("TEMP B-TREE"),
+                    "{detail}"
+                );
+                plans.insert(detail);
+            }
+        }
+        Ok(())
+    })
+}
 pub(super) fn visited(count: usize, indexed: bool) {
     PAGE.with_borrow_mut(|p| {
         p.indexed = indexed;
@@ -132,6 +149,9 @@ fn fixed_index_writes_and_reopens() -> Result<()> {
 }
 
 pub(super) fn seed(root: &Root, count: i64) -> Result<()> {
+    population(root, count, false)
+}
+fn population(root: &Root, count: i64, varied: bool) -> Result<()> {
     let mut stores = root.inner.lock().unwrap();
     let tx = stores.db[1].transaction()?;
     let group = collection("notes", "items");
@@ -151,7 +171,7 @@ pub(super) fn seed(root: &Root, count: i64) -> Result<()> {
             ..Default::default()
         },
     };
-    tx.execute("INSERT INTO sparse_records SELECT entity,?1,deleted,'',1,1,1,CASE WHEN deleted THEN 1 END,CASE WHEN rank IS NULL THEN '{}' ELSE json_object(?2,json_set(?3,'$.Value.Scalar',cast(rank AS TEXT),'$.Head',entity)) END FROM population",params![group,column,body(&sample)?])?;
+    tx.execute("INSERT INTO sparse_records SELECT entity,?1,deleted,'',1+?4*(rowid%7),1,1+?4*7,CASE WHEN deleted THEN 1+?4*7 END,CASE WHEN rank IS NULL THEN '{}' ELSE json_object(?2,json_set(?3,'$.Value.Scalar',cast(rank AS TEXT),'$.Head',entity)) END FROM population",params![group,column,body(&sample)?,varied])?;
     tx.execute("UPDATE sparse_clock SET revision=revision+?", [count])?;
     tx.execute("DROP TABLE population", [])?;
     tx.commit()?;
@@ -302,6 +322,134 @@ fn fixed_index_scale_parity() -> Result<()> {
             "PAGE_METRICS {}",
             json!({"n":n,"phase":"backup","before":initial.1,"after":next.1,"delta":next.1 as i64-initial.1 as i64,"readRotations":0,"visitedLive":offset})
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn ordered_window_scale_truth() -> Result<()> {
+    let authority = ranked();
+    for size in [0, 1, 31, 32, 33, 1_000, 10_000, 100_000] {
+        let (_parent, _secrets, root) = create()?;
+        declare_items(&root)?;
+        if size > 0 {
+            population(&root, size, true)?;
+        }
+        let install = id()?;
+        let reader = root.record_session("notes", &install, true, true, &authority)?;
+        let maximum = if size < 1000 { 99 } else { 4 };
+        for (descending, grouped, deleted) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
+            let mut request = json!({"typeKey":"items","window":true,"orderBy":"rank","limit":32,
+                "descending":descending,"deleted":deleted,"grouped":grouped,
+                "anyFilters":[[{"field":"rank","op":"eq","value":null}],[{"field":"rank","op":"lt","value":maximum}],[{"field":"rank","op":"eq","value":1}]]});
+            let mut expected = (1i64..=size)
+                .filter(|n| (*n % 17 == 0) == deleted && (*n % 31 == 0 || *n % 97 < maximum))
+                .map(|n| {
+                    let null = n % 31 == 0;
+                    let rank = if null { 0 } else { n % 97 };
+                    let position = if grouped { n % 7 } else { 0 };
+                    (
+                        null,
+                        if descending { -rank } else { rank },
+                        position,
+                        if descending { -n } else { n },
+                    )
+                })
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+            let expected = expected
+                .into_iter()
+                .map(|v| format!("01812345-0000-7000-8000-{:012x}", v.3.abs()))
+                .collect::<Vec<_>>();
+            let mut seen = Vec::new();
+            let mut max_fetch = 0;
+            let mut pages = 0;
+            let mut prior = Value::Null;
+            let mut initial = Value::Null;
+            let mut maximum_steps = 0;
+            loop {
+                PAGE.take();
+                PLANS.replace((pages < 2).then(Keys::new));
+                let page = reader.execute("data.list", &encode(&request)?)?;
+                let costs = PAGE.take();
+                let plans = PLANS.take();
+                assert!(costs.indexed && costs.candidates <= 33);
+                assert!(costs.steps < 8000, "ordered seek steps={}", costs.steps);
+                assert_eq!((costs.fullscan, costs.sorts), (0, 0));
+                assert!(page.get("totalCount").is_none());
+                assert_eq!(page["previousCursor"].is_null(), pages == 0);
+                if pages == 0 {
+                    initial = json!({"costs":costs,"plans":plans});
+                } else if pages == 1 {
+                    let mut reverse = request.clone();
+                    reverse["cursor"] = page["previousCursor"].clone();
+                    let previous = reader.execute("data.list", &encode(&reverse)?)?;
+                    assert_eq!(previous["items"], prior);
+                    assert!(previous["previousCursor"].is_null());
+                    assert_eq!(previous["nextCursor"], request["cursor"]);
+                }
+                max_fetch = max_fetch.max(costs.candidates);
+                maximum_steps = maximum_steps.max(costs.steps);
+                seen.extend(
+                    page["items"]
+                        .as_array()
+                        .ok_or(BAD)?
+                        .iter()
+                        .map(|row| string(row, "itemId").to_owned()),
+                );
+                pages += 1;
+                if page["nextCursor"].is_null() {
+                    break;
+                }
+                assert!(pages <= expected.len());
+                prior = page["items"].clone();
+                request["cursor"] = page["nextCursor"].clone();
+            }
+            assert_eq!(seen, expected);
+            if !expected.is_empty() {
+                let middle = expected.len() / 2;
+                request.as_object_mut().ok_or(ARG)?.remove("cursor");
+                request["around"] = json!(expected[middle]);
+                let page = reader.execute("data.list", &encode(&request)?)?;
+                assert_eq!(page["items"][0]["itemId"], expected[middle]);
+                assert_eq!(page["previousCursor"].is_string(), middle > 0);
+                if middle > 0 {
+                    request.as_object_mut().ok_or(ARG)?.remove("around");
+                    request["cursor"] = page["previousCursor"].clone();
+                    let previous = reader.execute("data.list", &encode(&request)?)?;
+                    let items = previous["items"].as_array().ok_or(BAD)?;
+                    assert_eq!(items.last().ok_or(BAD)?["itemId"], expected[middle - 1]);
+                    request["descending"] = json!(!descending);
+                    assert!(reader.execute("data.list", &encode(&request)?).is_err());
+                }
+            }
+            println!(
+                "ORDERED_WINDOW {}",
+                json!({"size":size,"descending":descending,"grouped":grouped,"deleted":deleted,"matches":seen.len(),"pages":pages,"maxFetch":max_fetch,"maxSteps":maximum_steps,"first":initial})
+            );
+        }
+        if size >= 1000 {
+            let rare = insert(&reader, json!(-42))?;
+            let request = json!({"typeKey":"items","window":true,"orderBy":"createdAt","limit":32,
+                "anyFilters":[[{"field":"rank","op":"eq","value":-42}],[{"field":"rank","op":"lt","value":0}]]});
+            PAGE.take();
+            PLANS.replace(Some(Keys::new()));
+            let page = reader.execute("data.list", &encode(&request)?)?;
+            let costs = PAGE.take();
+            let plans = PLANS.take();
+            assert_eq!(page["items"][0]["itemId"], rare);
+            assert_eq!((costs.candidates, costs.fullscan, costs.sorts), (1, 0, 0));
+            assert!(costs.steps < 512);
+            println!(
+                "ORDERED_SPARSE {}",
+                json!({"size":size,"costs":costs,"plans":plans,"matched":1})
+            );
+        }
     }
     Ok(())
 }

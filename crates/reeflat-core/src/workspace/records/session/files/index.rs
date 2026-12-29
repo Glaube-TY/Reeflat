@@ -1,4 +1,5 @@
 use super::*;
+mod branches;
 use base64::engine::general_purpose::URL_SAFE;
 #[derive(Serialize)]
 struct State<'a> {
@@ -64,61 +65,6 @@ fn index_stamp(seconds: i64) -> Result<String> {
     Ok(stamp(seconds)?.replace(".000Z", "Z"))
 }
 impl Session<'_> {
-    fn branch_page(&self, s: &Stores, v: &Value, state: &str) -> Result<Value> {
-        let (limit, offset) = index_window(v)?;
-        let parent = string(v, "parentId");
-        require(
-            v["parentId"].is_string() && (parent.is_empty() || is_id(parent)),
-            ARG,
-        )?;
-        let state = hash(&(state, string(v, "fileExtension"), string(v, "mime"), parent))?;
-        require(
-            v.get("state")
-                .is_none_or(|token| token == "" || token == &state),
-            CONFLICT,
-        )?;
-        let mut rows=s.db[1].prepare("SELECT f.file_id, EXISTS(SELECT 1 FROM file_conflicts c WHERE c.file_id=f.file_id) FROM managed_files f JOIN managed_file_versions v ON v.file_id=f.file_id AND v.revision=f.revision JOIN file_objects o ON o.object_id=v.object_id WHERE f.module_key=? AND f.deleted_at IS NULL AND f.file_extension=? AND o.mime=?")?;
-        let mut files = vec![];
-        for row in rows.query_map(
-            params![self.module, string(v, "fileExtension"), string(v, "mime")],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
-        )? {
-            let (file, conflicted) = row?;
-            if conflicted {
-                return Ok(
-                    json!({"items":[],"state":state,"missing":[],"conflicted":true,"totalCount":0}),
-                );
-            }
-            files.push(file);
-        }
-        let mut missing = vec![];
-        let mut items = vec![];
-        for file in files {
-            let c = self.current_file(s, &file)?.ok_or(BAD)?;
-            if let Some(d) = self.display(s, &c, true)? {
-                if d["parentId"] == parent && missing.is_empty() {
-                    items.push(json!({"fileId":file,"versionId":c.version,"revision":c.revision(),"title":d["title"],"icon":d["icon"],"tags":d["tags"],"updated":d["updated"]}));
-                }
-            } else {
-                items.clear();
-                missing.push(json!({"fileId":file,"versionId":c.version,"revision":c.revision(),"contentHash":c.content_hash}));
-                if missing.len() == 5 {
-                    break;
-                }
-            }
-        }
-        items.sort_by_cached_key(|item| {
-            (
-                string(item, "title").to_ascii_lowercase(),
-                string(item, "fileId").to_owned(),
-            )
-        });
-        let total = items.len();
-        let items: Vec<_> = items.into_iter().skip(offset).take(limit).collect();
-        Ok(
-            json!({"items":items,"state":state,"missing":missing,"conflicted":false,"totalCount":total}),
-        )
-    }
     fn filtered_page(&self, s: &Stores, v: &Value, state: &str) -> Result<Value> {
         let filter = &v["filter"];
         let (limit, offset) = index_window(v)?;
@@ -310,7 +256,17 @@ impl Session<'_> {
         require((1..=5).contains(&items.len()), ARG)?;
         let tx = s.db[2].unchecked_transaction()?;
         for item in items {
-            let c = self.current_file(s, string(item, "fileId"))?.ok_or(MISS)?;
+            let c = if let Some(selection) = item.get("selection") {
+                require(
+                    item["fileId"] == selection["fileId"]
+                        && item["branch"].is_object()
+                        && item["links"].is_null(),
+                    ARG,
+                )?;
+                self.conflict_target(s, selection)?.0
+            } else {
+                self.current_file(s, string(item, "fileId"))?.ok_or(MISS)?
+            };
             require(
                 item["versionId"] == c.version && item["contentHash"] == c.content_hash,
                 CONFLICT,
@@ -343,6 +299,9 @@ impl Session<'_> {
                 )?;
                 d["updated"] = branch["updated"].clone()
             }
+            if item.get("selection").is_some() {
+                continue;
+            }
             let created: i64 = s.db[1].query_row(
                 "SELECT created_at FROM managed_file_versions WHERE version_id=?",
                 [&c.version],
@@ -356,6 +315,7 @@ impl Session<'_> {
             }
         }
         self.check(false)?;
+        self.refresh_branches(s, &tx, items)?;
         tx.commit()?;
         Ok(Value::Null)
     }

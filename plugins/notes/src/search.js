@@ -1,4 +1,4 @@
-import {fileSummaries,filteredFileDisplays,listFiles,readTextFileChunk,rejectOperation,searchFiles} from '@reeflat/plugin';
+import {fileSummaries,filteredFileDisplays,listFiles,readFileConflict,readTextFileChunk,rejectOperation,searchFiles} from '@reeflat/plugin';
 import {isReeflatId} from '@reeflat/contracts';
 import {parseNotePrefix,utf8Length} from './markdown.ts';
 import {titleKey} from './paths.ts';
@@ -14,7 +14,8 @@ function remember(cache,key,value,limit){
 }
 
 async function readRange(file,offset,seek){
-  const chunk=await readTextFileChunk(file.fileId,{revision:file.revision,offset,maxTextBytes:8192,...(seek?{seek}:{})});
+  const chunk=file.selection?await readFileConflict({...file.selection,encoding:'utf8',offset}):
+    await readTextFileChunk(file.fileId,{revision:file.revision,offset,maxTextBytes:8192,...(seek?{seek}:{})});
   if(chunk.fileId!==file.fileId||chunk.revision!==file.revision||chunk.versionId!==file.versionId||
      file.contentHash!==undefined&&file.contentHash!==chunk.contentHash||
      (!seek?chunk.offset!==offset:!Number.isSafeInteger(chunk.offset)||chunk.offset<offset||chunk.offset>chunk.size)||typeof chunk.text!=='string')rejectOperation('conflict');

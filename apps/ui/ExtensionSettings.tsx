@@ -2,7 +2,8 @@ import {PluginAppIcon} from "./PluginAppIcon";
 import {Marketplace,extensionCard} from "./Marketplace";
 import {touch} from "./FormControls";
 import {openCollections} from "./ExtensionUse";
-import {View,signal,windowSize,cleanup} from "nsh";
+import {View,Scroll,signal,windowSize,cleanup,effect,untracked,computed} from "nsh";
+import {StreamList,streamWindow,type WindowPage,type WindowRequest} from "./StreamList";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {defaultTheme} from "./appearance";
@@ -71,58 +72,122 @@ interface Extension {hasCollections?:boolean;calendarSource?:boolean;environment
 const target=(row:Extension)=>({key:row.key,context:row.context,installationId:row.installationId,installationRevision:row.revision});
 type Values=Record<string,string|number|boolean>;
 type Snapshot={revision:number;requestId:string|null;values:Values};
-type Configuration={fields:{key:string;kind:string;label:Names;options?:{label:Names;value:number}[]}[];snapshot:Snapshot};
+type ConfigField={key:string;kind:string;group?:string;label:Names;options?:{label:Names;value:number}[]};
+type Configuration={fields:ConfigField[];snapshot:Snapshot;hasNext:boolean;hasPrevious:boolean};
+function PageControls(props:{scope:SettingsScope;previous:boolean;next:boolean;disabled:boolean;move:(forward:boolean)=>unknown}){
+ const zh=()=>props.scope.locale()==="zh";
+ return <View class="flex-row items-center flex-wrap" style={{justifyContent:"space-between",gap:8}}>
+  <Button variant="text" size={14} height={touch()?48:36} label={zh()?"上一页":"Previous"} disabled={props.disabled||!props.previous} press={()=>props.move(false)}/>
+  <Button variant="text" size={14} height={touch()?48:36} label={zh()?"下一页":"Next"} disabled={props.disabled||!props.next} press={()=>props.move(true)}/>
+ </View>;
+}
 async function configure(scope:SettingsScope,row:Extension){
- const t=message(scope),read=()=>invoke<Configuration>("platform.plugins.configuration.read",target(row));
- let config=await read(),timer:ReturnType<typeof setTimeout>|undefined,revision=0;
- const values=signal(config.snapshot.values),dirty=signal(false),blocked=signal(false),busy=signal(false),checked=signal<Configuration|null>(null);
+ const t=message(scope),zh=()=>scope.locale()==="zh";
+ const read=(seek:{after?:string;before?:string;revision?:number}={})=>invoke<Configuration>("platform.plugins.configuration.read",{...target(row),limit:8,...seek});
+ const config=signal(await read());
+ const values=signal(config().snapshot.values),dirty=signal(false),blocked=signal(false),saving=signal(false),loading=signal(false),checked=signal<Configuration|null>(null);
+ let timer:ReturnType<typeof setTimeout>|undefined,generation=0,revision=config().snapshot.revision;
+ const busy=()=>saving()||loading();
+ function accept(page:Configuration){
+  clearTimeout(timer);revision=page.snapshot.revision;
+  values.set(page.snapshot.values);config.set(page);
+  dirty.set(false);blocked.set(false);checked.set(null);
+ }
+ function invalid(field:ConfigField){
+  const raw=String(values()[field.key]??"");
+  if(field.kind==="text")return raw.length>512;
+  if(field.kind!=="number")return false;
+  const number=Number(raw);
+  return !raw.trim()||!Number.isFinite(number)||Math.abs(number)>1e12||!!field.options&&!field.options.some(option=>option.value===number);
+ }
  async function save(){
-  if(!dirty()||busy()||blocked())return;
-  const generation=revision;
-  const fields={...values()};
-  for(const field of config.fields)if(field.kind==="number"){
-   const raw=String(fields[field.key]);
-   if(!raw.trim()||!Number.isFinite(Number(raw))||field.options&&!field.options.some(option=>option.value===Number(raw))){blocked.set(true);return;}
-   fields[field.key]=Number(raw);
-  }
-  busy.set(true);
+  if(!dirty()||busy()||blocked()||config().fields.some(invalid))return;
+  const at=generation,fields={...values()};
+  for(const field of config().fields)if(field.kind==="number")fields[field.key]=Number(fields[field.key]);
+  saving.set(true);
   try{
    const requestId=await allocate();
-   const snapshot=await invoke<Snapshot>("platform.plugins.configuration.write",{...target(row),revision:config.snapshot.revision,requestId,values:fields});
-   if(snapshot.requestId!==requestId||snapshot.revision!==config.snapshot.revision+1||Object.keys(fields).some(key=>snapshot.values[key]!==fields[key]))throw Error("unknown");
-   config={...config,snapshot};
-   if(revision===generation)dirty.set(false);
+   const snapshot=await invoke<Snapshot>("platform.plugins.configuration.write",{...target(row),revision,requestId,patch:true,values:fields});
+   if(snapshot.requestId!==requestId||snapshot.revision!==revision+1||Object.keys(fields).some(key=>snapshot.values[key]!==fields[key]))throw Error("unknown");
+   revision=snapshot.revision;
+   if(generation===at)dirty.set(false);
   }catch{blocked.set(true);}
-  finally{busy.set(false);if(revision!==generation)schedule();}
+  finally{saving.set(false);if(generation!==at&&!blocked())schedule();}
  }
  function schedule(){clearTimeout(timer);timer=setTimeout(()=>void save(),350);}
  function change(key:string,value:string|number|boolean){
-  revision++;dirty.set(true);values.set({...values(),[key]:value});schedule();
+  if(loading()||blocked())return;
+  generation++;dirty.set(true);values.set({...values(),[key]:value});schedule();
+ }
+ async function move(forward:boolean){
+  if(busy()||blocked())return;
+  clearTimeout(timer);
+  if(dirty())await save();
+  if(busy()||dirty())return;
+  const fields=config().fields;
+  loading.set(true);
+  try{accept(await read(forward?{after:fields[fields.length-1].key,revision}:{before:fields[0].key,revision}));}
+  catch{blocked.set(true);}
+  finally{loading.set(false);}
  }
  const discard=()=>{clearTimeout(timer);dirty.set(false);return closeDialog();};
+ function editor(field:ConfigField,first:boolean){
+  const title=()=>field.label[scope.locale()];
+  const disabled=()=>loading()||blocked();
+  if(field.kind==="toggle")return <Toggle inset={!field.group} first={first} title={title()} disabled={disabled()} checked={!!values()[field.key]} change={value=>change(field.key,value)}/>;
+  if(field.options)return <SettingSelect first={first} title={title()} locale={scope.locale()} disabled={disabled()} options={field.options.map(option=>option.label[scope.locale()])}
+   selected={field.options!.findIndex(option=>option.value===values()[field.key])} change={index=>change(field.key,field.options![index].value)}/>;
+  return <Row inset={!field.group} first={first} stack title={title()}><Field label={title()} disabled={disabled()} value={String(values()[field.key]??"")} error={invalid(field)?t("settings.settingsDidNotSaveCheckTheFields"):undefined} set={value=>change(field.key,value)}/></Row>;
+ }
+ function sections(){
+  const groups:{title:string;fields:ConfigField[]}[]=[];
+  for(const field of config().fields){
+   const title=field.group??"";
+   const group=groups[groups.length-1];
+   if(group?.title===title)group.fields.push(field);
+   else groups.push({title,fields:[field]});
+  }
+  return groups.map(group=>group.title?<Group title={group.title}>{group.fields.map((field,index)=>editor(field,index===0))}</Group>:group.fields.map(field=>editor(field,true)));
+ }
  dialog(scope,"plugin-configuration",row.name[scope.locale()],560,()=> <>
-  {config.fields.map(field=>field.kind==="toggle"?<Toggle inset first title={field.label[scope.locale()]} checked={!!values()[field.key]} change={value=>change(field.key,value)}/>:
-  field.options?<SettingSelect first title={field.label[scope.locale()]} locale={scope.locale()} options={field.options.map(option=>option.label[scope.locale()])}
-    selected={field.options.findIndex(option=>option.value===values()[field.key])} change={index=>change(field.key,field.options![index].value)}/>:
-  <Row inset first stack title={field.label[scope.locale()]}><Field label={field.label[scope.locale()]} value={String(values()[field.key]??"")} set={value=>change(field.key,value)}/></Row>)}
-  {blocked()&&<><Label danger text={t("settings.settingsDidNotSaveCheckTheFields")}/><Button label={t("settings.checkState")} press={async()=>checked.set(await read())}/>
-   {!!checked()&&<Button label={t("settings.useCurrentState")} press={()=>{config=checked()!;values.set(config.snapshot.values);dirty.set(false);blocked.set(false);checked.set(null);}}/>}</>}
-  {dirty()&&<Button variant="text" label={scope.locale()==="zh"?"放弃修改":"Discard changes"} disabled={busy()} press={discard}/>}
+  {(config().hasNext||config().hasPrevious)&&<PageControls scope={scope} previous={config().hasPrevious} next={config().hasNext} disabled={busy()||blocked()||config().fields.some(invalid)} move={move}/>}
+  {sections()}
+  {blocked()&&<><Label danger text={t("settings.settingsDidNotSaveCheckTheFields")}/><Button label={t("settings.checkState")} disabled={busy()} press={async()=>{loading.set(true);try{checked.set(await read());}finally{loading.set(false);}}}/>
+   {!!checked()&&<Button label={t("settings.useCurrentState")} disabled={busy()} press={()=>accept(checked()!)}/>}</>}
+  {dirty()&&<Button variant="text" label={zh()?"放弃修改":"Discard changes"} disabled={busy()} press={discard}/>}
  </>,()=>!dirty()&&!busy());
 }
 function ExternalFileAccess(props:Page&{row:Extension}){
  const scope=props.scope,row=props.row;
  const zh=()=>scope.locale()==="zh",pluginKey=row.key;
- const grants=guarded<{id:string;directory:{path:string};write:boolean}[]>(scope,"grants",()=>invoke("platform.storage.invoke",{pluginKey,operationId:"files.grants.list",input:{}}),[]);
- const choose=(purpose:string,replace?:string)=>grants.write(()=>invoke("platform.storage.choose",{pluginKey,installationId:row.installationId,revision:row.revision,purpose,replace}));
+ type GrantPage={items:{id:string;directory:{path:string};write:boolean}[];nextCursor?:string|null;previousCursor?:string|null};
+ let cursor:string|undefined;
+ async function read(){
+  try{return await invoke<GrantPage>("platform.storage.invoke",{pluginKey,operationId:"files.grants.list",input:{limit:5,cursor}});}
+  catch(error){cursor=undefined;throw error;}
+ }
+ const grants=guarded<GrantPage>(scope,"grants",read,{items:[]});
+ function move(forward:boolean){
+  if(grants.disabled())return;
+  const key=forward?grants.value().nextCursor:grants.value().previousCursor;
+  if(!key)return;
+  cursor=key;grants.phase.set("loading");return grants.refresh();
+ }
+ function update(operation:string,input:Record<string,unknown>){
+  return grants.write(()=>{cursor=undefined;return invoke(operation,{pluginKey,...input});});
+ }
+ const choose=(purpose:string,replace?:string)=>update("platform.storage.choose",{installationId:row.installationId,revision:row.revision,purpose,replace});
  return <>
-  {grants.value().map(entry=><Row inset title={entry.directory.path}>
-   <Button label={zh()?"更换目录":"Replace folder"} press={()=>choose(entry.write?"export":"import",entry.id)}/>
-   <Button label={zh()?"断开":"Disconnect"} press={()=>grants.write(()=>invoke("platform.storage.revoke",{pluginKey,id:entry.id}))}/>
+  {!!(grants.value().previousCursor||grants.value().nextCursor)&&<PageControls scope={scope} previous={!!grants.value().previousCursor} next={!!grants.value().nextCursor} disabled={grants.disabled()} move={move}/>}
+  {grants.value().items.map(entry=><Row inset stack title={entry.directory.path}>
+   <View class="flex-row flex-wrap" style={{gap:8}}>
+    <Button label={zh()?"更换目录":"Replace folder"} disabled={grants.disabled()} press={()=>choose(entry.write?"export":"import",entry.id)}/>
+    <Button variant="text" label={zh()?"断开":"Disconnect"} disabled={grants.disabled()} press={()=>update("platform.storage.revoke",{id:entry.id})}/>
+   </View>
   </Row>)}
-  <View class="flex-row" style={{gap:8}}>
-   <Button label={zh()?"授权导入目录":"Allow import folder"} press={()=>choose("import")}/>
-   <Button label={zh()?"授权导出目录":"Allow export folder"} press={()=>choose("export")}/>
+  <View class="flex-row flex-wrap" style={{gap:8}}>
+   <Button label={zh()?"授权导入目录":"Allow import folder"} disabled={grants.disabled()} press={()=>choose("import")}/>
+   <Button label={zh()?"授权导出目录":"Allow export folder"} disabled={grants.disabled()} press={()=>choose("export")}/>
   </View>{grants.feedback()}
  </>;
 }
@@ -132,30 +197,37 @@ export function installationOptions(inspected:{installed:boolean;activationAvail
 }
 async function catalog(scope:SettingsScope){
  const safety=await invoke<{safeMode:boolean}>("platform.safety.read");
- const rows:Extension[]=[];
- for(const kind of ["plugin","theme"]){
-  let cursor="";
-  do{
-   const batch=await invoke<{items:Extension[];nextCursor:string}>("platform.plugins.list",{kind,limit:16,...(cursor?{cursor}:{})});
-   rows.push(...batch.items.filter(item=>item.installed));
-   cursor=batch.nextCursor;
-  }while(cursor);
- }
+ const standard=await invoke<WindowPage<Extension>>("platform.plugins.list",{kind:"theme",key:"kestrel-web"});
+ const builtIn=standard.items.find(row=>row.bundled&&row.key==="kestrel-web"&&row.enabled)?.key??defaultTheme;
  const sync=await invoke<{pendingRequests:string[];issues:Record<string,string>;pendingSelections?:Record<string,string>}>("platform.plugins.sync-status").catch(reason=>{
   if(!scope.seed.browser||!["forbidden","not_found","capability_unavailable"].includes(reason instanceof Error?reason.message:""))throw reason;
  });
- return {rows,safe:safety.safeMode,pending:!!sync&&(!!sync.pendingRequests.length||!!Object.keys(sync.issues).length||!!Object.keys(sync.pendingSelections??{}).length)};
+ return {builtIn,safe:safety.safeMode,pending:!!sync&&(!!sync.pendingRequests.length||!!Object.keys(sync.issues).length||!!Object.keys(sync.pendingSelections??{}).length)};
 }
 export function Extensions(props:Page){
  const scope=props.scope;
  const slotWidth=signal(0);
  const t=message(scope),zh=()=>scope.locale()==="zh",page=signal(0),kind=signal(0),query=signal("");
- const list=guarded(scope,"extensions",()=>catalog(scope),{rows:[],safe:!!scope.seed.safeMode,pending:false});
+ const list=guarded(scope,"extensions",()=>catalog(scope),{builtIn:defaultTheme,safe:!!scope.seed.safeMode,pending:false});
  const safe=()=>list.value().safe;
  type Trust={context:string;state:string;value:string;affected:{key:string;name:Names;version:string}[]};
  const trust=guarded<Trust>(scope,"trust",()=>invoke("platform.extensions.trust.status"),{context:"",state:"",value:"unset",affected:[]});
  const name=(row:Extension)=>row.name[scope.locale()]||row.key;
- const rows=()=>list.value().rows.filter(row=>!(row.bundled&&row.key==="kestrel-web")&&row.kind===(kind()?"theme":"plugin")&&(name(row)+row.key).toLowerCase().includes(query().trim().toLowerCase()));
+ const installed=streamWindow<Extension>(row=>row.key);
+ let criteria="";
+ effect(()=>{
+  const search=query().trim(),type=kind()?"theme":"plugin",locale=scope.locale(),tab=page();
+  const identity=JSON.stringify([search,type,locale]);
+  list.value();
+  untracked(()=>{
+   if(tab){installed.cancel();return;}
+   const reader=({signal,...seek}:WindowRequest)=>invoke<WindowPage<Extension>>("platform.plugins.list",{kind:type,query:search,locale,limit:16,...seek},signal);
+   if(criteria===identity)void installed.refresh(reader);else void installed.start(reader);
+   criteria=identity;
+  });
+ });
+ cleanup(installed.reset);
+ const rows=computed(()=>installed.rows().filter(row=>row.installed&&!(row.bundled&&row.key==="kestrel-web")));
  async function changeTrust(snapshot:Trust,value:string){
   const {context,state}=snapshot;
   await trust.write(()=>invoke("platform.extensions.trust.set",{context,state,value}));
@@ -274,7 +346,7 @@ export function Extensions(props:Page){
    </View>
   </>,undefined,()=>row.kind==="theme"&&!row.appIcon?swatch():<PluginAppIcon row={row}/>);
  }
- const builtIn=()=>list.value().rows.find(row=>row.bundled&&row.key==="kestrel-web"&&row.enabled)?.key??defaultTheme;
+ const builtIn=()=>list.value().builtIn;
  const selected=(key:string)=>scope.appearance.theme()===key||key===builtIn()&&scope.appearance.theme()===defaultTheme;
  const useTheme=(key:string)=>selected(key)?<Pill accent text={t("settings.inUse")}/>:<Button fontSize={12} label={(zh()?"使用":"Use")} variant="text" disabled={list.disabled()||safe()&&key!==builtIn()} press={()=>list.write(async()=>{await scope.appearance.writeTheme(key);await scope.reload();})}/>;
  const swatch=()=> <View class="flex-row" style={{gap:2,padding:8,width:44,height:44,alignItems:"center",backgroundColor:theme()["surface-soft"],borderRadius:10}}>{[theme().surface,theme().text,theme().accent].map(color=><View style={{width:9,height:9,borderRadius:5,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:color}}/>)}</View>;
@@ -285,7 +357,57 @@ export function Extensions(props:Page){
  const searchLabel=()=>kind()?(zh()?"搜索主题":"Search themes"):t("settings.searchPlugins");
  const fits=()=>!query().trim()||t("settings.reeflatDefaultSlate").includes(query().trim());
  const compatible=(version?:string)=>t("extension.compatible",version||"0.0.1");
- return <View style={{gap:16}}>
+ function Cards(p:{columns:number}){
+ const cards=computed(()=>{
+  if(slotWidth()<=0)return [];
+  const items:(Extension|null)[]=[...rows()];
+  if(kind()&&fits()&&!installed.back())items.unshift(null);
+  const columns=p.columns;
+  const pairs:(Extension|null)[][]=[];
+  for(let i=0;i<items.length;i+=columns)pairs.push(items.slice(i,i+columns));
+  return pairs;
+ });
+
+ const pairKey=(pair:(Extension|null)[])=>pair.map(row=>row?.key??builtIn()).join("/");
+ return <StreamList rows={cards()} identify={pairKey} estimatedItemSize={202} header={header} footer={paging}
+  onEnd={installed.next} onStart={installed.previous} onVisible={id=>installed.mark(id.split("/")[0]!)}
+  render={pair=><View class="flex-row" style={{gap:16,paddingBottom:16,alignItems:"stretch"}}>{pair.map(tile)}</View>}/>;
+ }
+ const tile=(row:Extension|null)=>row?<View testID={"extension-card-"+row.key} style={card()}>
+     <View role="button" focusable accessibilityLabel={name(row)} onPress={()=>details(row)} class="flex-row" style={cardHeader()}>
+      {kind()&&!row.appIcon?swatch():<PluginAppIcon row={row}/>}
+      <View class="flex-1" style={{gap:8}}>
+       <Label bold text={name(row)}/><Label small text={issue(row)||compatible(row.minAppVersion)}/>
+       {!!row.description&&<Label small text={row.description![scope.locale()]}/>}
+      </View>
+     </View>
+     <View class="flex-row items-center" style={footer()}>
+      <View style={{flexGrow:1}}><Label small text={row.bundled?t("workbench.builtIn2"):row.version}/></View>
+      {!!kind()&&row.registered&&useTheme(row.key)}
+      {open(row)}
+      {row.configurable&&<Button variant="text" label={zh()?"配置":"Configure"} disabled={!row.registered||safe()&&!row.bundled} press={()=>configure(scope,row)}/>}
+      <SettingSwitch title={name(row)} disabled={list.disabled()||!row.enabled&&(!!row.issue||(row.bundled?row.available===false:safe()))} checked={row.enabled} change={()=>toggle(row)}/>
+      {!row.bundled&&<Button variant="text" label={zh()?"卸载":"Uninstall"} press={()=>toggle(row,true)}/>}
+     </View>
+    </View>:<View style={card()}>
+     <View class="flex-row" style={cardHeader()}>{swatch()}<View class="flex-1" style={{gap:8}}><Label bold text={t("settings.reeflatDefaultSlate")}/><Label small text={compatible()}/><Label small text={t("settings.themeWithIcons")+(zh()?"，":", ")+t("settings.coolStonePaperWhiteAndSlateCobalt")}/></View></View>
+     <View class="flex-row items-center justify-between" style={footer()}><Label small text={t("workbench.builtIn2")}/>{useTheme(builtIn())}</View>
+    </View>;
+ const header=()=> <View style={{gap:16,paddingBottom:16}}>
+   {list.value().pending&&<Label danger text={t("workbench.extensionSyncOrAnOriginalInstallRequestNeeds")}/>}
+   <View style={{flexDirection:scope.seed.mobile?"column":"row",alignItems:scope.seed.mobile?"flex-start":"center",gap:12,marginBottom:8}}>
+    <View style={{flex:scope.seed.mobile?undefined:1,width:scope.seed.mobile?"100%":undefined}}><Field search label={searchLabel()} value={query()} set={query.set}/></View>
+    <Button icon="reeflat-upload" label={t("settings.installFromFile")} busy={inspecting()} disabled={safe()||list.disabled()||inspecting()} press={()=>trusted(install)}/>
+   </View>
+   {!!packageIssue()&&<Label danger text={packageIssue()}/>}
+
+   {installed.back()&&<Button label={zh()?"加载前页":"Load previous"} disabled={installed.busy()} press={installed.previous}/>}
+ </View>;
+ const paging=()=> <View style={{paddingBottom:16}}>
+  {installed.error()!=null?<Button label={zh()?"加载失败，重试":"Retry loading"} press={installed.retry}/>:
+   installed.busy()?<Label small text={zh()?"加载中…":"Loading…"}/>:installed.more()&&<Button label={zh()?"加载更多":"Load more"} press={installed.next}/>}
+ </View>;
+ return <View style={{gap:16,flex:1,minHeight:0}}>
   <View class="flex-row flex-wrap items-center justify-between" style={{borderBottomWidth:1,borderColor:theme()["border-soft"],paddingBottom:8,gap:8}}>
    <View class="flex-row" role="tablist">
     {[t("settings.installed"),t("settings.marketplace")].map((label,index)=><View role="tab" focusable accessibilityLabel={label} accessibilityState={{selected:page()===index}} focusVisibleStyle={{outlineWidth:1,outlineColor:theme().accent}} class="items-center justify-center" style={{minHeight:touch()?48:40,paddingHorizontal:12,borderBottomWidth:2,borderColor:page()===index?theme().accent:"transparent"}} onPress={()=>{
@@ -306,36 +428,10 @@ export function Extensions(props:Page){
     confirmAction(scope.locale(),zh()?"仅暂停本机的全部第三方扩展。保留数据和空间启用状态。":"Pause all third-party extensions on this device? Data and workspace choices stay intact.",zh()?"确认暂停":"Confirm pause",async()=>{await changeTrust(snapshot,"paused");});
    }}/>:<Button disabled={safe()||trust.disabled()} label={trust.value().value==="paused"?(zh()?"恢复运行":"Resume"):t("extension.trust")} press={()=>trusted(()=>{})}/>}
   </View>
-  {page()?(kind()?market("theme"):market("plugin")):<>
-   {list.value().pending&&<Label danger text={t("workbench.extensionSyncOrAnOriginalInstallRequestNeeds")}/>}
-   <View style={{flexDirection:scope.seed.mobile?"column":"row",alignItems:scope.seed.mobile?"flex-start":"center",gap:12,marginBottom:8}}>
-    <View style={{flex:scope.seed.mobile?undefined:1,width:scope.seed.mobile?"100%":undefined}}><Field search label={searchLabel()} value={query()} set={query.set}/></View>
-    <Button icon="reeflat-upload" label={t("settings.installFromFile")} busy={inspecting()} disabled={safe()||list.disabled()||inspecting()} press={()=>trusted(install)}/>
-   </View>
-   {!!packageIssue()&&<Label danger text={packageIssue()}/>}
-   <View testID="extensions-grid" class="flex-row flex-wrap" onLayout={event=>slotWidth.set(event.bounds.size.width)} style={{gap:16,alignItems:"stretch"}}>
-    {!!kind()&&fits()&&<View style={card()}>
-     <View class="flex-row" style={cardHeader()}>{swatch()}<View class="flex-1" style={{gap:8}}><Label bold text={t("settings.reeflatDefaultSlate")}/><Label small text={compatible()}/><Label small text={t("settings.themeWithIcons")+(zh()?"，":", ")+t("settings.coolStonePaperWhiteAndSlateCobalt")}/></View></View>
-     <View class="flex-row items-center justify-between" style={footer()}><Label small text={t("workbench.builtIn2")}/>{useTheme(builtIn())}</View>
-    </View>}
-    {rows().map(row=><View testID={"extension-card-"+row.key} style={card()}>
-     <View role="button" focusable accessibilityLabel={name(row)} onPress={()=>details(row)} class="flex-row" style={cardHeader()}>
-      {kind()&&!row.appIcon?swatch():<PluginAppIcon row={row}/>}
-      <View class="flex-1" style={{gap:8}}>
-       <Label bold text={name(row)}/><Label small text={issue(row)||compatible(row.minAppVersion)}/>
-       {!!row.description&&<Label small text={row.description![scope.locale()]}/>}
-      </View>
-     </View>
-     <View class="flex-row items-center" style={footer()}>
-      <View style={{flexGrow:1}}><Label small text={row.bundled?t("workbench.builtIn2"):row.version}/></View>
-      {!!kind()&&row.registered&&useTheme(row.key)}
-      {open(row)}
-      {row.configurable&&<Button variant="text" label={zh()?"配置":"Configure"} disabled={!row.registered||safe()&&!row.bundled} press={()=>configure(scope,row)}/>}
-      <SettingSwitch title={name(row)} disabled={list.disabled()||!row.enabled&&(!!row.issue||(row.bundled?row.available===false:safe()))} checked={row.enabled} change={()=>toggle(row)}/>
-      {!row.bundled&&<Button variant="text" label={zh()?"卸载":"Uninstall"} press={()=>toggle(row,true)}/>}
-     </View>
-    </View>)}
-   </View>
-  </>}
+
+  {page()?<Scroll class="flex-1">{kind()?market("theme"):market("plugin")}</Scroll>:
+   <View testID="extensions-grid" class="flex-1" onLayout={event=>slotWidth.set(event.bounds.size.width)}>
+    {typeof card().width==="number"?<Cards columns={2}/>:<Cards columns={1}/>}
+   </View>}
  </View>;
 }

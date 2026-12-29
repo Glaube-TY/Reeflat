@@ -6,8 +6,26 @@ import {createAssetClient,type AssetRuntime} from '../../../sdk/plugin/assets-cl
 import {organizationDefaults} from './validation.ts';
 import type {NotificationConflicts} from '../../../sdk/plugin';
 export type TaskRow=ReturnType<typeof taskRecord>;
-export interface TaskPage {items:TaskRow[];nextCursor:string|null;totalCount:number}
-export interface Organization {name:string;color?:string;sortKey:number;favorite?:boolean;archived?:boolean;projectId?:string;sectionId?:string;tagId?:string;viewId?:string;query?:string;revision:number;deletedAt:string|null}
+export interface TaskWindow {items:TaskRow[];nextCursor:string|null;previousCursor?:string|null}
+export interface TaskPage extends TaskWindow {totalCount:number}
+export type TaskBatchRow=Pick<TaskRow,'taskId'|'revision'|'seriesId'|'parentId'>;
+export function batchOrder<T extends TaskBatchRow>(rows:T[],action:string){
+ const byId=new Map(rows.map(row=>[row.taskId,row]));
+ if(byId.size!==rows.length||!rows.length||rows.some(row=>!!row.seriesId))throw new OperationError('invalid_argument');
+ if(action==='update')return rows;
+ const seen=new Set<string>(),ordered:T[]=[];
+ for(const row of rows){
+  let current:T|undefined=row;
+  const chain:T[]=[];
+  while(current&&!seen.has(current.taskId)){
+   seen.add(current.taskId);chain.push(current);
+   current=current.parentId?byId.get(current.parentId):undefined;
+  }
+  ordered.push(...chain.reverse());
+ }
+ return action==='delete'?ordered.reverse():ordered;
+}
+export interface Organization {name:string;color?:string;sortKey:number;favorite?:boolean;archived?:boolean;projectId?:string;sectionId?:string;tagId?:string;attached?:boolean;viewId?:string;query?:string;revision:number;deletedAt:string|null}
 export type OrganizationKind='project'|'section'|'tag'|'saved-view';
 export interface Activity {activityId:string;taskId:string;kind:string;before:string|null;after:string;undoOf:string|null;createdAt:string;revision:number}
 export interface TaskPreferences {value:{collection?:TaskCollection};state:string}
@@ -18,16 +36,21 @@ const failure=()=>{throw new OperationError('plugin_outcome_unknown');};
 const known=(error:unknown)=>error instanceof OperationError&&['invalid_argument','not_found','conflict','forbidden','body_too_large','plugin_storage_quota_exceeded','external_change','protected_input_quota_exceeded','grant_limit'].includes(error.code);
 export const isTaskRow=(value:unknown):value is TaskRow=>object(value)&&typeof value.taskId==='string'&&typeof value.title==='string'&&typeof value.statusKey==='string'&&typeof value.revision==='number';
 export function taskValues(row:TaskRow){const {title,statusKey,priorityKey,startAt,dueAt,sortKey,projectId,sectionId,parentId,tagIds,planDay,deferUntil,someday}=row;return {title,statusKey,priorityKey,startAt,dueAt,sortKey,projectId,sectionId,parentId,tagIds,planDay,deferUntil,someday};}
-export function decodeTaskPage(value:unknown):TaskPage {
- if(!object(value)||!Array.isArray(value.items)||value.items.length>5||!Number.isSafeInteger(value.totalCount)||Number(value.totalCount)<0||value.nextCursor!==null&&(typeof value.nextCursor!=='string'||!value.nextCursor||value.nextCursor.length>4096))throw new OperationError('capability_unavailable');
+export function decodeTaskWindow(value:unknown):TaskWindow {
+ const valid=(cursor:unknown)=>cursor===null||typeof cursor==='string'&&cursor.length>0&&cursor.length<=4096;
+ if(!object(value)||!Array.isArray(value.items)||value.items.length>5||!valid(value.nextCursor)||value.previousCursor!==undefined&&!valid(value.previousCursor))throw new OperationError('capability_unavailable');
  const rows=value.items.map(taskRecord);if(new Set(rows.map(row=>row.taskId)).size!==rows.length)throw new OperationError('capability_unavailable');
- return {items:rows,nextCursor:value.nextCursor as string|null,totalCount:Number(value.totalCount)};
+ return {items:rows,nextCursor:value.nextCursor as string|null,previousCursor:value.previousCursor as string|null|undefined};
+}
+export function decodeTaskPage(value:unknown):TaskPage {
+ if(!object(value)||!Number.isSafeInteger(value.totalCount)||Number(value.totalCount)<0)throw new OperationError('capability_unavailable');
+ return {...decodeTaskWindow(value),totalCount:Number(value.totalCount)};
 }
 type Pending={requestId:string;verify:(result:unknown)=>void;finish:()=>Promise<unknown>};
 export function createTasksClient(invoke:Invoke,runtime?:AssetRuntime){
  const allocateId=runtime?.allocateId??newReeflatId;
  let calls:Promise<unknown>=Promise.resolve();
- const call=<T>(operation:string,input:unknown={}):Promise<T>=>{const next=calls.then(()=>invoke(operation,input) as Promise<T>);calls=next.catch(()=>{});return next;};
+ const call=<T>(operation:string,input:unknown={},signal?:AbortSignal):Promise<T>=>{const next=calls.then(()=>{if(signal?.aborted)throw Error('cancelled');return invoke(operation,input) as Promise<T>;});calls=next.catch(()=>{});return next;};
  let pending:Pending|null=null,flight:Promise<unknown>|null=null;
  let bodyPending:{taskId:string;fileId:string;requestId:string;text:string;revision:number;commitSent:boolean}|null=null,bodyFlight:Promise<unknown>|null=null;
  async function consume(result:unknown){
@@ -52,7 +75,7 @@ export function createTasksClient(invoke:Invoke,runtime?:AssetRuntime){
  }
  const ack=(key:string,id:string,revision:number)=>(value:unknown)=>{if(object(value)&&Array.isArray(value.records))value=value.records.find(row=>object(row)&&row[key]===id);if(!object(value)||value[key]!==id||value.revision!==revision)failure();};
  const read=async(taskId:string,includeDeleted=false)=>taskRecord(await call('read',{taskId,includeDeleted}));
- const organization=(kind:OrganizationKind,cursor?:string,query='',projectId?:string,archived=false)=>call<{items:Organization[];nextCursor:string|null;totalCount:number}>('organization-list',{kind,query,archived,...(cursor?{cursor}:{}),...(projectId?{projectId}:{})});
+ const organization=(kind:OrganizationKind,cursor?:string,query='',projectId?:string,archived=false,taskId?:string)=>call<{items:Organization[];nextCursor:string|null;totalCount:number}>('organization-list',{kind,query,archived,...(cursor?{cursor}:{}),...(projectId?{projectId}:{}),...(taskId?{taskId}:{})});
  const history=(taskId:string,cursor?:string)=>call<{items:Activity[];nextCursor:string|null}>('task-history',{taskId,...(cursor?{cursor}:{})});
  async function readBody(operation:'body-read'|'body-pending-read',input:Record<string,unknown>){
   let offset=0,revision:number|undefined,fileId:string|null=null,versionId:string|undefined;
@@ -90,6 +113,14 @@ export function createTasksClient(invoke:Invoke,runtime?:AssetRuntime){
  }
  return {
   page:async(input:TaskQuery)=>decodeTaskPage(await call('query',input)),read,save,organization,history,assets,body,openLink:(uri:string)=>call('open-link',{uri}),
+  window:async(input:TaskQuery,signal:AbortSignal)=>decodeTaskWindow(await call('query',{...input,window:true},signal)),
+  tags:(taskId:string,cursor?:string,tagId?:string)=>call<{items:string[];nextCursor:string|null}>('task-tags',{taskId,...cursor?{cursor}:{},...tagId?{tagId}:{}}),
+  async changeTag(row:TaskRow,tagId:string,attached:boolean){
+   const requestId=await allocateId();
+   return write('change-tag',{requestId,taskId:row.taskId,expectedRevision:row.revision,tagId,attached},value=>{
+    if(!object(value)||value.requestId!==requestId||!Array.isArray(value.records)||!value.records.some(a=>object(a)&&a.taskId===row.taskId))failure();
+   },()=>read(row.taskId));
+  },
   async recoverBody(taskId:string){
    const ids=await call<string[]>('pending-files');if(!Array.isArray(ids)||ids.length>128)failure();
    for(const requestId of ids){const state=await call<any>('body-state',{requestId});if(state.path!=='docs/'+taskId+'.md'||state.status==='committed')continue;
@@ -105,9 +136,20 @@ export function createTasksClient(invoke:Invoke,runtime?:AssetRuntime){
    const entityId=row?.[kind==='saved-view'?'viewId':kind==='section'?'sectionId':kind==='tag'?'tagId':'projectId']??await allocateId(),requestId=await allocateId();
    return write('write-organization',{kind,entityId,requestId,expectedRevision:row?.revision??0,action:row?action:'create',values},value=>{if(!object(value)||value.requestId!==requestId||!Array.isArray(value.records)||!value.records.some(a=>object(a)&&Object.values(a).includes(entityId)))failure();},async()=>entityId);
   },
-  async batch(rows:TaskRow[],values:Partial<ReturnType<typeof taskValues>>,action='update'){
-   const requestId=await allocateId(),items=rows.map(row=>({taskId:row.taskId,expectedRevision:row.revision,action,...(action==='delete'?{}:{values})}));
-   return write('batch',{requestId,items},value=>{if(!object(value)||value.requestId!==requestId||!Array.isArray(value.records)||rows.some(row=>!(value.records as unknown[]).some(a=>object(a)&&a.taskId===row.taskId&&a.revision===row.revision+1)))failure();},async()=>Promise.all(rows.map(row=>read(row.taskId,true))));
+  async batch(rows:TaskBatchRow[],values:Partial<ReturnType<typeof taskValues>>,action='update',progress?:(ids:string[])=>void,current=()=>true){
+   const ordered=batchOrder(rows,action);
+   let offset=0;
+   while(offset<ordered.length){
+    if(!current())return false;
+    const frame=ordered.slice(offset,offset+4);
+    const requestId=await allocateId(),items=frame.map(row=>({taskId:row.taskId,expectedRevision:row.revision,action,...(action==='delete'?{}:{values})}));
+    if(!current())return false;
+    await write('batch',{requestId,items},value=>{
+     if(!object(value)||value.requestId!==requestId||!Array.isArray(value.records)||frame.some(row=>!(value.records as unknown[]).some(a=>object(a)&&a.taskId===row.taskId&&(a.revision===row.revision+1||a.revision===row.revision))))failure();
+    },async()=>{progress?.(frame.map(item=>item.taskId));});
+    offset+=frame.length;
+   }
+   return true;
   },
   async reorder(first:TaskRow,second:TaskRow){
 
@@ -152,7 +194,7 @@ export function createTasksClient(invoke:Invoke,runtime?:AssetRuntime){
    if(outcome.operation==='commit'){
     const mutations=outcome.mutations as {typeKey:string;entityId:string}[],revisions=result as number[];
     if(!Array.isArray(mutations)||!Array.isArray(revisions)||mutations.length!==revisions.length)failure();
-    result={requestId:pending.requestId,records:mutations.map((mutation,index)=>({[mutation.typeKey==='series'?'seriesId':mutation.typeKey==='phase'?'phaseId':mutation.typeKey==='saved-view'?'viewId':mutation.typeKey==='source-reference'?'relationId':mutation.typeKey+'Id']:mutation.entityId,revision:revisions[index]}))};
+    result={requestId:pending.requestId,records:mutations.map((mutation,index)=>({[mutation.typeKey==='series'?'seriesId':mutation.typeKey==='phase'?'phaseId':mutation.typeKey==='saved-view'?'viewId':mutation.typeKey==='tag-page'?'pageId':mutation.typeKey==='source-reference'?'relationId':mutation.typeKey+'Id']:mutation.entityId,revision:revisions[index]}))};
    }
    return consume(result);
   },

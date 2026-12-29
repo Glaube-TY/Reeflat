@@ -93,7 +93,7 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         ),
         "data.list" => (
             false,
-            "typeKey ?filters ?anyFilters ?deleted ?limit ?cursor ?descending ?orderBy",
+            "typeKey ?filters ?anyFilters ?deleted ?limit ?cursor ?descending ?orderBy ?around ?window ?grouped ?related",
         ),
         "data.import.hash" => (false, "chunk nextHash"),
         "data.import.status" => (false, "jobId"),
@@ -153,7 +153,10 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
             false,
             "pathPrefix fileExtension limit filter ?offset ?sortBy ?ascendingWindow ?includeDisplay",
         ),
-        "files.index.branch" => (false, "parentId fileExtension mime limit ?state ?offset"),
+        "files.index.branch" => (
+            false,
+            "parentId fileExtension mime limit ?state ?offset ?cursor ?around ?filter ?descending",
+        ),
         "files.index.references" => (
             false,
             "pathPrefix referenceMime fileExtension fileMime sortBy sortOrder ?cursor",
@@ -174,8 +177,11 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         "files.pending" => (true, "null"),
         "files.reconcile" => (true, "fileId requestId expectedRevision"),
         "files.outcome" => (true, "requestId"),
-        "files.grants.list" => (false, "{}"),
-        "files.scoped.read" => (false, "path scope ?encoding ?offset ?expectedHash"),
+        "files.grants.list" => (false, "?limit ?cursor"),
+        "files.scoped.read" => (
+            false,
+            "path scope ?encoding ?offset ?expectedHash ?readProof",
+        ),
         "files.scoped.begin" => (
             true,
             "path scope requestId totalBytes ?expectedHash ?delete",
@@ -222,7 +228,10 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
         )?;
         if item.is_null()
             && (k == "cursor"
-                && matches!(operation, "data.list" | "data.aggregate" | "data.search")
+                && matches!(
+                    operation,
+                    "data.list" | "data.aggregate" | "data.search" | "files.grants.list"
+                )
                 || k == "mime" && operation.starts_with("files.")
                 || scoped && k == "expectedHash")
         {
@@ -242,7 +251,12 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
                 | "attachmentId" | "transactionId" | "expectedVersionId" | "predecessor" => {
                     item.as_str().is_some_and(is_id)
                 }
-                "readTicket" => item.as_str().is_some_and(is_id),
+                "around" if operation == "files.index.branch" => item
+                    .as_str()
+                    .is_some_and(|name| !name.is_empty() && name.len() <= 256),
+                "readTicket" | "around" => item.as_str().is_some_and(is_id),
+                "window" | "grouped" => item.is_boolean(),
+                "related" => item.is_object(),
                 "offset" | "totalBytes"
                     if matches!(
                         operation,
@@ -253,6 +267,9 @@ fn arguments(operation: &str, input: &[u8]) -> Result<(bool, Value)> {
                             | "files.upload.append"
                             | "files.upload.begin"
                             | "files.upload.commit"
+                            | "files.scoped.read"
+                            | "files.scoped.begin"
+                            | "files.scoped.append"
                     ) =>
                 {
                     attachment_length(item).is_ok()
@@ -377,6 +394,9 @@ impl Session<'_> {
         if operation.starts_with("data.attachment.") {
             return self.asset(&request, write);
         }
+        if operation == "files.scoped.read" {
+            return self.scoped_range(&request);
+        }
         #[cfg(test)]
         let wait = std::time::Instant::now();
         let mut stores = if write {
@@ -418,11 +438,17 @@ impl Session<'_> {
 pub(in crate::workspace) fn validate_scoped_inputs(db: &Connection) -> Result<()> {
     require(db.query_row("SELECT count(*)<=4096 AND coalesce(sum(total_bytes),0)<=41943040 AND coalesce(max(length(body)),0)<=1048576 FROM plugin_scoped_file_requests",[],|row|row.get(0))?,BAD)?;
     require(!db.prepare("SELECT 1 FROM plugin_scoped_file_requests GROUP BY installation_id HAVING count(*)>128")?.exists([])?,BAD)?;
-    require(!db.prepare("SELECT 1 FROM plugin_scoped_file_requests WHERE typeof(body)<>'blob' OR total_bytes NOT BETWEEN 0 AND 1048576 OR length(body)>total_bytes OR revision NOT BETWEEN 0 AND 9007199254740990 OR created_at NOT BETWEEN 0 AND 8640000000000 OR deleting NOT IN(0,1) OR (deleting AND total_bytes<>0) OR phase NOT IN ('uploading','prepared','committed') OR (phase<>'uploading' AND length(body)<>total_bytes)")?.exists([])?,BAD)?;
-    let mut stmt=db.prepare("SELECT request_id,installation_id,module_key,path,scope,expected_hash FROM plugin_scoped_file_requests")?;
+    require(!db.prepare("SELECT 1 FROM plugin_scoped_file_requests WHERE typeof(body)<>'blob' OR total_bytes NOT BETWEEN 1 AND 4096 OR length(body)<>total_bytes OR revision NOT BETWEEN 0 AND 9007199254740990 OR created_at NOT BETWEEN 0 AND 8640000000000 OR deleting NOT IN(0,1) OR phase NOT IN ('uploading','prepared','committed')")?.exists([])?,BAD)?;
+    let mut stmt=db.prepare("SELECT request_id,installation_id,module_key,path,scope,expected_hash,body,deleting,phase FROM plugin_scoped_file_requests")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let path: String = row.get(3)?;
+        let transfer = scoped::transfer(
+            &row.get::<_, Vec<u8>>(6)?,
+            row.get(7)?,
+            &row.get::<_, String>(8)?,
+        )?;
+        require(transfer == (row.get::<_, String>(4)? == "external"), BAD)?;
         require(
             is_id(&row.get::<_, String>(0)?)
                 && is_id(&row.get::<_, String>(1)?)

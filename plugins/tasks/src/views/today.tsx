@@ -1,7 +1,7 @@
 import {cleanup,effect,lifecycle,signal} from "nsh";
 import {SummaryList} from "../../../../apps/ui/SummaryList";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
-import {decodeTaskPage} from "../client";
+import {decodeTaskWindow} from "../client";
 import {collectionWindow,localDay} from "../collections";
 import {labels} from "../Controls";
 
@@ -23,7 +23,7 @@ export function TodayTasks(p:ViewProps){
  });
  async function load(){
   const now=new Date(),today=localDay(now);
-  const {items}=decodeTaskPage(await p.session.operation("query",{collection:"today",...collectionWindow("today",now),sort:"due",limit:5}));
+  const {items}=decodeTaskWindow(await p.session.operation("query",{collection:"today",...collectionWindow("today",now),sort:"due",limit:5,window:true}));
   return {items:items.map(row=>{
    const due=row.dueAt?new Date(row.dueAt):undefined,overdue=due&&localDay(due)<today;
    return {id:row.taskId,title:row.title,due:overdue?"overdue" as const:undefined,detail:due?(overdue?t("overdue2"):todayTime(due,p.locale==="zh")):undefined};

@@ -1,5 +1,10 @@
 use super::*;
+use crate::workspace::AggregateTable;
 use time::Date;
+mod partition;
+use partition::{Groups, emit, finish};
+#[cfg(test)]
+mod scale;
 
 const OVERFLOW: Error = Error("numeric_overflow");
 const FORMAT: &[time::format_description::FormatItem<'static>] =
@@ -19,7 +24,21 @@ fn day(text: &str) -> Result<Date> {
     Ok(date)
 }
 impl Calendar {
-    fn bucket(&self, value: &Value) -> Result<Option<String>> {
+    fn bounds(&self) -> Result<[Value; 2]> {
+        let bound = |date: &str| -> Result<String> {
+            match self.offset_minutes {
+                Some(offset) => stamp(
+                    day(date)?.midnight().assume_utc().unix_timestamp() - i64::from(offset) * 60,
+                ),
+                None => Ok(date.to_owned()),
+            }
+        };
+        Ok([
+            json!({"field":self.field,"op":"gte","value":bound(&self.start)?}),
+            json!({"field":self.field,"op":"lt","value":bound(&self.end)?}),
+        ])
+    }
+    fn bucket(&self, value: &Value) -> Result<Option<(i32, String)>> {
         if value.is_null() {
             return Ok(None);
         }
@@ -39,7 +58,7 @@ impl Calendar {
         if key < self.start || key >= self.end {
             return Ok(None);
         }
-        Ok(Some(match self.interval.as_str() {
+        let label = match self.interval.as_str() {
             "day" => key,
             "month" => date
                 .format(time::macros::format_description!("[year]-[month]"))
@@ -48,7 +67,8 @@ impl Calendar {
                 let (year, week, _) = date.to_iso_week_date();
                 format!("{year:04}-W{week:02}")
             }
-        }))
+        };
+        Ok(Some((date.year(), label)))
     }
 }
 #[derive(Deserialize)]
@@ -61,7 +81,7 @@ pub(super) struct Metric {
     alias: String,
     unit_field: Option<String>,
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Accumulator {
     count: i64,
     pub(super) sum: i128,
@@ -89,18 +109,21 @@ impl Accumulator {
                     .checked_add(value.as_i64().ok_or(ARG)?.into())
                     .ok_or(OVERFLOW)?
             }
-            _ if self.extreme.is_null()
-                || (if m.op == "min" {
+            _ => self.compare_extreme(m, value),
+        }
+        Ok(())
+    }
+    fn compare_extreme(&mut self, metric: &Metric, value: &Value) {
+        if !value.is_null()
+            && (self.extreme.is_null()
+                || if metric.op == "min" {
                     compare(value, &self.extreme).is_lt()
                 } else {
                     compare(value, &self.extreme).is_gt()
-                }) =>
-            {
-                self.extreme = value.clone()
-            }
-            _ => {}
+                })
+        {
+            self.extreme = value.clone()
         }
-        Ok(())
     }
     fn finish(&self, op: &str) -> Value {
         match op {
@@ -152,25 +175,6 @@ pub(super) fn scope(
         shape,
     ))
 }
-fn emit(root: &Root, scope: &str, all: &Value, start: usize, limit: usize) -> Result<Value> {
-    let items = all["groups"].as_array().ok_or(BAD)?;
-    require(start == 0 || start < items.len(), CONFLICT)?;
-    let mut page = all["summary"].clone();
-    let mut end = items.len().min(start + limit);
-    loop {
-        page["groups"] = json!(&items[start..end]);
-        page["nextCursor"] = if end < items.len() {
-            json!(token(root, scope, end as i64))
-        } else {
-            Value::Null
-        };
-        if encode(&page)?.len() <= 15360 {
-            return Ok(page);
-        }
-        require(end > start + 1, LIMIT)?;
-        end = start + (end - start) / 2;
-    }
-}
 impl Session<'_> {
     pub(super) fn aggregate(
         &self,
@@ -218,16 +222,13 @@ impl Session<'_> {
             .map(|a| serde_json::from_value(a.clone()))
             .transpose()
             .map_err(|_| ARG)?;
-        let rows = v["maxRows"].as_u64().unwrap_or(200000);
-        let capacity = v["maxGroups"].as_u64().unwrap_or(4096);
+        let rows = v["maxRows"].as_u64();
+        let capacity = v["maxGroups"].as_u64();
         let grouped = !dimensions.is_empty() || calendar.is_some();
         let filters = v["filters"].as_array().map_or(&[][..], Vec::as_slice);
         require(
             (1..=12).contains(&metrics.len())
-                && dimensions.len() + usize::from(calendar.is_some()) <= 4
-                && rows <= 200000
-                && capacity <= 4096
-                && rows * (metrics.len() + filters.len() + dimensions.len()) as u64 <= 8000000,
+                && dimensions.len() + usize::from(calendar.is_some()) <= 4,
             LIMIT,
         )?;
         let mut fields = Keys::new();
@@ -306,7 +307,7 @@ impl Session<'_> {
                 ARG,
             )?;
             let span = (day(&c.end)? - day(&c.start)?).whole_days();
-            require((1..=3660).contains(&span), ARG)?;
+            require(span > 0, ARG)?;
             rules = json!({"range":v["date"],"bounds":"[start,end)","weekStart":"Monday","weekYear":"ISO-8601"});
         }
         let digest = scope(
@@ -315,9 +316,8 @@ impl Session<'_> {
             v,
             ("aggregate", plan, names, &rules, &units),
         )?;
-        let start = position(self.root, &digest, v)? as usize;
         let limit = v["limit"].as_u64().unwrap_or(128) as usize;
-        if start > 0 {
+        if let Some(cursor) = v["cursor"].as_str() {
             let table = self
                 .root
                 .aggregate_pages
@@ -327,18 +327,18 @@ impl Session<'_> {
                 .find(|t| t.scope == digest)
                 .map(|t| t.table.clone())
                 .ok_or(CONFLICT)?;
-            return emit(self.root, &digest, &table, start, limit);
+            return emit(self.root, &digest, &table, Some(cursor), limit, &metrics);
         }
         let mut totals = vec![Accumulator::default(); metrics.len()];
-        let mut groups = Map::new();
+        let mut groups = grouped
+            .then(|| Groups::new(self.root, &digest, &metrics, capacity))
+            .transpose()?;
         let mut seen = Map::new();
         let mut mixed = false;
         let mut visited = 0u64;
-        let mut matched = 0;
-        let mut bytes = 0;
+        let mut matched = 0u64;
         let mut consume = |source: &rusqlite::Row<'_>| -> Result<()> {
             visited += 1;
-            require(visited <= rows, LIMIT)?;
             if visited.is_multiple_of(256) {
                 self.check(false)?
             }
@@ -351,9 +351,12 @@ impl Session<'_> {
             }
             let mut group = json!({});
             if let Some(c) = &calendar {
-                let Some(bucket) = c.bucket(&item[&c.field])? else {
+                let Some((year, bucket)) = c.bucket(&item[&c.field])? else {
                     return Ok(());
                 };
+                if let Some(partition) = groups.as_mut() {
+                    partition.year(year)?;
+                }
                 group[&c.field] = json!(bucket)
             }
             for name in &dimensions {
@@ -371,34 +374,38 @@ impl Session<'_> {
                 }
             }
             matched += 1;
-            let encoded = canonical(&group)?;
-            if !groups.contains_key(&encoded) {
-                bytes += encoded.len() + metrics.len() * 64;
-                require(bytes <= 2097152 && (groups.len() as u64) < capacity, LIMIT)?;
-            }
-            let bucket = groups
-                .entry(encoded)
-                .or_insert_with(|| (group, vec![Accumulator::default(); metrics.len()]));
-            for (i, m) in metrics.iter().enumerate() {
-                if !mixed {
-                    totals[i].push(m, &item)?
+            require(rows.is_none_or(|bound| matched <= bound), LIMIT)?;
+            if !mixed {
+                for (total, metric) in totals.iter_mut().zip(&metrics) {
+                    total.push(metric, &item)?
                 }
-                let acc = &mut bucket.1[i];
-                let before = acc.extreme.as_str().map_or(0, str::len);
-                acc.push(m, &item)?;
-                bytes = bytes - before + acc.extreme.as_str().map_or(0, str::len);
-                require(bytes <= 2097152, LIMIT)?;
+            }
+            if let Some(partition) = groups.as_mut() {
+                partition.push(&group, &item)?;
             }
             Ok(())
         };
         let collection = collection(&self.module, key);
         let deleted = v["deleted"] == true;
-        let indexed = if filters.is_empty() {
+        let mut predicates = filters.to_vec();
+        if let Some(calendar) = &calendar {
+            predicates.extend(calendar.bounds()?);
+        }
+        predicates.sort_by_key(|filter| string(filter, "op") != "eq");
+        let indexed = if predicates.is_empty() {
             None
         } else {
-            self.filtered_source(snapshot, v, plan).ok()
+            let mut query = v.clone();
+            query["filters"] = Value::Array(predicates);
+            match self.filtered_source(snapshot, &query, plan) {
+                Ok(source) => Some(source),
+                Err(ARG) => None,
+                Err(error) => return Err(error),
+            }
         };
         if let Some((db, sql, args)) = &indexed {
+            #[cfg(test)]
+            scale::observe(db, sql, args)?;
             let mut stmt = db.prepare(sql)?;
             let mut ids = stmt.query(rusqlite::params_from_iter(args))?;
             let mut fetch=snapshot.state.prepare("SELECT revision,created_at,updated_at,deleted,payload,entity_id FROM json_each(?) j CROSS JOIN sparse_records r ON r.entity_id=j.value WHERE collection=? AND deleted=?")?;
@@ -417,6 +424,11 @@ impl Session<'_> {
                     consume(records.next()?.ok_or(CHANGED)?)?
                 }
             }
+            #[cfg(test)]
+            {
+                drop(ids);
+                measurements::seek(&stmt);
+            }
         } else {
             let mut stmt=snapshot.state.prepare("SELECT revision,created_at,updated_at,deleted,payload,entity_id FROM sparse_records WHERE collection=? AND deleted=?")?;
             let mut records = stmt.query(params![collection, deleted])?;
@@ -426,24 +438,14 @@ impl Session<'_> {
         }
         #[cfg(test)]
         measurements::visited(visited as usize, indexed.is_some());
-        let finish = |acc: &[Accumulator]| -> Value {
-            let mut result = json!({});
-            for (m, a) in metrics.iter().zip(acc) {
-                result[&m.alias] = a.finish(&m.op)
-            }
-            result
+        self.check(false)?;
+        let summary = json!({"matched":matched,"totals":if mixed{Value::Null}else{finish(&metrics,&totals)},"groupCount":0,"calendar":rules,"groups":[],"nextCursor":null});
+        let Some(groups) = groups else {
+            require(encode(&summary)?.len() <= 15360, LIMIT)?;
+            return Ok(summary);
         };
-        let mut items = Vec::new();
-        if grouped {
-            for (key, cells) in groups.into_values() {
-                items.push(json!({"key":key,"metrics":finish(&cells)}))
-            }
-        }
-        let table = Arc::new(
-            json!({"summary":{"matched":matched,"totals":if mixed{Value::Null}else{finish(&totals)},"groupCount":items.len(),"calendar":rules},"groups":items}),
-        );
-        require(serde_json::to_vec(table.as_ref())?.len() <= 2097152, LIMIT)?;
-        let page = emit(self.root, &digest, &table, 0, limit)?;
+        let table = Arc::new(groups.complete(summary)?);
+        let page = emit(self.root, &digest, &table, None, limit, &metrics)?;
         if !page["nextCursor"].is_null() {
             let mut cache = self.root.aggregate_pages.lock().unwrap();
             self.check(false)?;

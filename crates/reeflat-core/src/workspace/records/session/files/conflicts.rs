@@ -281,6 +281,20 @@ impl Session<'_> {
         chunk(&mut info, snapshot.bytes(), snapshot.text(), v, true, false)?;
         Ok(info)
     }
+    pub(super) fn display_selection(&self, s: &Stores, c: &Control) -> Result<Value> {
+        let branches = self.branches(s, c)?;
+        if branches.base.is_some() {
+            return Ok(json!({"fileId":c.file,"fingerprint":branches.proof,"base":true}));
+        }
+        let choice = branches
+            .versions
+            .iter()
+            .find(|row| row["deleted"] == false)
+            .ok_or(CONFLICT)?;
+        Ok(
+            json!({"fileId":c.file,"fingerprint":branches.proof,"transactionId":choice["transactionId"]}),
+        )
+    }
     pub(super) fn conflict_target(
         &self,
         s: &Stores,

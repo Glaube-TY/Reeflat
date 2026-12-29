@@ -13,7 +13,7 @@ import {translate} from "./language";
 import {panelOpenFailure} from "./feedback-copy";
 import {resizePoints,resizeSpring} from "./resize-motion";
 import {solveCanvas,normalizedMinimum,panelMinimum,placePanel,readingOrder,geometry,overlaps,moveLayout,resizeDirections,resizeLayout,sameGeometry,tilePanels,type LayoutUpdate,type PanelLayout,type ResizeDirection} from "./layout";
-import {authorization,panelKey,panelGeometry,peekLayouts,readLayouts,allocate,dragSession,panelInitialLayout,full,initialLayout,placedLayout,duplicateLayout,invoke,layoutJournal,permits,type Declaration,type Locale,type Member,type Plugin,type Snapshot,type Workbench} from "./workbench";
+import {authorization,panelKey,panelGeometry,peekLayouts,readLayouts,readWorkbench,allocate,dragSession,panelInitialLayout,full,initialLayout,placedLayout,duplicateLayout,invoke,layoutJournal,permits,type Declaration,type Locale,type Member,type Plugin,type Snapshot,type Workbench} from "./workbench";
 
 type Phase="loading"|"ready"|"failed"|"waiting"|"disabled";
 interface Panel extends Member {key:string;hidden:Signal<boolean>;box:Signal<PanelLayout>;saved:PanelLayout;state:string;failure?:unknown;plugin?:Plugin;view?:Declaration;surface:Signal<Surface|undefined>;phase:Signal<Phase>}
@@ -443,7 +443,9 @@ export function Board(props:BoardProps){
   const viewport=size(),ticket=viewEpoch;
   const valid=()=>active&&props.visible&&ticket===viewEpoch&&size()===viewport&&!!panel?.hidden();
   if(!panel?.view||!panel.plugin||!valid())throw Error("cancelled");
-  const existing=props.current.panels.filter(row=>row.workspaceId===target);
+  const destinationBoard=props.current.panelWorkspace?await readWorkbench({workspaceId:target}):props.current;
+  if(!valid()||destinationBoard.state!==props.current.state||destinationBoard.context!==context)throw Error("conflict");
+  const existing=destinationBoard.panels.filter(row=>row.workspaceId===target);
   if(!permits(panel.plugin,panel.view,existing))throw Error("view_unavailable");
   const snapshots=await readLayouts(target,context,existing,props.plugins,valid,controller.signal);
   if(!valid()||snapshots.some(row=>!row.layoutState))throw Error("cancelled");
@@ -460,7 +462,7 @@ export function Board(props:BoardProps){
  }
  function manage(){
   manageOverflow(props,()=>overflow().map(row=>({panelId:row.panelId,name:row.view?.title[props.locale]??row.plugin?.name[props.locale]??row.moduleKey})),
-   props.current.workspaces.filter(row=>row.id!==workspaceId),id=>{
+   props.current,workspaceId,id=>{
     located.set(id);reflow();
     if(overflow().some(row=>row.panelId===id))feedback.show(zh()?"请放大窗口以显示该组件":"Enlarge the window to show this component",{tone:"warning"});
    },moveTo,async panelId=>{

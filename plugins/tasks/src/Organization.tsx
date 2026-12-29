@@ -7,18 +7,18 @@ import type {Organization,OrganizationKind,TaskRow} from "./client";
 import {Action,Heading,Caption,Choice,Field,muted,popup,type TaskContext} from "./Controls";
 
 export const organizationId=(row:Organization)=>row.viewId??row.tagId??row.sectionId??row.projectId!;
-export function organizations(c:TaskContext,kind:OrganizationKind,project?:()=>string|undefined,archived=()=>false){
+export function organizations(c:TaskContext,kind:OrganizationKind,project?:()=>string|undefined,archived=()=>false,taskId?:()=>string){
  const rows=signal<Organization[]>([]),cursor=signal<string|null>(null),failed=signal(false),loading=signal(false);
  let sequence=0;
  async function load(next?:string){
   const turn=++sequence;loading.set(true);
   try{
-   const page=await c.api.organization(kind,next,"",project?.(),archived());
+   const page=await c.api.organization(kind,next,"",project?.(),archived(),taskId?.());
    if(turn!==sequence)return;
    rows.set(next?[...rows(),...page.items]:page.items);cursor.set(page.nextCursor);failed.set(false);
   }catch{if(turn===sequence)failed.set(true);}finally{if(turn===sequence)loading.set(false);}
  }
- effect(()=>{c.version;project?.();archived();untracked(()=>void load());});
+ effect(()=>{c.version;project?.();archived();taskId?.();untracked(()=>void load());});
  cleanup(()=>sequence++);
  const more=()=>failed()||cursor()?<Action ctx={c} disabled={loading()} label={c.t(failed()?"reload":"loadMore")} press={()=>load(failed()?undefined:cursor()??undefined)}/>:null;
  const options=()=>rows().map(row=>[organizationId(row),row.name] as [string,string]);
@@ -58,14 +58,40 @@ export function OrganizationManager(p:{ctx:TaskContext;kind:OrganizationKind}){
  </View>;
 }
 export function TaskOrganization(p:{ctx:TaskContext;row:TaskRow;disabled:boolean}){
- const c=p.ctx,t=c.t,projects=organizations(c,"project"),sections=organizations(c,"section",()=>p.row.projectId??undefined),tags=organizations(c,"tag");
- const attached=()=>taskTags(p.row.tagIds);
+ const c=p.ctx,t=c.t,projects=organizations(c,"project"),sections=organizations(c,"section",()=>p.row.projectId??undefined),tags=organizations(c,"tag",undefined,undefined,()=>p.row.taskId);
+ const linked=signal<string[]>([]),cursor=signal<string|null>(null),loading=signal(false),failed=signal(false);
+ const attached=()=>p.row.tagIds.startsWith("@")?linked():taskTags(p.row.tagIds);
+ let selection=0;
+ async function loadTags(next?:string){
+  const turn=++selection;
+  loading.set(true);
+  try{
+   const page=await c.api.tags(p.row.taskId,next);
+   if(turn!==selection)return;
+   linked.set(page.items);cursor.set(page.nextCursor);failed.set(false);
+  }catch{if(turn===selection)failed.set(true);}
+  finally{if(turn===selection)loading.set(false);}
+ }
+ effect(()=>{
+  c.version;p.row.taskId;
+  if(p.row.tagIds.startsWith("@"))untracked(()=>void loadTags());
+  else{selection++;linked.set([]);cursor.set(null);failed.set(false);loading.set(false);}
+ });
+ cleanup(()=>selection++);
+ async function toggleTag(tagId:string,desired:boolean){
+  const taskId=p.row.taskId;
+  if(p.disabled||!await c.before()||taskId!==p.row.taskId)return;
+  await c.run(async()=>{
+   const row=await c.api.read(taskId);
+   return c.api.changeTag(row,tagId,desired);
+  });
+ }
  function lookup(list:ReturnType<typeof organizations>,id:string|null){return list.rows().find(item=>organizationId(item)===id)?.name;}
  function locate(list:ReturnType<typeof organizations>,ids:(string|null)[]){
   const cursor=list.cursor();
   if(cursor&&!list.loading()&&!list.failed()&&ids.some(id=>id&&!lookup(list,id)))untracked(()=>void list.load(cursor));
  }
- effect(()=>{locate(projects,[p.row.projectId]);locate(sections,[p.row.sectionId]);locate(tags,attached());});
+ effect(()=>{locate(projects,[p.row.projectId]);locate(sections,[p.row.sectionId]);});
  async function save(patch:Partial<TaskRow>){
   if(p.disabled||!await c.before())return;
   await c.run(async()=>c.api.save(await c.api.read(p.row.taskId),patch));
@@ -78,7 +104,8 @@ export function TaskOrganization(p:{ctx:TaskContext;row:TaskRow;disabled:boolean
   </>)}/>
   <Action ctx={c} only={!attached().length} label={attached().map(id=>lookup(tags,id)).filter(Boolean).join(", ")||t("taskTags")} icon="reeflat-tag" disabled={p.disabled} press={node=>popup(c,node,t("taskTags"),()=><>
    {!tags.rows().length&&<Caption label={t("manageTagsInTaskNavigation")}/>}
-   {tags.rows().map(tag=><Action ctx={c} label={tag.name} active={attached().includes(tag.tagId!)} press={()=>save({tagIds:JSON.stringify(attached().includes(tag.tagId!)?attached().filter(id=>id!==tag.tagId):[...attached(),tag.tagId])})}/>)}
+   {tags.rows().map(tag=><Action ctx={c} label={tag.name} active={tag.attached===true} disabled={p.disabled||tags.loading()||tags.failed()||tag.attached===undefined} press={()=>toggleTag(tag.tagId!,!tag.attached)}/>)}
+   {(failed()||!!cursor())&&<Action ctx={c} disabled={loading()} label={t(failed()?"reload":"moreAssignedTags")} press={()=>loadTags(failed()?undefined:cursor()??undefined)}/>}
    {tags.more()}
   </>)}/>
  </View>;

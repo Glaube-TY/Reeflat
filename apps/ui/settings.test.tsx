@@ -160,13 +160,46 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
   "appearance.preference":(input:unknown)=>{device.push(input);return "";},
   command:(packet:unknown)=>{
    const {operationId,input}=JSON.parse(String(packet));
-   if(initial==="usage"){
+   if(initial==="config-pages"||initial==="grant-pages"){
+    const ok=(result:unknown)=>JSON.stringify({ok:true,result});
+    const settings=initial==="config-pages";
+    if(operationId==="platform.plugins.list")return ok({items:input.kind==="plugin"?[{
+     key:settings?"paper":"files",name:{zh:settings?"纸张设置":"文件授权",en:"Folders"},context:"ctx",kind:"plugin",
+     installationId:"fixture",revision:1,version:"1.0.0",enabled:true,bundled:true,installed:true,registered:true,configurable:settings,views:[]
+    }]:[]});
+    if(operationId==="platform.plugins.configuration.read"){
+     device.push(input);
+     const start=input.after?Number(input.after.slice(5))+1:input.before?Number(input.before.slice(5))-input.limit:0;
+     const fields=Array.from({length:Math.min(input.limit,18-start)},(_,offset)=>{
+      const index=start+offset;
+      return {key:"field"+index,label:{zh:"选项"+index,en:"Item "+index},kind:"text",group:index<8?"书写":index<16?"阅读":"检索"};
+     });
+     const values=Object.assign({},...writes.map(entry=>(entry as {values:object}).values));
+     return ok({fields,snapshot:{revision:writes.length,requestId:null,values:Object.fromEntries(fields.map(field=>[field.key,values[field.key]??""]))},
+      hasPrevious:start>0,hasNext:start+fields.length<18});
+    }
+    if(operationId==="platform.plugins.configuration.write"){
+     writes.push(input);return ok({values:input.values,revision:writes.length,requestId:input.requestId});
+    }
+    if(operationId==="platform.storage.invoke"&&input.operationId==="files.grants.list"){
+     device.push(input.input);
+     const start=input.input.cursor==="after-five"?5:0;
+     return ok({items:Array.from({length:input.input.limit},(_,index)=>({id:"grant"+(start+index),directory:{path:"目录"+(start+index)},write:false})),
+      previousCursor:start?"before-six":null,nextCursor:start?null:"after-five"});
+    }
+   }
+   if(initial==="usage"||initial==="large-usage"){
     const ok=(result:unknown)=>JSON.stringify({ok:true,result});
     if(operationId==="platform.plugins.list")return ok({items:input.kind==="plugin"?[{key:"sample-plugin",name:{zh:"示例插件",en:"Sample"},version:"1.0.0",kind:"plugin",context:"ctx",installationId:"example",revision:1,registered:true,installed:true,enabled:true,bundled:false,views:[],hasCollections:true,calendarSource:true}]:[]});
     if(operationId==="platform.extensions.usage")return ok({collections:[{key:"items",operations:["list","search","aggregate","get","create","update","delete","restore"],fields:{properties:{title:{type:"string"},amount:{type:"integer",minimum:0}},required:["title","amount"]}}],indexes:[{collection:"items",field:"amount",direction:"asc"}],search:[{collection:"items",fields:["title"]}]});
     if(operationId.startsWith("sample-plugin/items-")){
      const action=operationId.slice("sample-plugin/items-".length);
      device.push({action,...input});
+     if(initial==="large-usage"&&action==="list"){
+      if(input.deleted)return JSON.stringify({ok:false,code:"forbidden"});
+      const first=Number(input.cursor??0),count=Math.min(input.limit,10000-first);
+      return ok({items:Array.from({length:count},(_,i)=>({...sample,entityId:String(i+first),title:"条目 "+(i+first)})),nextCursor:first+count<10000?String(first+count):null});
+     }
      if(action==="list")return ok({items:input.cursor||input.deleted!==!!sample.deletedAt?[]:[sample],nextCursor:input.cursor?null:"more"});
      if(action==="search")return ok({items:sample.title.includes(input.query)?[{entityId:sample.entityId,revision:sample.revision,field:"title",excerpt:sample.title}]:[]});
      if(action==="get")return ok(sample);
@@ -763,6 +796,23 @@ test("本地升级保留启用态，只有首装提出启用请求",()=>{
   expect(installationOptions({installed:false,activationAvailable})).toEqual({enable:activationAvailable});
  }
 });
+test("宿主集合万条首屏只读邻页，撤权清空可见行",async()=>{
+ const {app,device,writes}=await settingsApp(1280,"large-usage");
+ try{
+  await app.press("id:settings-tab-extensions");await app.waitFor("id:使用");await app.press("id:使用");
+  await app.waitFor("text:title · 条目 0   amount · 12");
+  await app.scroll("id:collection-window",300);
+  await app.waitUntil(()=>device.length>=2);
+  expect(device.length<=3).toBe(true);
+  expect(app.layout("text:title · 条目 9999   amount · 12")==null).toBe(true);
+  await app.scroll("id:collection-window",-600);
+  await app.waitFor("id:已删除");await app.press("id:已删除");
+  await app.waitFor("text:操作未完成，请核对扩展状态和输入。");
+  expect(app.layout("id:collection-window")==null).toBe(true);
+  expect(writes).toEqual([]);
+  console.log("EXTENSION_USE",JSON.stringify({population:10000,reads:device.length-1,revoked:true}));
+ }finally{app.dispose();}
+});
 test("宿主集合拒绝越界数值、非法枚举与缺失字段",()=>{
  const schema={properties:{qty:{type:"integer",minimum:0},kind:{type:"string",enum:["a","b"]},active:{type:"boolean"},price:{type:"number"}},required:["qty","kind","active"]};
  expect(formValues(schema,{qty:"0",kind:"a",active:false,price:"0.5"}).values).toEqual({qty:0,kind:"a",active:false,price:.5});
@@ -773,7 +823,7 @@ test("宿主集合分页排序搜索与增删改恢复，不重发未知操作",
  const press=async(label:string)=>{await app.waitFor("id:"+label);await app.press("id:"+label);};
  try{
   await press("settings-tab-extensions");await press("使用");
-  await press("加载更多");await press("统计");await app.waitFor("text:记录数 1 · amount 合计 12");
+  await app.waitUntil(()=>JSON.stringify(device).includes('"cursor":"more"'));await press("统计");await app.waitFor("text:记录数 1 · amount 合计 12");
   await app.press("text:默认顺序");await app.waitFor("text:amount ↑");await app.press("text:amount ↑");
   await press("新建记录");await press("保存记录");await app.waitFor("text:请核对字段值");
   await app.type("id:title","潮汐");await app.type("id:amount","42");await press("保存记录");await press("核对结果");
@@ -1103,5 +1153,43 @@ test("原生关于页可关闭本次提示，预览复制导出包含同一份�
   await app.press("id:diagnostics >> id:导出诊断文件");
   await app.waitUntil(()=>device.some(item=>(item as {content?:string})?.content===copied));
   expect(device.some(item=>(item as {kind?:string})?.kind==="diagnostics")).toBe(true);
+ }finally{app.dispose();}
+});
+
+test("扩展配置先保存当前分组，再按修订前后取页",async()=>{
+ const {app,device,writes}=await settingsApp(1280,"config-pages");
+ try{
+  await app.press("id:settings-tab-extensions");
+  await app.waitFor("id:配置");await app.press("id:配置");await app.waitFor("text:书写");
+  expect(app.layout("id:选项8")==null).toBe(true);
+  await app.type("id:选项0","留白");
+  await app.press("id:下一页");await app.waitFor("text:阅读");
+  expect(writes.length).toBe(1);
+  const change=writes[0] as {patch:boolean;revision:number;values:Record<string,string>};
+  expect(change.patch).toBe(true);expect(change.revision).toBe(0);
+  expect(Object.keys(change.values).length).toBe(8);expect(change.values.field0).toBe("留白");
+  await app.press("id:下一页");await app.waitFor("text:检索");
+  await app.press("id:上一页");await app.waitFor("text:阅读");
+  await app.press("id:上一页");await app.waitFor("text:书写");
+  expect(app.value("id:选项0")).toBe("留白");
+  const reads=(device as {key?:string;limit:number;revision?:number;after?:string;before?:string}[]).filter(request=>request.key==="paper");
+  expect(reads.map(request=>[request.limit,request.revision??null,request.after??request.before??null])).toEqual([[8,null,null],[8,1,"field7"],[8,1,"field15"],[8,1,"field16"],[8,1,"field8"]]);
+  expect(writes.length).toBe(1);
+ }finally{app.dispose();}
+});
+
+test("窄窗外部目录授权前后翻页只传签名游标",async()=>{
+ const {app,device,writes}=await settingsApp(600,"grant-pages");
+ try{
+  await app.press("id:settings-tab-extensions");
+  await app.waitFor("text:文件授权");await app.press("text:文件授权");
+  await app.waitFor("text:目录0");
+  expect(app.layout("text:目录5")==null).toBe(true);
+  await app.press("id:下一页");await app.waitFor("text:目录5");
+  expect(app.layout("text:目录0")==null).toBe(true);
+  await app.press("id:上一页");await app.waitFor("text:目录0");
+  const reads=(device as {limit?:number;cursor?:string}[]).filter(request=>request.limit===5);
+  expect(reads).toEqual([{limit:5},{limit:5,cursor:"after-five"},{limit:5,cursor:"before-six"}]);
+  expect(writes.length).toBe(0);
  }finally{app.dispose();}
 });

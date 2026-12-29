@@ -167,21 +167,65 @@ fn failed_activation_is_visible_and_can_be_isolated() -> Result<()> {
     )
 }
 #[test]
-fn live_limit_and_paged_tombstones() -> Result<()> {
+fn live_directory_and_paged_tombstones() -> Result<()> {
     reopen_after(
         |h| {
             for n in 0..128 {
                 submit(h, &sample(&format!("addon{n}")), SCRIPT, false)?;
             }
             let excess = sample("extra");
-            assert_eq!(
-                submit(h, &excess, SCRIPT, false).unwrap_err(),
-                Error("installation_limit")
-            );
-            assert_eq!(selected(h, "extra")?, None);
-            uninstall(h, "addon0");
+            let api = h.api();
+            let read = |query: Value| call(&api, "platform.plugins.list", query);
+            let old = read(json!({"limit":5}));
             submit(h, &excess, SCRIPT, false)?;
-            assert!(submit(h, &sample("addon0"), SCRIPT, false).is_err());
+            let cursor = old["nextCursor"].as_str().unwrap();
+            assert!(
+                api.invoke(
+                    &Context::default(),
+                    "platform.plugins.list",
+                    Some(&raw(&json!({"limit":5,"cursor":cursor}))?)
+                )
+                .error
+                .is_some()
+            );
+            let mut page = read(json!({}));
+            let mut ids = Vec::new();
+            loop {
+                let rows = array(&page, "items");
+                assert!(rows.len() <= 16);
+                ids.extend(rows.iter().map(|row| string(row, "key").to_string()));
+                if page["nextCursor"].is_null() {
+                    break;
+                }
+                page = read(json!({"cursor":page["nextCursor"]}));
+            }
+            assert_eq!(
+                ids,
+                h.registry
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(ids.len(), 129);
+            let surfaces = read(json!({"kind":"plugin","surfaces":true}));
+            assert!(array(&surfaces, "items").is_empty() && surfaces["nextCursor"].is_null());
+            let skip = read(json!({"limit":5,"around":"addon55"}));
+            assert_eq!(skip["items"][2]["key"], "addon55");
+            let previous = read(json!({"limit":5,"cursor":skip["previousCursor"]}));
+            assert_eq!(
+                read(json!({"limit":5,"cursor":previous["nextCursor"]}))["items"],
+                skip["items"]
+            );
+            assert_eq!(
+                read(json!({"query":"extra","locale":"zh"}))["items"][0]["key"],
+                "extra"
+            );
+            uninstall(h, "addon0");
+            assert_eq!(submit(h, &sample("addon0"), SCRIPT, false)?["revision"], 2);
+            assert_eq!(h.registry.lock().unwrap().len(), 129);
+            uninstall(h, "addon0");
             assert_eq!(selected(h, "addon0")?.unwrap()["installed"], false);
             for n in 1..128 {
                 uninstall(h, &format!("addon{n}"));
@@ -195,9 +239,9 @@ fn live_limit_and_paged_tombstones() -> Result<()> {
             assert_eq!(h.registry.lock().unwrap().len(), 1);
             assert!(h.binding("alive").is_ok());
             assert!(h.hub.lock().unwrap().issues.contains_key("broken"));
-            assert_eq!(submit(h, &sample("addon0"), SCRIPT, true)?["revision"], 2);
+            assert_eq!(submit(h, &sample("addon0"), SCRIPT, true)?["revision"], 4);
             println!(
-                "live=128 overflow=no-selection tombstones=129 malformed=isolated reinstall=ok"
+                "live=129 keyset=ok expired=rejected tombstones=129 malformed=isolated reinstall=ok"
             );
             Ok(())
         },

@@ -59,7 +59,7 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
  </View></Scroll></View>
  {tabs.map(({key:id,page:Component})=>{
   const visited=mounted.get(id)!;
-  return <View accessibilityElementsHidden={active()!==id} style={{flex:1,pointerEvents:active()===id?"auto":"none",display:active()===id?"flex":"none"}}>{visited()&&<Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(12),paddingVertical:16,gap:16}}><Component scope={scope}/></View></Scroll>}</View>;
+  return <View accessibilityElementsHidden={active()!==id} style={{flex:1,pointerEvents:active()===id?"auto":"none",display:active()===id?"flex":"none"}}>{visited()&&(id==="extensions"?<View style={{flex:1,paddingHorizontal:inset(12),paddingVertical:16}}><Component scope={scope}/></View>:<Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(12),paddingVertical:16,gap:16}}><Component scope={scope}/></View></Scroll>)}</View>;
  })}
  </View>;
 }

@@ -20,7 +20,7 @@ export function createStorage(call,allocate) {
   if(actual!=='shared'){
    if(!['device','external'].includes(actual))throw Error('invalid_argument');
    const part=await call('files.scoped.read',{path,scope:actual,encoding:'base64'});
-   value=part?{path,scope:actual,contentHash:part.contentHash,size:part.size,deleted:false}:null;
+   value=part?{path,scope:actual,readProof:part.readProof,contentHash:part.contentHash,size:part.size,deleted:false}:null;
   }
   known.set(scopeKey(path,options.scope),{value,scope:actual});return value;
  };
@@ -28,7 +28,7 @@ export function createStorage(call,allocate) {
  const loadData=async(path='data.json',options={})=>{
   const file=await lookup(path,options);if(!file||file.deleted)return null;
   const {scope}=known.get(scopeKey(path,options.scope)),format=options.format??'json',parts=[];let offset=0;
-  for(;;){const part=scope==='shared'?await call('files.read.chunk',{fileId:file.fileId,revision:file.revision,encoding:format==='base64'?'base64':'utf8',offset}):await call('files.scoped.read',{path,scope,expectedHash:file.contentHash,encoding:format==='base64'?'base64':'utf8',offset});if(!part)throw Error('external_change');parts.push(format==='base64'?part.contentBase64:part.text);if(part.nextOffset===null||part.nextOffset===undefined)break;if(part.nextOffset<=offset)throw Error('invalid_response');offset=part.nextOffset;}
+  for(;;){const part=scope==='shared'?await call('files.read.chunk',{fileId:file.fileId,revision:file.revision,encoding:format==='base64'?'base64':'utf8',offset}):await call('files.scoped.read',{path,scope,expectedHash:file.contentHash,readProof:file.readProof,encoding:format==='base64'?'base64':'utf8',offset});if(!part)throw Error('external_change');parts.push(format==='base64'?part.contentBase64:part.text);if(part.nextOffset===null||part.nextOffset===undefined)break;if(part.nextOffset<=offset)throw Error('invalid_response');offset=part.nextOffset;}
   const text=format==='base64'?joinBase64(parts):parts.join('');return format==='json'?JSON.parse(text.charCodeAt(0)===0xfeff?text.slice(1):text):text;
  };
  async function saveData(path,data,options={}){
@@ -37,8 +37,8 @@ export function createStorage(call,allocate) {
   if(typeof content!=='string'||!['json','text','base64'].includes(format))throw Error('invalid_argument');const base64=format==='base64';
   if(base64&&!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(content))throw Error('invalid_base64');
   const total=base64?content.length/4*3-(content.endsWith('==')?2:content.endsWith('=')?1:0):bytes(content);
-  if(total>1048576)throw Object.assign(Error('body_too_large'),{code:'body_too_large'});
   const previous=await remembered(path,options),scope=previous.scope,fileId=scope==='shared'?(options.fileId??previous.value?.fileId??await allocate()):undefined,requestId=options.requestId??await allocate();
+  if(scope==='shared'&&total>1048576)throw Object.assign(Error('body_too_large'),{code:'body_too_large'});
   const extension=path.split(/[\\/]/).pop().includes('.')?path.split('.').pop().toLowerCase():'';
   const input=scope==='shared'?{fileId,requestId,expectedRevision:options.expectedRevision??previous.value?.revision??0,path,fileExtension:extension}:{path,scope,requestId,expectedHash:options.expectedHash===undefined?previous.value?.contentHash??null:options.expectedHash,totalBytes:total};
   const prefix=scope==='shared'?'files.upload.':'files.scoped.';
@@ -49,8 +49,12 @@ export function createStorage(call,allocate) {
     let upload=await call(prefix+'begin',scope==='shared'?{...input,totalBytes:total}:input);
     if(upload?.status==='superseded'||upload?.status==='rejected')throw Object.assign(Error('conflict'),{code:'conflict'});
     if(!upload||upload.receivedBytes!==0)throw Object.assign(Error('unknown'),{code:'unknown'});
-    const chunks=base64?(content.match(/.{1,2048}/g)??[]):(content.match(/[\s\S]{1,1024}/gu)??[]);
-    for(const chunk of chunks)upload=await call(prefix+'append',{requestId,revision:upload.revision,offset:upload.receivedBytes,[base64?'contentBase64':'text']:chunk});
+    for(let at=0;at<content.length;){
+     let end=Math.min(content.length,at+(base64?8192:2048));
+     if(!base64&&end<content.length&&content.charCodeAt(end)>=0xdc00&&content.charCodeAt(end)<=0xdfff)end--;
+     upload=await call(prefix+'append',{requestId,revision:upload.revision,offset:upload.receivedBytes,[base64?'contentBase64':'text']:content.slice(at,end)});
+     at=end;
+    }
     result=await call(prefix+'commit',{requestId,revision:upload.revision});
    }
    if(result?.status==='superseded'||result?.status==='rejected')throw Object.assign(Error('conflict'),{code:'conflict'});
@@ -67,5 +71,5 @@ export function createStorage(call,allocate) {
   catch(error){if(error&&typeof error==='object'){if(error.code==='conflict')known.delete(scopeKey(path,options.scope));Object.assign(error,{requestId,scope});if(['unknown','plugin_outcome_unknown','view_unavailable','capability_unavailable'].includes(error.code))pending.set(scopeKey(path,options.scope),{requestId,scope});}throw error;}
  };
  const dataWriteOutcome=async(requestId,{scope='shared'}={})=>{const result=await call(scope==='shared'?'files.outcome':'files.scoped.outcome',{requestId});if(result?.status==='committed'||result?.status==='rejected'||result?.status==='superseded')for(const [key,value]of pending)if(value.requestId===requestId){pending.delete(key);known.delete(key);}return result;};
- return Object.freeze({lookupData:lookup,loadData,saveData,removeData,dataWriteOutcome,listFileGrants:()=>call('files.grants.list',{}),pendingScopedData:()=>call('files.scoped.pending',{}),forgetScopedData:requestId=>call('files.scoped.forget',{requestId}),cancelScopedData:requestId=>call('files.scoped.cancel',{requestId}),reconcileScopedData:async requestId=>{await call('files.scoped.reconcile',{requestId});return dataWriteOutcome(requestId,{scope:'device'});}});
+ return Object.freeze({lookupData:lookup,loadData,saveData,removeData,dataWriteOutcome,listFileGrants:(page={})=>call('files.grants.list',page),pendingScopedData:()=>call('files.scoped.pending',{}),forgetScopedData:requestId=>call('files.scoped.forget',{requestId}),cancelScopedData:requestId=>call('files.scoped.cancel',{requestId}),reconcileScopedData:async requestId=>{await call('files.scoped.reconcile',{requestId});return dataWriteOutcome(requestId,{scope:'device'});}});
 }

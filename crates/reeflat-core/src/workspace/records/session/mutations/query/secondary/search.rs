@@ -1,5 +1,6 @@
 use super::*;
 pub(super) const ANALYZER: i64 = 1;
+pub(super) const SUBSTRING: i64 = 2;
 const CHECKS: usize = 256;
 fn normalize(text: &str) -> String {
     text.chars()
@@ -38,6 +39,14 @@ fn phrase(text: &str) -> String {
         }
     }
     result
+}
+pub(super) fn substring(text: &str) -> String {
+    use std::fmt::Write;
+    let mut phrase = String::new();
+    for ch in text.chars() {
+        let _ = write!(phrase, " u{:x}", ch.to_ascii_lowercase() as u32);
+    }
+    phrase
 }
 pub(super) fn tokens(group: &str, text: &str) -> String {
     format!(
@@ -94,7 +103,7 @@ impl Session<'_> {
             snapshot,
             self,
             v,
-            ("search", ANALYZER, &index.declaration, &names),
+            ("search", index.analyzer, &index.declaration, &names),
         )?;
         let start = aggregate::position(self.root, &scope, v)?;
         let (db, _) = index.ready(self.root)?;

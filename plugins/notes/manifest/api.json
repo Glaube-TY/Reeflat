@@ -937,6 +937,7 @@
         "type": "object",
         "properties": {
           "parentId": {},
+          "around": {"type":"string"},
           "previewOffset": {
             "type": "integer"
           },
@@ -999,6 +1000,7 @@
           },
           "query": {"type":"string"},
           "fileId": {"type":"string"},
+          "around": {"type":"string"},
           "cursor": {
             "type": "string"
           },

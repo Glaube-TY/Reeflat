@@ -3,7 +3,7 @@ import {Button} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {translate} from "../i18n/messages.mts";
 import {localDay,fromLocalInput} from "./collections";
-import type {TaskRow,taskValues} from "./client";
+import type {TaskRow,TaskBatchRow,taskValues} from "./client";
 import {Action,Caption,Field,Choice,muted,popup,type TaskContext} from "./Controls";
 import {organizations} from "./Organization";
 
@@ -11,11 +11,11 @@ export type Selection={checked:Set<string>;rangeStart:string};
 export const resetSelection=():Selection=>({checked:new Set(),rangeStart:""});
 export function selectRange(old:Selection,items:Pick<TaskRow,"taskId"|"seriesId">[],id:string,range:boolean):Selection{
  const eligible=(key:string)=>items.findIndex(row=>row.taskId===key&&!row.seriesId);
- const start=eligible(old.rangeStart),end=eligible(id),checked=new Set([...old.checked].filter(key=>eligible(key)>=0));
+ const start=eligible(old.rangeStart),end=eligible(id),checked=new Set(old.checked);
  if(end<0)return {checked,rangeStart:start<0?"":old.rangeStart};
  if(range&&start>=0){
-  for(const row of items.slice(Math.min(start,end),Math.max(start,end)+1))if(!row.seriesId&&checked.size<8)checked.add(row.taskId);
- }else if(range||!checked.has(id)){if(checked.size<8)checked.add(id);}else checked.delete(id);
+  for(const row of items.slice(Math.min(start,end),Math.max(start,end)+1))if(!row.seriesId)checked.add(row.taskId);
+ }else if(range||!checked.has(id))checked.add(id);else checked.delete(id);
  return {checked,rangeStart:id};
 }
 type Patch=Partial<ReturnType<typeof taskValues>>;
@@ -27,7 +27,7 @@ export function deadlineDraft(scope:()=>string,apply:(values:Patch)=>Promise<boo
   try{return await apply({dueAt:fromLocalInput(value())});}catch{invalid.set(true);return false;}finally{busy.set(false);}
  }};
 }
-export function BatchTools(p:{ctx:TaskContext;rows:TaskRow[];trash:boolean;apply:(values:Patch,action?:string)=>Promise<boolean>;exit:()=>void}){
+export function BatchTools(p:{ctx:TaskContext;rows:TaskBatchRow[];trash:boolean;apply:(values:Patch,action?:string)=>Promise<boolean>;exit:()=>void}){
  const c=p.ctx,t=c.t,locked=()=>c.locked||!p.rows.length;
  function edit(close:()=>Promise<boolean>){
   const projects=organizations(c,"project"),tags=organizations(c,"tag"),scope=()=>p.rows.map(row=>row.taskId).join("/");
@@ -47,7 +47,7 @@ export function BatchTools(p:{ctx:TaskContext;rows:TaskRow[];trash:boolean;apply
   </>;
  }
  return <View class="flex-row flex-wrap items-center" accessibilityLabel={t("batchActions")} style={{paddingHorizontal:c.compact?8:16,paddingVertical:8,gap:6,backgroundColor:theme()["surface-muted"],borderTopWidth:1,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
-  <Text style={{color:muted()}}>{translate(c.locale==="zh","tasks.8Selected",[p.rows.length])}</Text>
+  <Text style={{color:muted()}}>{translate(c.locale==="zh","tasks.selectionCount",[p.rows.length])}</Text>
   {p.trash?<Action ctx={c} label={t("restore")} icon="reeflat-undo" disabled={locked()} press={()=>p.apply({},"restore")}/>:<>
    <Action ctx={c} label={t("complete")} icon="reeflat-check" disabled={locked()} press={()=>p.apply({statusKey:"completed"})}/>
    <Action ctx={c} label={t("today")} disabled={locked()} press={()=>p.apply({planDay:localDay(),someday:false,deferUntil:null})}/>

@@ -359,11 +359,15 @@ struct WriteTurns {
     serving: Mutex<usize>,
     advanced: std::sync::Condvar,
 }
+struct AggregateTable {
+    groups: Mutex<Connection>,
+    summary: Value,
+}
 struct AggregatePage {
     owner: String,
     reader: String,
     scope: String,
-    table: Arc<Value>,
+    table: Arc<AggregateTable>,
 }
 pub struct Root {
     file_cache: Arc<Mutex<file_cache::Pool>>,

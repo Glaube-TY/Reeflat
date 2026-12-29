@@ -1,5 +1,5 @@
 import {expect,open,test} from "nsh/test";
-import {dragSession,layoutJournal,menuGroups,permits,readPlugins,initialLayout,panelInitialLayout,duplicateLayout,placedLayout,type Plugin} from "./workbench";
+import {dragSession,layoutJournal,menuGroups,verifyBaseline,workbenchReceiver,type Workbench,permits,readPlugins,initialLayout,panelInitialLayout,duplicateLayout,placedLayout,type Plugin} from "./workbench";
 import {panelMinimum,normalizedMinimum,canvasMinimum,placePanel,solveCanvas,overlaps,canvasPoint,moveLayout,resizeDirections,resizeLayout,tilePanels} from "./layout";
 import {light,dark} from "./kestrel";
 import {badgeColors} from "./notification-feed";
@@ -145,9 +145,30 @@ test("组件选择器按游标读取插件，过滤不可用和非桌面组件�
   calls.push({name,input});
   return (calls.length===1?{items:[{...plugin,enabled:false}],nextCursor:"two"}:{items:[plugin]}) as T;
  });
- expect(calls).toEqual([{name:"platform.plugins.list",input:{kind:"plugin",limit:16}},{name:"platform.plugins.list",input:{kind:"plugin",limit:16,cursor:"two"}}]);
+ expect(calls).toEqual([{name:"platform.plugins.list",input:{kind:"plugin",limit:16,surfaces:true}},{name:"platform.plugins.list",input:{kind:"plugin",limit:16,surfaces:true,cursor:"two"}}]);
  expect(result.length).toBe(1);expect(result[0].views.length).toBe(1);
  expect(permits(result[0],result[0].views[0],[{moduleKey:"example",viewKey:"one",panelId:"a",workspaceId:"w"}])).toBe(false);
+});
+test("翻组保留焦点，跨组移动拒绝旧切点和同名异域目标",()=>{
+ const panel={workspaceId:"start",panelId:"p",moduleKey:"example",viewKey:"one"};
+ const board:Workbench={context:"same",state:"a",selectionState:"s",preferences:{id:null,revision:1,globalThemeKey:"k",panelHeadersVisible:true,workspaceSidebarVisible:true},
+  activeWorkspaceId:"start",panelWorkspace:"start",workspaces:[{id:"start",name:"A"}],panels:[panel],nextCursor:"ticket"};
+ const receiver=workbenchReceiver(board);
+ const second={...board,leftId:"start",workspaces:[{id:"next",name:"B"}],previousCursor:"prior"};
+ const ticket=receiver.begin();
+ expect(receiver.accept(second,ticket)).toBe(true);
+ receiver.accept({...board},ticket,true);
+ expect(receiver.current().workspaces[0].id).toBe("next");
+ const plugin:Plugin={key:"example",name:{zh:"工具",en:"Tool"},installed:true,bundled:true,enabled:true,trustedBuiltin:true,registered:true,
+  views:[{key:"one",hosts:["desktopCanvas"],title:{zh:"组件",en:"Panel"}}]};
+ const move={action:"movePanel",...panel,fromWorkspaceId:"start",workspaceId:"next"};
+ const allowed=(destination:Workbench)=>{
+  try{verifyBaseline(board,destination,"change",move,[plugin]);return true;}catch{return false;}
+ };
+ expect(allowed(second)).toBe(true);
+ expect(allowed({...second,state:"b"})).toBe(false);
+ expect(allowed({...second,context:"other"})).toBe(false);
+ expect(allowed({...second,panels:[]})).toBe(false);
 });
 test("并排面板独立挂载，十次打开设置不重读工作台或内容",async()=>{
  const calls:string[]=[];

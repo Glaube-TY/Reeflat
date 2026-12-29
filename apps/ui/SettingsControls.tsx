@@ -108,14 +108,14 @@ export function Field(p:{label:string;autoCorrect?:boolean;height?:number;search
  {p.search&&<View style={{position:"absolute",left:11,top:touch()?16:10}}><Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/></View>}
  {!!p.error&&<Label text={p.error!} small danger/>}</View>;
 }
-export function dialog(scope:SettingsScope,key:string,title:string,width:number,body:()=>Content,beforeClose?:()=>boolean|Promise<boolean>,icon?:()=>Content,origin?:ViewRef){
+export function dialog(scope:SettingsScope,key:string,title:string,width:number,body:()=>Content,beforeClose?:()=>boolean|Promise<boolean>,icon?:()=>Content,origin?:ViewRef,windowed=false){
  let close:ViewRef;
  const size=scope.seed.desktop&&!compact()?32:44;
- presentLayer({key,kind:"modal",placement:"center",titlebar:shellTitlebar(),beforeClose,initialFocus:()=>close?.focus(),returnFocus:()=>requestAnimationFrame(()=>origin?.focus()),content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.min(width,windowSize().width-48),maxHeight:Math.min(580,windowSize().height-120),padding:20,borderRadius:10,gap:16,backgroundColor:theme()["dialog-bg"]}}>
+ presentLayer({key,kind:"modal",placement:"center",titlebar:shellTitlebar(),beforeClose,initialFocus:()=>close?.focus(),returnFocus:()=>requestAnimationFrame(()=>origin?.focus()),content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.max(0,Math.min(width,windowSize().width-48)),height:windowed?Math.max(0,Math.min(580,windowSize().height-120)):undefined,maxHeight:Math.max(0,Math.min(580,windowSize().height-120)),padding:20,borderRadius:10,gap:16,backgroundColor:theme()["dialog-bg"]}}>
  <View class="flex-row items-center" style={{gap:12,borderBottomWidth:icon?1:0,borderColor:theme()["border-soft"],paddingBottom:icon?16:0}}>{icon?.()}<Text style={{flex:1,fontWeight:600,fontSize:16,color:theme().text}}>{title}</Text>
   <Button variant="icon" icon="reeflat-close" label={scope.locale()==="zh"?"关闭":"Close"} bind={node=>close=node} width={size} height={size} color={theme()["text-secondary"]} press={closeDialog}/>
  </View>
- <Scroll style={{flexShrink:1}}><View style={{width:Math.min(width,windowSize().width-48)-40,gap:12}}>{body()}</View></Scroll></View>});
+ {windowed?<View style={{flex:1,minHeight:0,gap:12}}>{body()}</View>:<Scroll style={{flexShrink:1}}><View style={{width:Math.max(0,Math.min(width,windowSize().width-48)-40),gap:12}}>{body()}</View></Scroll>}</View>});
 }
 export function draft(scope:SettingsScope,key:string,dirty:()=>boolean){
  scope.pending.set(key,dirty);

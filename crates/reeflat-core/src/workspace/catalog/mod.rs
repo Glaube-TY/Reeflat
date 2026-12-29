@@ -14,6 +14,7 @@ use std::sync::{
 use std::time::Instant;
 mod builtins;
 mod package;
+mod registry;
 pub use builtins::builtin_packages;
 pub use package::Package;
 use package::*;
@@ -190,7 +191,7 @@ pub struct Host {
     mutation: Mutex<()>,
     extension_control: Mutex<()>,
     market: lifecycle::Market,
-    registry: Mutex<BTreeMap<String, Value>>,
+    registry: Mutex<registry::Registry>,
     selections_pending: Mutex<lifecycle::PendingSelections>,
     archives: lifecycle::Archives,
     builtins: BTreeMap<String, Arc<Package>>,

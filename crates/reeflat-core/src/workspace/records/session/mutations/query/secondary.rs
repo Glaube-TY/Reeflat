@@ -1,5 +1,6 @@
 use super::*;
 mod search;
+mod window;
 use rusqlite::{params_from_iter, types::Value as Sql};
 
 struct Column {
@@ -41,6 +42,7 @@ struct Index<'a> {
     authority: &'a dyn Authority,
     analyzer: i64,
     snapshot: &'a Snapshot,
+    revision: i64,
     group: String,
     declaration: String,
     fields: Map<Column>,
@@ -114,8 +116,9 @@ impl Index<'_> {
                         head.live += 1
                     }
                     for col in self.fields.values() {
-                        let id = col.id.strip_prefix('@').unwrap_or(&col.id);
+                        let id = col.id.strip_prefix(['@', '!']).unwrap_or(&col.id);
                         let value = match record.cells.get(id) {
+                            _ if col.id == "$created" => json!(stamp(record.created)?),
                             Some(c) if self.typed => typed::decode(c)?,
                             Some(c) if c.value.kind == Kind::Text => {
                                 serde_json::from_str(&c.value.scalar)?
@@ -124,14 +127,21 @@ impl Index<'_> {
                         };
                         let mut number = None;
                         let mut text = None;
-                        if col.kind == "search" {
+                        if col.id.starts_with('!') {
+                            text = Some(col.group_key(&value, record.created)?);
+                        } else if col.kind == "search" {
                             if !record.deleted {
+                                let original = value.as_str().unwrap_or_default();
+                                let mut tokens = search::tokens(&self.group, original);
+                                if self.analyzer == search::SUBSTRING {
+                                    tokens.push_str(&search::substring(original));
+                                }
                                 documents.push((
                                     batch.len(),
                                     id,
                                     last.clone(),
                                     record.revision,
-                                    search::tokens(&self.group, value.as_str().unwrap_or_default()),
+                                    tokens,
                                 ));
                             }
                         } else if !value.is_null() {
@@ -271,7 +281,7 @@ impl Index<'_> {
             let writer = &stores.db[1];
             let stamp: Option<String> = writer.query_row(
                 "SELECT receipt FROM record_heads WHERE collection=? AND revision=?",
-                params![self.group, self.snapshot.revision],
+                params![self.group, self.revision],
                 |r| r.get(0),
             )?;
             let ids = writer
@@ -322,7 +332,7 @@ impl Index<'_> {
         let stores = read_lock(root);
         require(stores.g == *g, CHANGED)?;
         let writer = &stores.db[1];
-        if writer.execute("UPDATE record_heads SET receipt=?,published=revision WHERE collection=? AND revision=?",params![stamp,self.group,self.snapshot.revision])?==1{
+        if writer.execute("UPDATE record_heads SET receipt=?,published=revision WHERE collection=? AND revision=?",params![stamp,self.group,self.revision])?==1{
             writer.execute("DELETE FROM record_changes WHERE collection=?",[&self.group])?;
         }
         Ok((db, head))
@@ -498,6 +508,32 @@ impl Session<'_> {
                 },
             );
         }
+        if let Some(plan) = plan.filter(|_| !hints.is_empty()) {
+            for (name, spec) in plan["fields"].as_object().ok_or(ARG)? {
+                fields.entry(name.clone()).or_insert_with(|| Column {
+                    id: field(&self.module, key, name),
+                    kind: string(spec, "type").to_owned(),
+                });
+            }
+            fields.insert(
+                "createdAt".to_owned(),
+                Column {
+                    id: "$created".into(),
+                    kind: "timestamp".into(),
+                },
+            );
+            for hint in &hints {
+                let name = string(hint, "field");
+                let column = fields.get(name).ok_or(ARG)?;
+                fields.insert(
+                    format!("!{name}"),
+                    Column {
+                        id: format!("!{}", column.id),
+                        kind: column.kind.clone(),
+                    },
+                );
+            }
+        }
         if let Some(entry) = search {
             for column in entry["fields"].as_array().ok_or(ARG)? {
                 let name = column.as_str().ok_or(ARG)?;
@@ -514,7 +550,7 @@ impl Session<'_> {
         let declaration = hash(&(
             plan,
             search,
-            hints,
+            &hints,
             fields
                 .values()
                 .map(|c| (&c.id, &c.kind))
@@ -522,12 +558,15 @@ impl Session<'_> {
         ))?;
         Ok(Index {
             authority: self.authority,
-            analyzer: if search.is_some() {
+            analyzer: if search.is_some() && plan.is_some() && !hints.is_empty() {
+                search::SUBSTRING
+            } else if search.is_some() {
                 search::ANALYZER
             } else {
                 0
             },
             snapshot,
+            revision: snapshot.revision,
             group: collection(&self.module, key),
             declaration,
             fields,
@@ -541,16 +580,25 @@ impl Session<'_> {
         plan: Option<&Value>,
         anchor: Option<&Value>,
         exact: bool,
-    ) -> Result<(Vec<String>, i64)> {
+        backward: bool,
+    ) -> Result<(Vec<String>, i64, bool)> {
         let order = v["orderBy"].as_str().unwrap_or("createdAt");
-        self.secondary(snapshot, v, plan)?.page(
-            self.root,
-            v,
-            order,
-            anchor,
-            plan.map_or("entityId", |p| string(p, "idKey")),
-            exact,
-        )
+        let index = self.secondary(snapshot, v, plan)?;
+        let identity = plan.map_or("entityId", |p| string(p, "idKey"));
+        if v["window"] == true
+            || v["grouped"] == true
+            || v.get("related").is_some()
+            || v["anyFilters"].as_array().is_some_and(|a| !a.is_empty())
+            || v["filters"].as_array().is_some_and(|filters| {
+                filters
+                    .iter()
+                    .any(|f| f["field"] != order || f["op"] == "contains")
+            })
+        {
+            return self.ordered_window(&index, v, anchor, identity, exact, backward);
+        }
+        let (ids, count) = index.page(self.root, v, order, anchor, identity, exact)?;
+        Ok((ids, count, false))
     }
 }
 
@@ -566,15 +614,7 @@ impl Session<'_> {
             let Some(column) = index.fields.get(string(filter, "field")) else {
                 continue;
             };
-            let op = match string(filter, "op") {
-                "eq" => "=",
-                "lt" => "<",
-                "lte" => "<=",
-                "gt" => ">",
-                "gte" => ">=",
-                _ => continue,
-            };
-            let Some(key) = column.key(&filter["value"]) else {
+            let Some((_, _)) = column.range(filter) else {
                 continue;
             };
             let (name, hint) = if column.number() {
@@ -583,18 +623,23 @@ impl Session<'_> {
                 ("text_key", "record_text_order")
             };
             let (db, _) = index.ready(self.root)?;
-            return Ok((
-                db,
-                format!(
-                    "SELECT entity_id FROM record_index_rows INDEXED BY {hint} WHERE collection=? AND field_id=? AND deleted=? AND {name} IS NOT NULL AND {name}{op}?"
-                ),
-                vec![
-                    Sql::Text(index.group),
-                    Sql::Text(column.id.clone()),
-                    Sql::Integer((v["deleted"] == true).into()),
-                    key,
-                ],
-            ));
+            let mut sql = format!(
+                "SELECT entity_id FROM record_index_rows INDEXED BY {hint} WHERE collection=? AND field_id=? AND deleted=? AND {name} IS NOT NULL"
+            );
+            let mut args = vec![
+                Sql::Text(index.group),
+                Sql::Text(column.id.clone()),
+                Sql::Integer((v["deleted"] == true).into()),
+            ];
+            for bound in v["filters"].as_array().into_iter().flatten() {
+                if bound["field"] == filter["field"]
+                    && let Some((op, key)) = column.range(bound)
+                {
+                    sql.push_str(&format!(" AND {name}{op}?"));
+                    args.push(key);
+                }
+            }
+            return Ok((db, sql, args));
         }
         Err(ARG)
     }
