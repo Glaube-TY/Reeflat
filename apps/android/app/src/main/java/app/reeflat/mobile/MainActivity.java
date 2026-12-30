@@ -144,7 +144,7 @@ public final class MainActivity extends Activity {
                 reply.resolve(new JSONObject(notifications.alarmStatus()).put("granted",granted && "granted".equals(notifications.permission())).toString());
             } catch (Exception failure) { reply.reject("capability_unavailable"); }
         });
-        for (String channel : new String[]{"notification.settings","alarm.settings","application.link","account.wechat.open"}) {
+        for (String channel : new String[]{"notification.settings","alarm.settings","application.link","account.wechat.open","account.checkout.open"}) {
             view.handle(channel,(request,reply)->{
                 try {
                     if (!updateForeground()) throw new IOException();
@@ -156,7 +156,11 @@ public final class MainActivity extends Activity {
                         intent = new Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:"+getPackageName()));
                     } else {
                         JSONObject input = new JSONObject((String)request);
-                        String link = channel.equals("application.link") ? MobileAccess.link(input.getString("key")) : access.authorize(input.getString("uri"));
+                        String link = switch (channel) {
+                            case "application.link" -> MobileAccess.link(input.getString("key"));
+                            case "account.checkout.open" -> access.consume(input.getString("checkoutId"), android.os.SystemClock.elapsedRealtime());
+                            default -> access.authorize(input.getString("uri"));
+                        };
                         intent = new Intent(Intent.ACTION_VIEW,Uri.parse(link)).addCategory(Intent.CATEGORY_BROWSABLE);
                     }
                     startActivity(intent);
@@ -645,7 +649,9 @@ public final class MainActivity extends Activity {
                     runOnUiThread(() -> reply.reject("capability_unavailable"));
                     return;
                 }
+                long requestedAt = android.os.SystemClock.elapsedRealtime();
                 String response = exchange(root, packet);
+                String projected = response;
                 try {
                     String operation = new JSONObject(packet).optString("operationId");
                     if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 && (operation.startsWith("platform.account.") || operation.startsWith("platform.sync."))) {
@@ -655,12 +661,27 @@ public final class MainActivity extends Activity {
                     if (operation.startsWith("platform.account.")) {
                         JSONObject envelope = new JSONObject(response);
                         JSONObject result = envelope.optJSONObject("result");
+                        if (operation.equals("platform.account.checkout.start")) {
+                            access.checkout(null, null, 0);
+                            JSONObject action = result == null ? null : result.optJSONObject("action");
+                            if (action != null && envelope.optBoolean("ok")) {
+                                long duration = java.time.Instant.parse(action.getString("ticketExpiresAt")).toEpochMilli() - java.time.Instant.parse(result.getString("serverTime")).toEpochMilli();
+                                access.checkout(result.getString("checkoutId"), action.getString("launchUrl"), requestedAt + Math.min(duration, 120000));
+                                action.remove("launchUrl");
+                                projected = envelope.toString();
+                            }
+                        } else if (operation.endsWith(".logout") || operation.endsWith(".revoke") || operation.endsWith(".login") || "device_revoked".equals(envelope.optString("code"))) access.checkout(null, null, 0);
                         if (operation.endsWith(".wechat.start")) access.remember(envelope.optBoolean("ok") && result != null ? result.optString("uri") : null);
                         else if (operation.endsWith(".logout") || operation.endsWith(".browser.start") || operation.endsWith(".browser.poll") && (result == null || !result.optBoolean("pending"))) access.remember(null);
                     }
-                } catch (Exception invalid) { access.remember(null); }
+                } catch (Exception invalid) {
+                    access.remember(null);
+                    access.checkout(null, null, 0);
+                    if (packet.contains("platform.account.checkout.start")) projected = null;
+                }
+                String delivery = projected;
                 runOnUiThread(() -> {
-                    if (isDestroyed() || current != lease || response == null) reply.reject("capability_unavailable");
+                    if (isDestroyed() || current != lease || delivery == null) reply.reject("capability_unavailable");
                     else {
                         if(packet.contains("launcher/launch")&&updateForeground()&&hasWindowFocus())try{
                             JSONObject frame=new JSONObject(packet);
@@ -671,7 +692,7 @@ public final class MainActivity extends Activity {
                                 if("client-required".equals(link.getString("state")))launcher.receipt(current,input.getString("surfaceId"),link.getString("uri"),android.os.SystemClock.uptimeMillis());
                             }
                         }catch(Exception invalid){launcher.reset();}
-                        reply.resolve(response);
+                        reply.resolve(delivery);
                     }
                 });
             };

@@ -49,6 +49,16 @@ fn link(raw: &str) -> Result<url::Url> {
 }
 
 impl Host {
+    pub(super) fn checkout_allowed(&self, ctx: &Context, start: bool) -> bool {
+        !ctx.external_agent
+            && ctx.session().is_none()
+            && (ctx.transport.is_empty() && self.options.backend != "docker"
+                || self.options.backend == "docker"
+                    && ctx.transport == "http"
+                    && ctx.browser_session
+                    && ctx.view_client.is_some()
+                    && (!start || ctx.secure_browser))
+    }
     fn client_links(&self, ctx: &Context) -> bool {
         ctx.view_client.is_some()
             || matches!(

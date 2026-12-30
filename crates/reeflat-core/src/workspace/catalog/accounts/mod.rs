@@ -2,6 +2,7 @@ use super::*;
 use crate::account::{Binding as AccountBinding, KeyHistory, timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use reeflat_contract::account::{KeySet, SYNC_CAPABILITY};
+mod checkout;
 mod device_name;
 mod directory;
 pub(super) use directory::hub_timing;
@@ -261,6 +262,7 @@ impl Accounts {
                 "identity.unlink" => "identityId",
                 "profile.update" => "displayName expectedDisplayName",
                 "entitlement.redeem" => "accountId code",
+                "checkout.start" => "entitlementKey channelId offerRevision",
                 "proof" | "proof.status" => "requestId",
                 _ => "",
             };
@@ -271,7 +273,11 @@ impl Accounts {
             if !shape(
                 &input,
                 &format!("context {keys}"),
-                if op == "installation.name" {
+                if op == "checkout.start" {
+                    "requestId"
+                } else if matches!(op, "checkout.confirm" | "checkout.status") {
+                    "checkoutId requestId"
+                } else if op == "installation.name" {
                     "installationId expectedRevision displayName"
                 } else if op == "installation.release" {
                     "confirmHub"
@@ -290,6 +296,9 @@ impl Accounts {
                 return Err(invalid());
             }
             let docker = h.options.backend == "docker";
+            if op.starts_with("checkout.") && !h.checkout_allowed(ctx, op == "checkout.start") {
+                return Err(fault(DENIED));
+            }
             if docker
                 && matches!(
                     op,
@@ -454,6 +463,7 @@ impl Flow<'_, '_> {
             ""
         };
         let header = path.starts_with("hub/")
+            || path.starts_with("checkout/")
             || matches!(
                 path,
                 "devices/restore"
@@ -574,6 +584,26 @@ impl Flow<'_, '_> {
             return Err(failed);
         }
         let response = wire::decode_value(&bytes).ok().filter(Value::is_object);
+        if path.starts_with("checkout/") && code != 200 {
+            let cause = response.ok_or(failed.clone())?;
+            validate(shape(&cause, "error", ""))?;
+            let error = string(&cause, "error");
+            return match (code, error) {
+                (401, "authentication_required") => Err(AUTH),
+                (401, "device_revoked") => {
+                    self.clear_checkout()?;
+                    Err(Failure::Account("device_revoked"))
+                }
+                (400, "invalid_argument")
+                | (404, "checkout_not_found")
+                | (409, "request_conflict" | "membership_permanent" | "offer_changed")
+                | (410, "ticket_unavailable")
+                | (503, "checkout_unavailable" | "account_service_unavailable") => {
+                    Err(api_error(error, code))
+                }
+                _ => Err(failed),
+            };
+        }
         if !(200..300).contains(&code) {
             let v = response.unwrap_or(Value::Null);
             let error = string(&v, "error");
@@ -618,6 +648,7 @@ impl Flow<'_, '_> {
                 return Err(api_error(error, code));
             }
             if code == 401 && error == "device_revoked" {
+                self.clear_checkout()?;
                 return Err(Failure::Account("device_revoked"));
             }
             if code == 401 {

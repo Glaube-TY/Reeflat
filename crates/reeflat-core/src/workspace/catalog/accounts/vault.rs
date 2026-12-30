@@ -3,6 +3,7 @@ use ed25519_dalek::SigningKey;
 
 const INSTALLATION_SCOPE: &str = "reeflat-account-installation";
 pub(super) const SESSION: &str = "account-session";
+pub(super) const CHECKOUT: &str = "account-checkout";
 pub(super) const PROOF: &str = "account-proof";
 pub(super) const KEYS: &str = "account-entitlement-keys";
 pub(super) struct Vault {
@@ -131,6 +132,7 @@ impl Vault {
         let scope = match kind {
             "sync-secret" => format!("{}:sync", self.scope),
             SESSION => self.scope.clone(),
+            CHECKOUT => format!("{}:checkout", self.scope),
             PROOF => format!("{}:proof:{request}", self.scope),
             _ => format!("{}:keys", self.scope),
         };
@@ -206,6 +208,7 @@ impl Vault {
             &json!({"format":1,"revision":serial,"origin":&*ORIGIN,"protector":s.secrets.kind(),"sealed":B64.encode(sealed)}),
         )?;
         let session_scope = format!("{SESSION}:{}", s.g.device_id);
+        let checkout_scope = format!("{CHECKOUT}:{}", s.g.device_id);
         let tx = s.db[0].transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = |name: &str, k: &str| -> Result<String> {
             let raw: Option<String> = tx
@@ -218,6 +221,14 @@ impl Vault {
             Ok(raw.map(digest).unwrap_or_default())
         };
         require(current(&bucket, key)? == prior.revision, CONFLICT)?;
+        if kind == SESSION
+            && (value.is_null() || prior.value["account"]["accountId"] != value["account"]["id"])
+        {
+            tx.execute(
+                "DELETE FROM app_settings WHERE scope=? AND setting_key=?",
+                params![checkout_scope, origin],
+            )?;
+        }
         if let Some(expected) = session {
             require(current(&session_scope, origin)? == expected, CONFLICT)?
         }

@@ -6,6 +6,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 const DEVICE: &str = "01812345-0000-7000-8000-000000000001";
 const SPACE: &str = "01812345-0000-7000-8000-000000000002";
 const KEY: &str = "edge@+._:-1";
+include!("checkout_tests.rs");
 #[test]
 fn consumer_directory_and_purchase_history_are_strict() {
     for invalid in [
@@ -173,6 +174,21 @@ impl AccountTransport for Service {
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected {}", r.path));
         assert_eq!(r.path, path);
+        if path.contains("/checkout/") {
+            assert!(r.installation.is_some() && !r.access.is_empty());
+            if path.ends_with("/start") {
+                let input = wire::decode_value(r.body.unwrap()).unwrap();
+                assert!(shape(
+                    &input,
+                    "requestId channelId offerRevision entitlementKey",
+                    ""
+                ));
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push(string(&input, "requestId").to_owned());
+            }
+        }
         if reply["selection"]["generation"] == "requested-generation" {
             let claim = wire::decode_value(r.body.unwrap()).unwrap();
             assert_eq!(claim["previous"], "");
@@ -1169,7 +1185,7 @@ fn broker_account_lifecycle() -> Result<()> {
         .map(|d| (d.operation_id.clone(), d))
         .collect::<BTreeMap<_, _>>();
     println!("DESCRIPTORS {}", json!(descriptors));
-    assert_eq!(descriptors.len(), 28);
+    assert_eq!(descriptors.len(), 32);
     let mut visited = BTreeSet::new();
     let mut run = |name: &'static str, input| {
         visited.insert(name);
@@ -1324,6 +1340,17 @@ fn broker_account_lifecycle() -> Result<()> {
     );
     s.ok("account/grants",json!({"accountId":SPACE,"grants":[],"redemptions":[],"effectiveAccess":{"selfHostedSync":{"state":"permanent","endsAt":null},"officialCloudHub":{"state":"none","endsAt":null,"purchasable":false}}}));
     run("grants.read", json!({}));
+    s.ok("checkout/offer", checkout_offer());
+    run("checkout.offer", json!({}));
+    s.ok("checkout/start", payment_status());
+    run("checkout.start", purchase_input());
+    s.ok(
+        &format!("checkout/status?checkoutId={DEVICE}"),
+        payment_status(),
+    );
+    run("checkout.status", json!({"checkoutId":DEVICE}));
+    s.ok("checkout/confirm", payment_status());
+    run("checkout.confirm", json!({"checkoutId":DEVICE}));
     s.ok("account/identities/unlink", json!({"unlinked":true}));
     run("identity.unlink", json!({"identityId":DEVICE}));
     s.ok("account/installations/release", json!({"released":true}));
@@ -1385,7 +1412,7 @@ fn broker_account_lifecycle() -> Result<()> {
     s.ok("revoke", json!({"revoked":true}));
     run("revoke", json!({}));
     assert!(!lease.current() && h.sync_access().is_err());
-    assert_eq!(visited.len(), 28);
+    assert_eq!(visited.len(), 32);
     assert!(s.replies.lock().unwrap().is_empty());
     h.close();
     Ok(())
@@ -2364,7 +2391,17 @@ fn directory_and_transport_boundaries() -> Result<()> {
             .into_iter()
             .filter(|v| v.operation_id.starts_with("platform.account."))
             .count();
-        assert_eq!(count, 28);
+        assert_eq!(count, 32);
+        let mut browser = Context::default();
+        browser.transport = "http".into();
+        browser.browser_session = true;
+        browser.view_client = Some("view".into());
+        assert!(!h.checkout_allowed(&browser, true));
+        assert_eq!(h.checkout_allowed(&browser, false), backend == "docker");
+        browser.secure_browser = true;
+        assert_eq!(h.checkout_allowed(&browser, true), backend == "docker");
+        browser.external_agent = true;
+        assert!(!h.checkout_allowed(&browser, false));
         assert_eq!(call(&h, "status", json!({}))["supported"], true);
         let mut ctx = Context::default();
         ctx.transport = "http".into();

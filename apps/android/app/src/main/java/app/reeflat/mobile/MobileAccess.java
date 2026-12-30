@@ -10,6 +10,22 @@ import java.util.function.BooleanSupplier;
 final class MobileAccess {
     private final LinkedHashSet<String> claimed = new LinkedHashSet<>();
     private volatile String scan;
+    private String order;
+    private String payment;
+    private long deadline;
+
+    synchronized void checkout(String id, String issued, long until) {
+        payment = issued != null && issued.matches("https://api[.]reeflat[.]cn/api/reeflat/checkout/launch#[A-Za-z0-9_-]{43}") ? issued : null;
+        order = id;
+        deadline = until;
+    }
+
+    synchronized String consume(String id, long now) {
+        String link = payment;
+        payment = null;
+        if (link == null || !id.equals(order) || now >= deadline) throw new IllegalArgumentException();
+        return link;
+    }
 
     synchronized boolean claim(String id) {
         if (!id.matches("[0-9a-f]{64}") || !claimed.add(id)) return false;

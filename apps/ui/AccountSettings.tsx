@@ -6,6 +6,7 @@ import {invoke,syncNotice} from "./workbench";
 import {eligible,watchSettings,type AccountState} from "./account-state";
 import {Synchronization,type Connection,type Hosting} from "./SyncSettings";
 import server from "./icons/reeflat-server.svg";
+import {Checkout} from "./CheckoutPanel";
 
 type Route="root"|"account-detail"|"sign-in"|"sync-settings"|"sync-service"|"devices"|"device";
 type HubSeat={currentHub:boolean;online:boolean};
@@ -378,9 +379,13 @@ export function Account(props:Page){
    <Row first stack={editName()} avatar={!editName()} bold title={editName()?t("workbench.displayName"):accountLabel()}>
     {editName()?<><Field label={t("workbench.displayName")} value={name()} set={name.set} bind={bind("name")} error={problem("name")}/><Button height={44} label={zh()?"保存":"Save"} disabled={busy()||name()===saved()} press={()=>perform(saveName)}/><Button height={44} label={t("workbench.cancel")} press={()=>{name.set(saved());editName.set(false);}}/></>:<Button icon="reeflat-rename" label={t("workbench.editDisplayName")} press={()=>editName.set(true)}/>}
    </Row>
-   <Row title={say("账号编号","Account number")}>
+   <Row>
+    <View class="flex-row items-center" style={{flex:1,gap:8,justifyContent:"space-between"}}>
+    <Label medium text={say("账号编号","Account number")}/>
+    <View class="flex-row items-center" style={{gap:6}}>
     <Label numeric text={readableNumber(accountNo())||unavailable()}/>
     {!!readableNumber(accountNo())&&<Button height={44} variant="text" label={say("复制","Copy")} press={()=>copyText(scope.locale(),accountNo())}/>}
+    </View></View>
    </Row>
   </Group>;
  const security=()=> <Group title={t("account.security")}>
@@ -474,7 +479,10 @@ export function Account(props:Page){
  const deviceList=()=> <>
   <Group title={deviceCount()}>
    {devices()?.installations.map((item,index)=><Entry first={index===0} id={"device-row-"+index} title={item.displayName} icon={platformIcon(item.platform)} subtitle={deviceInfo(item)+" · "+recent(item.lastActiveAt)} press={node=>showDevice(item,node)}/>)}
-   {!devices()&&<Row first title={account()?.suggestedName||devicesTitle()} detail={localDevice()}/>}
+   {!devices()&&<Row first>
+    {browser()?<Image src={server} style={{width:22,height:22,tintColor:theme().text}}/>:<Icon name={scope.seed.mobile?"reeflat-phone":"reeflat-device"} size={22} color={theme().text}/>}
+    <View style={{flex:1,gap:2}}><Label medium text={account()?.suggestedName||devicesTitle()}/><Label small text={localDevice()}/></View>
+   </Row>}
   </Group>
   {!!orphaned().length&&<Group title={say("此空间的其他访问权限","Other access to this space")}>{orphaned().map(item=>bindingRow(item))}</Group>}
   {browser()&&<Label small text={guidance()}/>}
@@ -525,8 +533,7 @@ export function Account(props:Page){
  </>;
  const service=()=> <>
   <Group title={serviceName()}>
-   <Row first title={coverage()}><Button height={44} label={say("刷新状态","Refresh status")} disabled={busy()} press={()=>perform(async()=>{await call("refresh");await refresh();})}/></Row>
-   <Row title={say("使用自备中枢、对象存储或 WebDAV。不含官方云同步空间。","Use your own hub, object storage or WebDAV. Cloud storage is not included.")}/>
+   <Checkout scope={scope} owner={owner()} fallback={coverage()} permanent={history()?.effectiveAccess.selfHostedSync.state==="permanent"||account()?.account?.membershipState==="permanent"} call={call} refresh={async()=>{await call("refresh");await refresh();}}/>
   </Group>
   {account()?.redemptionAvailable&&<Group title={say("兑换码","Redemption code")}>
    <Row first stack><Field height={44} autoCorrect={false} secret limit={64} label={t("sync.redemptionCode")} value={redemption()} set={redemption.set}/><Button height={44} label={redeemWait()?redeemWait()+" s":t("sync.redeemCode")} disabled={busy()||!redemption().trim()||!!redeemWait()} press={()=>perform(redeem)}/></Row>

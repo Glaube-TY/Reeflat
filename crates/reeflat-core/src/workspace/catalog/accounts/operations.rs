@@ -445,6 +445,9 @@ impl Flow<'_, '_> {
                 }
                 Ok(answer)
             }
+            "checkout.offer" | "checkout.start" | "checkout.status" | "checkout.confirm" => {
+                self.checkout(op, input)
+            }
             "grants.read" => grants(
                 &self.request("account/grants", None, true)?,
                 string(&self.stored.value["account"], "accountId"),

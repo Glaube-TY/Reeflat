@@ -69,6 +69,11 @@ impl Failure {
                         | "device_upgrade_required"
                         | "invalid_argument"
                         | "membership_permanent"
+                        | "checkout_not_found"
+                        | "checkout_unavailable"
+                        | "request_conflict"
+                        | "offer_changed"
+                        | "ticket_unavailable"
                         | "membership_expiry_out_of_range"
                         | "redemption_code_unavailable"
                         | "redemption_rate_limited"
@@ -132,6 +137,12 @@ impl Failure {
                         | "device_restore_denied"
                         | "device_restore_busy"
                         | "device_restore_unavailable"
+                        | "membership_permanent"
+                        | "checkout_not_found"
+                        | "checkout_unavailable"
+                        | "request_conflict"
+                        | "offer_changed"
+                        | "ticket_unavailable"
                         | "hub_selection_changed"
                         | "entitlement_required"
                         | "authentication_required"
@@ -227,6 +238,12 @@ fn priority(code: &'static str, start: u8, codes: &[&str]) -> (u8, &'static str)
 fn sync_failures_keep_public_codes() {
     for code in [
         "hub_selection_changed",
+        "membership_permanent",
+        "checkout_not_found",
+        "checkout_unavailable",
+        "request_conflict",
+        "offer_changed",
+        "ticket_unavailable",
         "entitlement_required",
         "authentication_required",
         "device_limit_reached",
@@ -365,6 +382,7 @@ pub struct Context {
     pub agent_provider: Option<String>,
     pub view_client: Option<String>,
     pub browser_session: bool,
+    pub secure_browser: bool,
     pub extension_admin: Option<Current>,
     pub browser_desktop: bool,
     pub transport: String,

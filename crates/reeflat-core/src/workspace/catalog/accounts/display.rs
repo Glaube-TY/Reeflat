@@ -1,4 +1,6 @@
 use super::*;
+#[path = "checkout_display.rs"]
+pub(super) mod payment;
 pub(super) fn valid_name(v: &str) -> bool {
     !v.trim().is_empty() && v.chars().count() <= 128 && !v.chars().any(|c| c < ' ' || c == '\x7f')
 }

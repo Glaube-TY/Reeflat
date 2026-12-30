@@ -864,6 +864,8 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     }
     ctx.transport = transport.into();
     ctx.browser_session = browser && matches!(path, "/api/broker" | "/api/events");
+    ctx.secure_browser =
+        ctx.browser_session && cfg.origin.starts_with("https://") && field("origin") == cfg.origin;
     let mut active = None;
     if !client_key.is_empty() {
         if !browser || path != "/api/broker" {

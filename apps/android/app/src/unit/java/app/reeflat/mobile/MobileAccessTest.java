@@ -7,6 +7,23 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class MobileAccessTest {
+    @Test public void checkoutIsSingleUseAndFirstPartyOnly() {
+        MobileAccess access = new MobileAccess();
+        String page = "https://api.reeflat.cn/api/reeflat/checkout/launch";
+        String ticket = "a".repeat(43);
+        for (String uri : new String[]{page + "?ticket=" + ticket, page.replace("https:", "http:") + "#" + ticket,
+            page.replace(".cn", ".cn.example.org") + "#" + ticket, page + "#" + ticket + "b", "alipays://pay"}) {
+            access.checkout("order", uri, 10);
+            assertThrows(IllegalArgumentException.class, () -> access.consume("order", 9));
+        }
+        access.checkout("order", page + "#" + ticket, 10);
+        assertThrows(IllegalArgumentException.class, () -> access.consume("other", 9));
+        access.checkout("order", page + "#" + ticket, 10);
+        assertThrows(IllegalArgumentException.class, () -> access.consume("order", 10));
+        access.checkout("order", page + "#" + ticket, 10);
+        assertEquals(page + "#" + ticket, access.consume("order", 9));
+        assertThrows(IllegalArgumentException.class, () -> access.consume("order", 9));
+    }
     @Test public void bindsExactScanAndLimitsLinks() {
         MobileAccess access = new MobileAccess();
         String uri = "https://open.weixin.qq.com/connect/qrconnect?state=fixture";
