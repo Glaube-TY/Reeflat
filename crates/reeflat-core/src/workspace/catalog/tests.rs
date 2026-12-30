@@ -1007,7 +1007,7 @@ fn independent_services_and_revocation() -> Result<()> {
         call(
             &api,
             "platform.plugins.compatibility",
-            json!({"minAppVersion":"0.0.4"})
+            json!({"minAppVersion":"0.1.1"})
         )["issue"],
         "app_version_too_low"
     );

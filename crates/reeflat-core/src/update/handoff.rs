@@ -139,14 +139,14 @@ fn first_boot_is_version_bound_and_private() {
         "safe_mode_automatic",
         "safe_mode_manual",
     ] {
-        begin(&dir, "0.0.3", "0.0.4", "stable", now).unwrap();
+        begin(&dir, "0.1.0", "0.1.1", "stable", now).unwrap();
         let actual = match outcome {
-            "incomplete" => "0.0.3",
-            "external_change" => "0.1.0",
-            _ => "0.0.4",
+            "incomplete" => "0.1.0",
+            "external_change" => "0.2.0",
+            _ => "0.1.1",
         };
         let mut boot = Boot::read(&dir, actual, now, "development");
-        if actual == "0.0.4" {
+        if actual == "0.1.1" {
             assert_eq!(boot.target().as_deref(), Some(actual));
             assert!(path.exists());
             boot.finish(&dir, actual, "", now, "development");
@@ -160,20 +160,20 @@ fn first_boot_is_version_bound_and_private() {
             assert_eq!(boot.notice.unwrap()["outcome"], outcome)
         }
     }
-    begin(&dir, "0.0.3", "0.0.4", "stable", 1).unwrap();
+    begin(&dir, "0.1.0", "0.1.1", "stable", 1).unwrap();
     assert!(
-        Boot::read(&dir, "0.0.4", now, "development")
+        Boot::read(&dir, "0.1.1", now, "development")
             .target()
             .is_none()
     );
     assert!(!path.exists());
-    begin(&dir, "0.0.3", "0.0.4", "stable", now).unwrap();
+    begin(&dir, "0.1.0", "0.1.1", "stable", now).unwrap();
     let mut row: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     row["path"] = json!("PRIVATE_CANARY");
     for bytes in [row.to_string(), "{".to_string(), "x".repeat(1025)] {
         fs::write(&path, bytes).unwrap();
         assert!(
-            Boot::read(&dir, "0.0.4", now, "development")
+            Boot::read(&dir, "0.1.1", now, "development")
                 .target()
                 .is_none()
         );

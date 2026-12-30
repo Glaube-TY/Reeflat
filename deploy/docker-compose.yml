@@ -1,7 +1,7 @@
 name: reeflat
 x-server: &server
-  image: ${REEFLAT_IMAGE:-ghcr.io/glaube-ty/reeflat:0.0.3}
-  # image: crpi-ozctlaryf67o3f3g.cn-chengdu.personal.cr.aliyuncs.com/reeflat/reeflat:0.0.3
+  image: ${REEFLAT_IMAGE:-ghcr.io/glaube-ty/reeflat:0.1.0}
+  # image: crpi-ozctlaryf67o3f3g.cn-chengdu.personal.cr.aliyuncs.com/reeflat/reeflat:0.1.0
   platform: linux/amd64
   environment:
     REEFLAT_ORIGIN: ${REEFLAT_ORIGIN:-http://localhost:8787}

@@ -55,7 +55,7 @@ impl VerifiedSetup {
     }
 }
 
-pub const ANDROID_VERSION_CODE: u64 = 3;
+pub const ANDROID_VERSION_CODE: u64 = 4;
 
 pub fn record_installation(directory: &Path, code: u64) -> Result<(), Fault> {
     trust::advance(directory, APP_VERSION, code, None)
