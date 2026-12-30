@@ -16,6 +16,7 @@ function Witness(){
  cleanup(host.on("insert",value=>{if(!editor.insert(String(value)))throw Error("insert");}));
  cleanup(host.on("focus",value=>editor.navigate(Number(value))));
  cleanup(host.on("external",value=>source.set(String(value))));
+ cleanup(host.on("exact",value=>saved.set(source()===value&&editor.position()[0]===value?"exact":"different")));
  cleanup(host.on("snapshot",()=>saved.set(source().length+"|"+source().slice(-16))));
  cleanup(host.on("selection",()=>saved.set([bindings,...editor.position().slice(1)].join("|"))));
  return <View class="flex-1">{(["source","live","preview","split"] as const).map(value=><View role="button" testID={"set-"+value} onPress={()=>{merge.set(false);mode.set(value);}}><Text>{value}</Text></View>)}

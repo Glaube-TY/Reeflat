@@ -6,7 +6,7 @@ import {parseNotePrefix,type Note} from "./markdown";
 import type {OpenNote} from "./client";
 
 const pageBytes=64*1024;
-const residentBytes=2*1024*1024;
+const residentBytes=8*1024*1024;
 export type Frame=FileMetadata&{offset:number;contentBase64:string;nextOffset:number|null;readTicket?:string};
 type ReadFrame=(offset:number,revision?:number,ticket?:string)=>Promise<Frame>;
 type Mark={byte:number;unit:number};

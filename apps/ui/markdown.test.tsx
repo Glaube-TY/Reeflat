@@ -98,7 +98,7 @@ test("聚焦后外部换版，继续键入不能以未显示的父版提交",asy
  }
 });
 
-test("实时段落软换行按实际排版增高，删回单行后收拢",async()=>{
+test("实时段落软换行与删除复用同一视口",async()=>{
  const app=await open("./MarkdownWitness.tsx",{width:316,height:720,platform:"windows",host:{handlers:{}}});
  function height(){
   const pending=app.layoutTree();
@@ -115,7 +115,8 @@ test("实时段落软换行按实际排版增高，删回单行后收拢",async(
   const single=height();
   await app.type("id:markdown-input","长链接测试".repeat(30));
   await app.wait(64);
-  if(!single||height()<single+44)throw Error("height "+single+" -> "+height());
+  expect(single>0&&height()===single).toBe(true);
+  await app.host.send("snapshot","");expect(app.texts().some(value=>value.startsWith("151|"))).toBe(true);
   await app.keyboard.press("mod+a");await app.keyboard.press("backspace");
   await app.wait(64);expect(height()).toBe(single);
  }finally{app.dispose();}
@@ -139,7 +140,7 @@ test("增量目录在重复段落、围栏和跨页语法变化后与完整扫�
  expect(codePoints(text)).toBe(Array.from(text).length);
 });
 
-test("同文档 A 与 B 分段编辑，跨分栏撤销与重做绝不串段",async()=>{
+test("同文档 A 与 B 跨段编辑，跨分栏撤销与重做绝不串段",async()=>{
  const app=await open("./MarkdownWitness.tsx",{width:960,height:720,platform:"windows",host:{handlers:{}}});
  async function snapshot(value:string){
   await app.host.send("snapshot","");
@@ -175,7 +176,7 @@ test("直接调用共享编辑器遇外部换版保留两份，不提交错版",
  }finally{app.dispose();}
 });
 
-test("长文边界、密集标题、单巨段和长围栏在原生列表保留尾段并可编辑",async()=>{
+test("长文边界、密集标题、单巨段和长围栏在单一输入面保留尾段并可编辑",async()=>{
  const app=await open("./MarkdownWitness.tsx",{width:960,height:720,platform:"windows",host:{handlers:{}}});
  try{
   for(const length of [65535,65536,65537,100000,500000]){
@@ -267,9 +268,8 @@ test("巨段窗口增删与页首插入保留全部字符与唯一身份",()=>{
  for(const delta of ["x",""]){
   const before="甲".repeat(13000),after=before.slice(0,4095)+delta+before.slice(delta?4095:4096);
   const rows=new BlockDirectory(after,new BlockDirectory(before),difference(before,after,4095));
-  const end=after.length-(before.length-4096),tail=rows.outside(0,end,true);
-  const restored=after.slice(0,end)+Array.from({length:tail.length},(_,i)=>tail.at(i).source).join("");
-  expect(restored===after).toBe(true);
+  expect(rows.length).toBe(1);
+  expect(rows.at(0).source===after).toBe(true);
  }
  const old=new BlockDirectory("A\n\nB"),next=new BlockDirectory("X\n\nA\n\nB",old,{from:0,removed:"",inserted:"X\n\n"});
  expect(next.at(0).id===next.at(1).id).toBe(false);

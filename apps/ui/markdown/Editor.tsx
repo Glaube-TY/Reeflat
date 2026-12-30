@@ -1,11 +1,13 @@
-import { fontScale, keymap, platform, List, computed, untracked, Image, View, Text, Scroll, signal, effect, cleanup, type ViewRef, type ListRef } from "nsh";
-import {RichEditor,createRichEditor,baseKeymap,setTextSelection,type RichEditorRef,type TextViewImage} from "nsh/base";
+import { fontScale, keymap, List, computed, untracked, Image, View, Text, Scroll, signal, effect, cleanup, type ViewRef, type ListRef } from "nsh";
+import {Editor as Surface,type EditorRef,type TextViewImage} from "nsh/base";
+import {documentText} from "./session";
+import {livePreview} from "./live";
 import {Input,Switch} from "../FormControls";
 import type { JSX } from "nsh/jsx-runtime";
 import {appearanceTokens as tokens,semanticIcons} from "../native-appearance";
 import { icons } from "../icons";
 import { translate,type Language } from "../language";
-import { markdownDocument,markdownIndex,sharedDraft } from "../adapters";
+import { sharedDraft } from "../adapters";
 import type {MarkdownEditorOptions,MarkdownEditorProfile,EditorMode} from "../editor-options";
 import {layers,presentLayer} from "../LayerHost";
 import {Preview,previewCache,bodyType} from "./preview";
@@ -49,10 +51,9 @@ export interface SharedEditorProps extends EditorTools {
   completions?:(query:string)=>Promise<readonly {target:string;label:string}[]>;
 }
 export function Editor(props:SharedEditorProps){
- function mountDocument(_token?:string|number){return untracked(()=><EditorDocument {...props}/>);}
- return <>{mountDocument(props.resetToken)}</>;
+  return untracked(()=><EditorDocument {...props}/>);
 }
-function EditorDocument(props:SharedEditorProps) {
+function EditorDocument(props:SharedEditorProps){
   const text=(key:string)=>translate(props.locale??"en",key);
   const profile=()=>props.profile??"full", toolbar=()=>props.options?.toolbar??profile()!=="input";
   const requested=signal<EditorMode>(profile()==="input"?"source":"live");
@@ -60,25 +61,17 @@ function EditorDocument(props:SharedEditorProps) {
   const headings=signal(false),draft=sharedDraft(props.source);
   const review=signal<{base:string;local:string;latest:string}|undefined>(undefined);
   const desired=():EditorMode=>props.options?.mode??(profile()==="input"?"source":profile()!=="full"&&requested()==="split"?"live":requested());
-  const mode=computed<EditorMode>(previous=>composition()&&previous?previous:desired());
+  const hasFocus=signal(false);
+  const mode=computed<EditorMode>(previous=>(composition()||hasFocus())&&previous?previous:desired());
   const editable=()=>!props.readOnly&&!composition()&&!review()&&mode()!=="preview";
   const prepared=props.stream?.catalog;
-  const history=documentHistory(),epoch=signal(0),directory=signal(prepared?.source===source()?prepared:new BlockDirectory(source()));
+  const history=documentHistory(),document=signal(documentText(source())),directory=signal(prepared?.source===source()?prepared:new BlockDirectory(source()));
   const showCount=computed(()=>props.countEnabled!==false&&props.count!==false&&(!!props.count||profile()==="full"));
   const count=signal(0);
   effect(()=>count.set(showCount()?untracked(()=>props.stream?.catalog?.source===source()?props.stream.points??codePoints(source()):codePoints(source())):0));
-  const editing=signal<{from:number;tail:number;slot:BlockSpan}|undefined>(undefined);
   let windowInfo=props.stream,readingOnly=props.readOnly,parked:Selection|undefined;
   const origin=()=>windowInfo?.start??0;
   const transition=signal<BlockDirectory|undefined>();
-  const windowed=computed<boolean>(previous=>previous||source().length>65536);
-  const segmented=computed(()=>mode()==="live"||mode()!=="preview"&&windowed());
-  const rows=computed(()=>{
-    const shared=transition();
-    if(shared)return shared.range(0,shared.length);
-    const catalog=directory(),span=editing();
-    return span?catalog.live(span.from,catalog.source.length-span.tail,span.slot):catalog.range(0,catalog.length);
-  });
   const references=(value:string)=>directory().references(value,props.stream?.definitions);
   const typography=computed(()=>bodyType(props.fontSize,props.lineHeight));
   const metric=(pane:string)=>{
@@ -95,39 +88,16 @@ function EditorDocument(props:SharedEditorProps) {
       const end=Math.min(first+3,catalog.length,last+1);
       while(first<end){
         const row=catalog.at(first++);
-        cache(row.source,row.kind==="codeBlock"&&row.continued,references(row.source));
+        cache(row.source,false,references(row.source));
       }
       if(first<=last&&first<catalog.length)prefetchFrame=requestAnimationFrame(slice);
     }
     prefetchFrame=requestAnimationFrame(slice);
   }
   const scrollHeights=new RowHeights();
-  const sliceHeight=()=>signal<{layout:string;token:unknown;height:number}>();
-  const measuredSlices={body:sliceHeight(),preview:sliceHeight()};
-  const heldTrack=signal<"body"|"preview"|undefined>();
-  function rowEstimate(pane:"body"|"preview"){
-    const sample=measuredSlices[pane](),catalog=directory(),length=catalog.length;
-    const fallback=pane==="body"?48:52;
-    if(!sample||sample.layout!==metric(pane)||sample.token!==props.resetToken||length<3)return fallback;
-    for(const index of [1,Math.floor(length/2),length-2]){
-      const row=catalog.at(index);
-      if(!row.continued||row.kind!=="paragraph"||row.source.length<3072)return fallback;
-    }
-    return sample.height;
-  }
-  function measureRow(row:BlockSpan,pane:"body"|"preview",height:number){
-    const layout=metric(pane);
-    if(heldTrack()===pane)return;
-    scrollHeights.set(row,layout,height);
-    if(!row.continued||row.kind!=="paragraph"||row.source.length<3072||row.source.length>4096||!(height>0)||!Number.isFinite(height)||busy())return;
-    const estimate=measuredSlices[pane],sample=untracked(estimate),token=props.resetToken;
-    if(sample?.layout!==layout||sample.token!==token)estimate.set({layout,token,height});
-  }
-  const extent=signal(38),available=signal(360);
-  let mount=0,sizeFrame=0,width=0;
-  let focusEditor:RichEditorRef|undefined,trigger:ViewRef|undefined,splitScroll:ListRef|undefined;
-  let liveScroll:ListRef|undefined,anchor:ReadingAnchor|undefined;
-  let sourceScroll=0,scrollOwner:"source"|"preview"|undefined,scrollFrame=0,scrollTicket=0;
+  let width=0,anchor:ReadingAnchor|undefined;
+  let focusEditor:EditorRef|undefined,trigger:ViewRef|undefined,splitScroll:ListRef|undefined;
+  let scrollOwner:"source"|"preview"|undefined,scrollFrame=0,scrollTicket=0;
   let releaseKeys:(()=>void)|undefined;
   let alive=true,revision=0,focused=false;
   function claim(pane:"source"|"preview"){
@@ -151,27 +121,32 @@ function EditorDocument(props:SharedEditorProps) {
     return {
       onTouchStartCapture:()=>{pointer=true;user(pane);},
       onTouchEndCapture:()=>{pointer=false;},
-      onTouchCancelCapture:()=>{pointer=false;inertia=false;heldTrack.set(undefined);},
+      onTouchCancelCapture:()=>{pointer=false;inertia=false;},
       onWheel:()=>{wheelUntil=Date.now()+200;user(pane);},
       onScrollDragStart:()=>{
         pointer=true;user(pane);
-        const side=pane==="preview"?"preview":"body";
-        if(platform.os==="windows"&&rowEstimate(side)>52)heldTrack.set(side);
       },
-      onScrollDragEnd:()=>{pointer=false;heldTrack.set(undefined);},
+      onScrollDragEnd:()=>{pointer=false;},
       onMomentumStart:()=>{inertia=true;user(pane);},
       onMomentumEnd:()=>{inertia=false;},
-      onScrollEnd:()=>{wheelUntil=0;inertia=false;pointer=false;heldTrack.set(undefined);edgeAtRest();}
+      onScrollEnd:()=>{wheelUntil=0;inertia=false;pointer=false;edgeAtRest();}
     };
   }
   function reader(){
-    return mode()==="preview"||mode()==="split"&&scrollOwner==="preview"?splitScroll:segmented()?liveScroll:undefined;
+    return mode()==="preview"||mode()==="split"&&scrollOwner==="preview"?splitScroll:undefined;
   }
   async function reading(){
-    const list=reader(),catalog=directory(),visible=list===liveScroll&&list?rows():catalog;
+    const list=reader(),catalog=directory();
+    if(!list){
+      const visible=await focusEditor?.visibleRange();
+      if(!visible||!alive||catalog!==directory())return;
+      const offset=document().offset(visible.start);
+      anchor={version:catalog.version,id:catalog.block(offset)?.id??0,offset,inside:0,y:0};
+      return readingState(anchor,scroll,height,viewport,reason);
+    }
     const position=await list?.measureScrollPosition();
-    if(!position||!alive||transition()||list!==reader()||catalog!==directory()||position.index>=visible.length)return;
-    const row=visible.at(position.index),size=scrollHeights.get(row,metric(list===liveScroll?"body":"preview"));
+    if(!position||!alive||transition()||list!==reader()||catalog!==directory()||position.index>=catalog.length)return;
+    const row=catalog.at(position.index),size=scrollHeights.get(row,metric("preview"));
     const inside=size?Math.floor(Math.min(1,Math.max(0,position.offset/size))*(row.to-row.from)):0;
     anchor={version:catalog.version,id:row.id,offset:row.from,inside,y:-position.offset};
     return readingState(anchor,scroll,height,viewport,reason);
@@ -181,7 +156,7 @@ function EditorDocument(props:SharedEditorProps) {
     if(!saved||busy())return;
     cancelAnimationFrame(restoreFrame);
     const restore=async()=>{
-      const list=reader(),visible=list===liveScroll&&list?rows():directory();
+      const list=reader(),visible=directory();
       if(!list||!visible.length||busy()||ticket!==gesture)return;
       const row=Math.max(0,visible.index(saved.offset+saved.inside)),position=await list.measureScrollPosition();
       if(!position||busy()||ticket!==gesture||reader()!==list||saved.version!==directory().version)return;
@@ -198,7 +173,7 @@ function EditorDocument(props:SharedEditorProps) {
     scroll=next;height=event.contentSize.height;viewport=event.size.height;
     cancelAnimationFrame(readingFrame);
     readingFrame=requestAnimationFrame(()=>{if(alive&&props.visible!==false){void reading();edgeAtRest();}});
-    synchronize(pane,pane==="preview"?movedPreview:()=>movedSource(sourceScroll));
+    synchronize(pane,pane==="preview"?movedPreview:movedSource);
   }
   function edgeAtRest(){
     if(!direction||busy()||!props.onWindowEdge||!windowInfo||reason)return;
@@ -223,62 +198,21 @@ function EditorDocument(props:SharedEditorProps) {
     if(lastMetric&&layout!==lastMetric)untracked(keepPosition);
     lastMetric=layout;
   });
-  function activate(offset:number){
-    const block=directory().block(offset);
-    const span=block&&block.to>=offset?block:{from:offset,to:offset,id:0,source:"",kind:"paragraph"};
-    const previous=editing(),tail=source().length-span.to;
-    if(previous?.from===span.from&&previous.tail===tail&&previous.slot.id===span.id)return;
-    const known=scrollHeights.get(span,metric("active"))??scrollHeights.get(span,metric("body"));
-    extent.set(known??Math.max(38,Math.ceil(typography().lineHeight)+10));
-    editing.set({from:span.from,tail,slot:span});
-  }
-  if(!props.embedded||!source().trim()||mode()!=="live"&&segmented())activate(directory().block(0)?.from??0);
-  function visibleSource(){
-    const range=editing();
-    if(mode()==="preview"||segmented()&&!range)return {text:"",from:0};
-    if(!segmented()||!range)return {text:source(),from:0};
-    return {text:source().slice(range.from,source().length-range.tail),from:range.from};
-  }
-  const initial=visibleSource();
-  let base=initial.from,index=markdownIndex(initial.text),synchronizing=false;
-  const session=(text:string)=>createRichEditor({doc:markdownDocument(text),plugins:[baseKeymap()]});
-  let content=session(initial.text);
-  function place(){
-    const {anchor,head}=selection();
-    content.run(setTextSelection(index.position(anchor-base),index.position(head-base)));
-  }
-  function present(){
-    if(content.composing||composition())return;
-    const visible=visibleSource();
-    if(visible.from===base&&visible.text===index.text)return;
-    const previous=content;
-    focusEditor=undefined;base=visible.from;index=markdownIndex(visible.text);
-    content=session(index.text);place();
-    epoch.set(epoch()+1);
-    void Promise.resolve().then(()=>previous.dispose());
-  }
-  function recoverFocus(){
-    if(!focused||parked||mode()==="preview")return;
-    const ticket=gesture,owner=content;
-    requestAnimationFrame(()=>{
-      if(!alive||!focused||parked||busy()||ticket!==gesture||owner!==content)return;
-      focusEditor?.focus();
+  function place(reveal=false){
+    const ticket=revision;
+    void Promise.resolve().then(()=>{
+      if(!alive||ticket!==revision||composition()||!focusEditor)return;
+      const {anchor,head}=selection(),view=document();
+      focusEditor.setSelections([{anchor:view.position(anchor),head:view.position(head)}]);
+      if(reveal)focusEditor.revealPosition(view.position(head),true);
+      schedule();
     });
   }
-  let lastMode=mode();
-  effect(()=>{
-    const next=mode();
-    if(next===lastMode)return;
-    lastMode=next;scrollOwner=undefined;scrollTicket++;
-    untracked(()=>{
-      if(segmented())activate(selection().head);
-      present();
-      keepPosition();
-    });
-  });
   function replace(next:string,record:boolean,shift=0){
     const before=source();
     if(before===next&&!shift)return;
+    document.set(documentText(next));
+    schedule();
     if(shift){
       const slide=directory().slide(next,shift);
       if(slide&&slide.shared!==directory()&&slide.shared!==slide.next){
@@ -310,14 +244,28 @@ function EditorDocument(props:SharedEditorProps) {
     const {anchor,head}=selection();
     selection.set({anchor:Math.min(anchor,next.length),head:Math.min(head,next.length)});
     replace(next,false);
-    if(props.embedded&&mode()==="live"&&next.trim())editing.set(undefined);else activate(selection().head);
-    present();props.onAdopt?.(next);
+    place();props.onAdopt?.(next);
   }
-  let transfer=0;
+  let transfer=0,identity=props.resetToken;
   effect(()=>{
     const ticket=++transfer;
     if(props.visible===false)return;
-    const incoming=props.source,window=props.stream,readOnly=props.readOnly;
+    const incoming=props.source,window=props.stream,readOnly=props.readOnly,token=props.resetToken;
+    if(token!==identity){
+      identity=token;
+      untracked(()=>{
+        focusEditor?.blur();
+        draft.resolve(incoming);draft.focus(false);draft.composition(false);
+        composition.set(false);focused=false;hasFocus.set(false);review.set(undefined);
+        history.reset();parked=anchor=undefined;gesture++;direction=0;loadedEdge="";
+        windowInfo=window;readingOnly=readOnly;
+        replace(incoming,false);
+        const start=document().start;
+        selection.set({anchor:start,head:start});place();
+        focusEditor?.setScrollOffset({x:0,y:0});
+      });
+      return;
+    }
     if(composition())return;
     const receive=()=>{
       if(ticket!==transfer||!alive)return;
@@ -336,13 +284,11 @@ function EditorDocument(props:SharedEditorProps) {
         draft.resolve(incoming);
         replace(incoming,false,shift);
         selection.set(next);
-        if(parked)editing.set(undefined);
-        else if(editing()||focused||mode()!=="live"&&segmented())activate(next.head);
-        present();
-        if(shift)recoverFocus();
+        if(!parked)place();
         if(shift&&priorAnchor){
           anchor={...priorAnchor,version:directory().version,offset:where(priorAnchor.offset)};
-          keepPosition(true);
+          if(reader())keepPosition(true);
+          else focusEditor?.revealLineAtTop(document().position(anchor.offset).line);
         }
         return;
       }
@@ -352,16 +298,9 @@ function EditorDocument(props:SharedEditorProps) {
     else untracked(receive);
   });
   cleanup(()=>{
-    alive=false;cancelAnimationFrame(prefetchFrame);releaseKeys?.();cancelAnimationFrame(scrollFrame);
+    alive=false;releaseKeys?.();cancelAnimationFrame(prefetchFrame);focusEditor?.blur();cancelAnimationFrame(scrollFrame);
     props.modeTarget?.(()=>null);props.outlineTarget?.(()=>null);
-    void Promise.resolve().then(()=>content.dispose());
   });
-  function syncSelection(){
-    if(synchronizing||!alive||content.composing)return;
-    const range=content.selection;
-    const anchor=base+index.offset(range.anchor??1),head=base+index.offset(range.head??1);
-    if(selection().anchor!==anchor||selection().head!==head){parked=undefined;selection.set({anchor,head});}
-  }
   function publish(next:string,record=true){
     replace(next,record);
     const matched=draft.snapshot().pending===next;
@@ -375,24 +314,17 @@ function EditorDocument(props:SharedEditorProps) {
     return <Scroll class="flex-1"><TextMergeReview base={held.base} local={held.local} remote={held.latest} locale={props.locale??"en"} canApply={!props.readOnly}
      onApply={async value=>{
        if(review()!==held||props.source!==held.latest||props.readOnly)throw Error("changed");
-       draft.resolve(held.latest);props.onAdopt?.(held.latest);review.set(undefined);publish(value);activate(0);present();
+       draft.resolve(held.latest);props.onAdopt?.(held.latest);review.set(undefined);publish(value);place();
      }}/></Scroll>;
   }
-  function capture(){
-    if(synchronizing||props.readOnly||composition()||content.composing||review())return;
-    const value=content.getText();
-    if(value===index.text){syncSelection();return;}
-    const wasSegmented=segmented();
-    const next=source().slice(0,base)+value+source().slice(base+index.text.length);
-    index=markdownIndex(value);
-    publish(next);syncSelection();
-    if(!wasSegmented&&segmented()){
-      activate(selection().head);
-      present();
-      liveScroll?.scrollToIndex({index:Math.max(0,rows().index(selection().head)),animated:false});
-      recoverFocus();
-    }
-    if(!trigger||composition()||content.composing)return;
+  function capture(value:string){
+    if(!alive||!editable()||value===document().value)return;
+    const next=document().edited(value,Math.min(selection().anchor,selection().head));
+    publish(next);
+    void Promise.resolve().then(()=>{if(alive&&next===source())complete(next);});
+  }
+  function complete(next:string){
+    if(!trigger||composition())return;
     if(props.completions&&wikiQuery(next,selection().head))void suggestions(trigger);
     else if(profile()==="full"&&/(^|\n)\/$/.test(next.slice(Math.max(0,selection().head-2),selection().head))&&!literal()){
       const cursor=selection().head;
@@ -403,29 +335,14 @@ function EditorDocument(props:SharedEditorProps) {
     }
   }
   function apply(change?:Change,holdFocus=false,record=true){
-    if(!change||!editable()||content.composing)return;
+    if(!change||!editable())return;
     publish(change.source,record);
     selection.set(change.selection);
-    if(segmented())activate(change.selection.head);
-    const visible=visibleSource();
-    synchronizing=true;
-    try{
-      if(base!==visible.from)present();
-      else if(index.text!==visible.text){
-        index=markdownIndex(visible.text);content.setContent(markdownDocument(visible.text));
-      }
-      place();
-    }finally{synchronizing=false;}
-    if(!holdFocus){
-      if(focusEditor)focusEditor.focus();
-      else if(segmented()){
-        liveScroll?.scrollToIndex({index:Math.max(0,rows().index(selection().head)),animated:false});
-        recoverFocus();
-      }
-    }
+    place();
+    if(!holdFocus)focusEditor?.focus();
   }
   function replay(forward:boolean){
-    if(editable()&&!content.composing)apply(history.move(source(),forward,origin()),false,false);
+    if(editable())apply(history.move(source(),forward,origin()),false,false);
   }
   async function menu(actions:Action[],origin?:ViewRef){
     if(composition()||!origin)return;
@@ -441,71 +358,108 @@ function EditorDocument(props:SharedEditorProps) {
       <Image src={semanticIcons()[icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/>{dropdown&&<Image src={semanticIcons()["reeflat-chevron-down"]} style={{width:icon==="reeflat-list"?10:12,height:12,tintColor:tokens()["text-secondary"]}}/>}</View>;
   }
   const divider=()=><View style={{width:1,height:20,marginHorizontal:2,backgroundColor:tokens()["border-soft"]}}/>;
-  async function movedSource(offset:number){
-    if(!splitScroll||!directory().length)return;
-    if(segmented()){
-      const current=rows(),ticket=scrollTicket,position=await liveScroll?.measureScrollPosition();
-      if(!alive||ticket!==scrollTicket||rows()!==current||!position||position.index>=current.length)return;
-      const item=current.at(position.index),row=Math.max(0,directory().index(item.from));
-      splitScroll.scrollToIndex({index:row,viewOffset:-position.offset,animated:false});
-      return;
-    }
-    const position=content.posAtCoords({x:0,y:offset});
-    if(position===null&&offset>0)return;
-    const at=position===null?0:index.offset(position);
-    const row=Math.max(0,directory().index(at)),block=directory().at(row);
-    const progress=Math.max(0,Math.min(1,(at-block.from)/Math.max(1,block.to-block.from)));
-    splitScroll.scrollToIndex({index:row,viewOffset:-progress*(scrollHeights.get(block,metric("preview"))??52),animated:false});
+  async function movedSource(){
+    const ticket=scrollTicket,visible=await focusEditor?.visibleRange();
+    if(!visible||!alive||ticket!==scrollTicket||!splitScroll||!directory().length)return;
+    const offset=document().offset(visible.start),index=Math.max(0,directory().index(offset)),row=directory().at(index);
+    const size=scrollHeights.get(row,metric("preview"))??0;
+    splitScroll.scrollToIndex({index,viewOffset:-size*Math.max(0,offset-row.from)/Math.max(1,row.to-row.from),animated:false});
   }
   async function movedPreview(ticket:number){
-    const position=await splitScroll?.measureScrollPosition();
-    if(!alive||ticket!==scrollTicket||!position||composition()||position.index>=directory().length)return;
-    const block=directory().at(position.index);
-    if(segmented()){
-      liveScroll?.scrollToIndex({index:Math.max(0,rows().index(block.from)),viewOffset:-position.offset,animated:false});
-      return;
-    }
-    if(!focusEditor)return;
-    const sourceTop=(at:number)=>(content.coordsAtPos(index.position(at)) as {y:number}|null)?.y;
-    const top=sourceTop(block.from),bottom=sourceTop(Math.min(source().length,block.to+2));
-    const progress=Math.max(0,Math.min(1,position.offset/(scrollHeights.get(block,metric("preview"))??52)));
-    if(top===undefined||bottom===undefined||!Number.isFinite(top+bottom)){
-      let target=block.from+Math.floor(progress*(block.to-block.from));
-      if(/[\uDC00-\uDFFF]/.test(source()[target]))target--;
-      focusEditor.scrollToPosition(index.position(target),{block:"start",animated:false});return;
-    }
-    focusEditor.setScrollOffset({x:0,y:Math.max(0,top+progress*(bottom-top))});
+    const location=await reading();
+    if(!alive||!location||ticket!==scrollTicket||scrollOwner!=="preview")return;
+    const position=document().position(location.offset+location.inside);
+    if(position.column)focusEditor?.revealPosition(position,false);
+    else focusEditor?.revealLineAtTop(position.line);
   }
-  cleanup(()=>{mount++;cancelAnimationFrame(sizeFrame);});
+  const layout=signal<ReturnType<typeof livePreview>>();
+  let layoutFrame=0,plan=0,hovered:string|undefined;
+  function hover(target?:string){
+    if(target===hovered||!trigger)return;
+    if(hovered)props.onHoverLink?.(hovered,trigger,false);
+    hovered=target;
+    if(target)props.onHoverLink?.(target,trigger,true);
+  }
+  let lastView="";
+  function schedule(){
+    cancelAnimationFrame(layoutFrame);
+    const ticket=++plan;
+    layoutFrame=requestAnimationFrame(async()=>{
+      if(!alive||mode()!=="live"||props.visible===false)return;
+      const range=await focusEditor?.visibleRange();
+      if(!range||!alive||ticket!==plan)return;
+      const {anchor,head}=selection(),view=document();
+      const first=hasFocus()?view.position(Math.min(anchor,head)).line:-1;
+      const last=hasFocus()?view.position(Math.max(anchor,head)).line:-1;
+      const key=[revision,first,last,range.start.line,range.end.line,Math.floor(range.start.column/512)].join("/");
+      if(lastView===key)return;
+      lastView=key;
+      const palette={...typography(),accent:tokens().accent,muted:tokens()["text-muted"],stone:tokens()["border-soft"]};
+      layout.set(livePreview(view,directory(),range,[first,last],palette,props.stream?.definitions));
+    });
+  }
+  effect(()=>{
+    const show=mode()==="live"&&props.visible!==false;
+    typography();tokens();props.stream?.definitions;
+    lastView="";
+    if(!show){plan++;layout.set(undefined);hover();}
+    else schedule();
+  });
+  effect(()=>{
+    if(props.visible===false||mode()==="preview"||review())focusEditor?.blur();
+  });
+  cleanup(()=>{plan++;cancelAnimationFrame(layoutFrame);hover();});
+  function hit(offset:number){
+    return layout()?.hits.find(item=>item.from<=offset&&offset<item.to);
+  }
   function sourceField(){
-    epoch();
-    const ticket=++mount,owner=content;
-    const mounted=()=>alive&&owner===content&&ticket===mount;
-    function measure(height:number){
-      if(ticket!==mount||!segmented()||!Number.isFinite(height)||height<=0)return;
-      const layout=metric("active"),at=base;
-      cancelAnimationFrame(sizeFrame);
-      sizeFrame=requestAnimationFrame(()=>{
-        if(ticket!==mount||layout!==metric("active")||at!==base||!segmented())return;
-        const next=Math.max(38,Math.ceil(height)+10);
-        const row=directory().block(at);
-        if(row&&row.source===index.text)scrollHeights.set(row,layout,next);
-        if(next!==extent())extent.set(next);
-      });
-    }
-    return <RichEditor class="flex-1" testID="markdown-input" onContentSizeChange={event=>measure(event.contentSize.height)} ref={node=>focusEditor=node} editor={content} editable={!props.readOnly} accessibilityLabel={props.label} placeholder={props.options?.placeholder}
-      styles={{root:{color:tokens()["editor-text"],backgroundColor:tokens()["editor-bg"],...typography()}}}
-      onPasteFiles={event=>{
-       if(!props.onFiles||!editable())return;
-       const {files,uris,tooLarge}=event.paste;
-       props.onFiles(files.map(item=>new File([new Uint8Array(item.data)],item.name,{type:item.mime})),!files.length&&!!uris.length,!!tooLarge.length);
+    return <Surface class="flex-1" testID="markdown-input" value={document().value} ref={node=>{focusEditor=node;schedule();}}
+      readOnly={props.readOnly||mode()==="preview"||!!review()} accessibilityLabel={props.label} placeholder={props.options?.placeholder}
+      lineNumbers={false} folding={false} autoClose={false} autoIndent={false} indentGuides={false} activeLine={false}
+      highlighting={false} softWrap scrollBeyondLastLine={false} fontFamily={typography().fontFamily} fontSize={typography().fontSize} lineHeight={typography().lineHeight}
+      styles={{content:{color:tokens()["editor-text"],backgroundColor:tokens()["editor-bg"]},caret:{backgroundColor:tokens().accent}}}
+      decorations={layout()?.decorations} blocks={layout()?.blocks} renderBlock={block=>{
+        const row=layout()?.previews.get(block.id);
+        return row?<View style={{height:block.height,alignItems:"flex-start",overflow:"hidden",paddingVertical:4}}>
+          <View style={{maxWidth:"100%",maxHeight:block.height-8,padding:6,borderRadius:8,backgroundColor:tokens()["border-soft"],overflow:"hidden"}}>{preview(row)}</View>
+        </View>:null;
       }}
-      onChange={()=>{if(mounted())capture();}} onSelectionChange={()=>{if(mounted())syncSelection();}} onScroll={event=>{if(mounted()){sourceScroll=event.offset.y;synchronize("source",()=>movedSource(sourceScroll));}}} onFocus={()=>{if(!mounted())return;focused=true;claim("source");
-       releaseKeys?.();
-       releaseKeys=keymap.bind({"mod+z":()=>replay(false),"mod+shift+z":()=>replay(true),"mod+y":()=>replay(true)},{when:"always",forFocus:true,repeat:false});
-       draft.focus(true);props.onFocusChange?.(true);}}
-      onBlur={()=>{if(!mounted())return;focused=false;releaseKeys?.();acceptSource(draft.focus(false));props.onFocusChange?.(false);}}
-      onCompositionChange={event=>{if(!mounted())return;composition.set(event.composing);if(!event.composing)capture();acceptSource(draft.composition(event.composing));props.onCompositionChange?.(event.composing);}}/>;
+      onHover={event=>{const item=hit(event.offset);hover(item?.wiki?item.link:undefined);}} onHoverEnd={()=>hover()}
+      onTextPress={event=>{
+        const item=hit(event.offset);
+        if(!item)return;
+        if(item.task!==undefined&&editable()){
+          const at=item.task;
+          if(/^\[[ xX]\]$/.test(source().slice(at-1,at+2)))apply(replaceSource(source(),at,at+1,source()[at]===" "?"x":" "));
+        }else if(item.link)props.onLink?.(item.link,item.wiki);
+      }}
+      onPaste={({files,uris,tooLarge})=>{
+        if(editable()&&(files.length||tooLarge.length||uris.length))props.onFiles?.(files,!files.length&&!!uris.length,!!tooLarge.length);
+      }}
+      onChange={event=>capture(event.value)}
+      onSelectionChange={event=>{
+        const range=event.selections.at(-1);
+        if(!alive||!range)return;
+        const anchor=document().offset(range.anchor),head=document().offset(range.head);
+        if(selection().anchor!==anchor||selection().head!==head){parked=undefined;selection.set({anchor,head});schedule();}
+      }}
+      onScroll={event=>{scrolled("source",event);schedule();}}
+      onFocus={()=>{
+        if(!alive)return;
+        focused=true;hasFocus.set(true);claim("source");schedule();
+        releaseKeys?.();
+        releaseKeys=keymap.bind({"mod+z":()=>replay(false),"mod+shift+z":()=>replay(true),"mod+y":()=>replay(true)},
+          {when:"always",forFocus:true,overFocused:true,repeat:false});
+        draft.focus(true);props.onFocusChange?.(true);
+      }}
+      onBlur={()=>{
+        if(!alive)return;
+        releaseKeys?.();releaseKeys=undefined;focused=false;hasFocus.set(false);schedule();
+        acceptSource(draft.focus(false));props.onFocusChange?.(false);
+      }} onCompositionChange={event=>{
+        if(!alive)return;
+        composition.set(event.composing);acceptSource(draft.composition(event.composing));props.onCompositionChange?.(event.composing);
+      }}/>;
   }
   function preview(row:BlockSpan){
     const {from,source:value}=row;
@@ -513,7 +467,7 @@ function EditorDocument(props:SharedEditorProps) {
       const live=directory().block(from);
       return alive&&props.visible!==false&&live?.id===row.id&&source().slice(from,row.to)===value;
     }
-    return <Preview cache={cache} source={value} fontSize={props.fontSize} lineHeight={props.lineHeight} code={row.kind==="codeBlock"&&row.continued} definitions={references(value)} onHoverLink={props.onHoverLink} onTask={(offset,checked)=>{
+    return <Preview cache={cache} source={value} fontSize={props.fontSize} lineHeight={props.lineHeight} definitions={references(value)} onHoverLink={props.onHoverLink} onTask={(offset,checked)=>{
       if(props.readOnly||composition()||!valid()||offset>=value.length)return;
       const change=replaceSource(source(),from+offset,from+offset+1,checked?"x":" ");
       if(mode()==="preview")publish(change.source);else apply(change,true);
@@ -621,10 +575,10 @@ function EditorDocument(props:SharedEditorProps) {
   async function suggestions(origin:ViewRef){
     const query=wikiQuery(source(),selection().head);if(!query||!props.completions)return;
     const snapshot=source(),cursor=selection(),ticket=revision;
-    const valid=()=>alive&&focused&&props.visible!==false&&ticket===revision&&selection()===cursor&&editable()&&!content.composing;
+    const valid=()=>alive&&focused&&props.visible!==false&&ticket===revision&&selection()===cursor&&editable();
     const found=await props.completions(query.query).catch(()=>[]);
     if(!valid()||!found.length)return;
-    await menu(found.map(item=>({label:item.label,run:()=>{if(alive&&props.visible!==false&&ticket===revision&&selection()===cursor&&editable()&&!content.composing)apply(chooseWiki(snapshot,cursor.head,item.target));}})),origin);
+    await menu(found.map(item=>({label:item.label,run:()=>{if(alive&&props.visible!==false&&ticket===revision&&selection()===cursor&&editable())apply(chooseWiki(snapshot,cursor.head,item.target));}})),origin);
   }
   const folded=signal(new Set<number>()),dragging=signal(false);
   const all=computed(()=>{
@@ -644,39 +598,21 @@ function EditorDocument(props:SharedEditorProps) {
     });
   });
   function navigate(from:number){
-    if(!alive||composition()||content.composing||from<0||from>source().length)return;
+    if(!alive||composition()||from<0||from>source().length)return;
     parked=undefined;
     selection.set({anchor:from,head:from});
-    if(segmented())activate(from);
-    present();place();props.onOutlineNavigate?.();
-    const target=content,ticket=gesture;
-    cancelAnimationFrame(restoreFrame);
-    requestAnimationFrame(()=>{
-      if(!alive||target!==content||composition()||props.visible===false||ticket!==gesture)return;
-      reason="navigate";
-      if(mode()==="preview"){
-        if(directory().length)splitScroll?.scrollToIndex({index:Math.max(0,directory().index(from)),animated:false});
-        return;
-      }
-      function focus(){
-        if(!alive||target!==content||composition()||ticket!==gesture||props.visible===false)return;
-        if(mode()==="split")claim("source");
-        focusEditor?.scrollToPosition(index.position(from-base),{block:"start",animated:false});
-        focusEditor?.focus();
-      }
-      if(segmented()){
-        const row=Math.max(0,rows().index(from));
-        if(!focusEditor||rows().length&&rows().at(row).continued){
-          liveScroll?.scrollToIndex({index:row,viewOffset:row===0?bodyTop:0,animated:false});
-          requestAnimationFrame(focus);return;
-        }
-        focusEditor.node.reveal({vertical:"nearest",animated:false});
-      }
-      focus();
-    });
+    props.onOutlineNavigate?.();
+    reason="navigate";
+    if(mode()==="preview"&&directory().length){
+      const index=Math.max(0,directory().index(from)),row=directory().at(index);
+      const size=scrollHeights.get(row,metric("preview"))??0;
+      splitScroll?.scrollToIndex({index,viewOffset:-size*Math.max(0,from-row.from)/Math.max(1,row.to-row.from),animated:false});
+    }else{
+      claim("source");place(true);focusEditor?.focus();
+    }
   }
   props.bind?.({mode,navigate,viewport:reading,position:()=>[source(),selection().anchor,selection().head,composition()],insert(text){
-    if(!editable()||content.composing)return false;
+    if(!editable())return false;
     const {anchor,head}=selection();
     apply(replaceSource(source(),Math.min(anchor,head),Math.max(anchor,head),text));return true;
   },foldOutline:fold=>folded.set(new Set(fold?all().map(heading=>heading.id):[]))});
@@ -691,7 +627,7 @@ function EditorDocument(props:SharedEditorProps) {
       <View class="flex-1 justify-center" style={{minHeight:target()}} role="button" focusable onPress={()=>props.stream?.headings&&props.onNavigate?props.onNavigate(heading().from):navigate(heading().from)}><Text style={{color:current()===heading().id?tokens().accent:tokens().text,numberOfLines:1,textOverflow:"ellipsis"}}>{heading().text}</Text></View>
      </View>}</List>;
   }
-  const modeButton=()=>button(modeIcons[mode()],text(modeNames[mode()]),origin=>void menu(modes().map(value=>({label:text(modeNames[value]),checked:value===mode(),icon:modeIcons[value],disabled:composition(),run:()=>requested.set(value)})),origin),composition());
+  const modeButton=()=>button(modeIcons[mode()],text(modeNames[mode()]),origin=>void menu(modes().map(value=>({label:text(modeNames[value]),checked:value===mode(),icon:modeIcons[value],disabled:composition(),run:()=>{focusEditor?.blur();requested.set(value);}})),origin),composition());
   const undoButtons=()=><>
    {button("reeflat-undo",text("markdown.undo"),()=>replay(false),!editable()||!history.canUndo())}
    {button("reeflat-redo",text("markdown.redo"),()=>replay(true),!editable()||!history.canRedo())}
@@ -701,13 +637,8 @@ function EditorDocument(props:SharedEditorProps) {
     onLoadMoreAtStart:()=>void loadEdge("before"),loadMoreAtStartThreshold:1,
     onLoadMore:()=>void loadEdge("after"),loadMoreThreshold:1
   };
-  const bodyTop=16;
-  function cellBody(item:()=>BlockSpan,rowIndex:()=>number){
-    const active=computed(()=>editing()?.slot===item());
-    return <>{active()?<View style={{height:Math.min(Math.max(38,available()-(rowIndex()===0?bodyTop:0)),extent()),flexShrink:0}}>{sourceField()}</View>:
-      measuredCell(item,"body")}</>;
-  }
-  function measuredCell(item:()=>BlockSpan,pane:"body"|"preview"){
+  function measuredCell(item:()=>BlockSpan){
+    const pane="preview";
     let view:ViewRef;
     const identity=computed(()=>item().id);
     effect(()=>{
@@ -716,31 +647,19 @@ function EditorDocument(props:SharedEditorProps) {
       let bound=true;
       cleanup(()=>bound=false);
       void view.measure().then(frame=>{
-        if(bound&&alive&&frame&&id===identity()&&key===metric(pane))measureRow(item(),pane,frame.bounds.size.height);
+        if(bound&&alive&&frame&&id===identity()&&key===metric(pane))scrollHeights.set(item(),key,frame.bounds.size.height);
       });
     });
-    return <View ref={node=>view=node} role={pane==="body"?"button":undefined}
-      style={{height:heldTrack()===pane&&item().continued?scrollHeights.get(item(),metric(pane))??rowEstimate(pane):undefined,
-        paddingBottom:pane==="preview"?12:item().kind==="heading"?24:item().kind==="paragraph"?20:0}}
-      onLayout={event=>measureRow(item(),pane,event.bounds.size.height)}
-      onPress={pane==="body"?()=>{if(!props.readOnly)navigate(item().from);}:undefined}>
-      {pane==="preview"||mode()==="live"?preview(item()):<Text style={{...typography(),color:tokens()["editor-text"]}}>{item().source}</Text>}
+    return <View ref={node=>view=node} style={{paddingBottom:12}} onLayout={event=>scrollHeights.set(item(),metric("preview"),event.bounds.size.height)}>
+      {preview(item())}
     </View>;
   }
-  const liveBlocks=()=><List class="flex-1" testID="markdown-body" ref={node=>liveScroll=node} each={rows()} keyExtractor={keyOf}
-   {...contact("source")} {...edges} onScroll={event=>scrolled("source",event)}
-   onLayout={event=>{if(event.bounds.size.height>0)available.set(event.bounds.size.height);}}
-   onContentSizeChange={event=>{if(reader()===liveScroll)height=event.size.height;}}
-   onPrefetch={({first,last})=>{if(mode()==="live")prefetch(rows(),first,last);}}
-   estimatedItemSize={rowEstimate("body")} contentStyle={{paddingTop:bodyTop}} footer={()=><View style={{height:80}} onPress={()=>navigate(source().length)}/>}>
-    {cellBody}
-  </List>;
   function previewList(split:boolean){
     return <View class="flex-1" style={split?{paddingTop:12,paddingHorizontal:18,borderLeftWidth:1,borderColor:tokens()["border-soft"]}:{}}>
-      <List class="flex-1" testID="markdown-preview" ref={node=>splitScroll=node} accessibilityLabel={text("markdown.markdownPreview")} each={transition()??directory()} onPrefetch={({first,last})=>prefetch(directory(),first,last)} keyExtractor={keyOf} estimatedItemSize={rowEstimate("preview")}
+      <List class="flex-1" testID="markdown-preview" ref={node=>splitScroll=node} accessibilityLabel={text("markdown.markdownPreview")} each={transition()??directory()} onPrefetch={({first,last})=>prefetch(directory(),first,last)} keyExtractor={keyOf} estimatedItemSize={52}
        {...contact("preview")} {...edges} onScroll={event=>scrolled("preview",event)}
        onContentSizeChange={event=>{if(reader()===splitScroll)height=event.size.height;}}>
-       {item=>measuredCell(item,"preview")}
+       {item=>measuredCell(item)}
       </List>
     </View>;
   }
@@ -780,7 +699,8 @@ function EditorDocument(props:SharedEditorProps) {
     props.onFiles(files,!files.length&&!!event.uris.length,event.files.length!==files.length);
    }}
    style={{backgroundColor:tokens()["editor-bg"],borderWidth:dragging()?2:props.embedded?0:1,borderColor:dragging()?tokens().accent:tokens().border,borderRadius:props.embedded?0:8,overflow:"hidden"}}>
-    {review()?resolveConflict(review()!):<>
+    {review()&&resolveConflict(review()!)}
+    <View class="flex-1" style={{flexDirection:"column",display:review()?"none":"flex"}}>
     {toolbar()&&!props.embedded&&<View class="flex-row items-center justify-end" style={{gap:4,paddingHorizontal:12,height:40}}>
       {props.headerControls?.()}{props.status?.()}{props.tools?.()}
       {profile()==="full"&&!props.outlineTarget&&button("reeflat-outline",text("markdown.documentOutline"),()=>headings.set(!headings()))}
@@ -796,13 +716,14 @@ function EditorDocument(props:SharedEditorProps) {
         width=size.width;
       }
     }} style={{padding:profile()==="compact"&&!props.embedded?12:0,marginHorizontal:mode()==="split"?Math.max(6,(props.readingInset??0)*2-28):props.readingInset??0,overflow:"hidden"}}>
-      {mode()==="live"?liveBlocks():mode()==="split"?<View class="flex-1" onWheel={()=>claim("source")} onTouchStartCapture={()=>claim("source")} style={{paddingTop:16,paddingHorizontal:14}}>{segmented()?liveBlocks():sourceField()}</View>:mode()==="source"&&(segmented()?liveBlocks():sourceField())}
+      <View class="flex-1" testID="markdown-body" style={{flexDirection:"column",display:mode()==="preview"?"none":"flex",paddingTop:profile()==="input"?0:12,paddingHorizontal:profile()==="full"?14:0}}
+        {...contact("source")}>{untracked(sourceField)}</View>
       {mode()==="preview"?previewList(false):mode()==="split"&&previewList(true)}
     </View>
     {toolbar()&&(!props.embedded||profile()!=="compact"&&mode()!=="preview")&&(props.touch?
       <Scroll horizontal style={{height:45,flexShrink:0,borderTopWidth:1,borderColor:tokens()["border-soft"]}}><View class="flex-row items-center">{toolbarButtons()}</View></Scroll>:
       <View class="flex-row flex-wrap items-center justify-center" style={{gap:2,minHeight:41,borderTopWidth:1,borderColor:tokens()["border-soft"]}}>{toolbarButtons()}</View>)}
     {props.count?props.count(count()):showCount()&&<Text style={{textAlign:"right",height:22,paddingRight:12,fontSize:12,color:tokens()["text-muted"]}}>{count()} {text("markdown.characters")}</Text>}
-    </>}
+    </View>
   </View>;
 }

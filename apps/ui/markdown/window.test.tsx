@@ -1,16 +1,118 @@
 import {expect,open,test} from "nsh/test";
 import {BlockDirectory,streamedDirectory} from "./structure";
 import {documentHistory} from "./revisions";
+import {documentText} from "./session";
+import {livePreview} from "./live";
 import {mapReadingAnchor,RowHeights} from "./scroll";
+
+test("原文与显示偏移互逆，未改换行和组合字符逐字保留",()=>{
+  const raw="\uFEFF甲\r\n乙\r👩‍💻e\u0301\n丙\r\n";
+  const view=documentText(raw);
+  expect(view.value).toBe("甲\n乙\n👩‍💻e\u0301\n丙\n");
+  expect(view.edited(view.value,0)).toBe(raw);
+  for(let i=0;i<=view.value.length;i++){
+    const offset=view.original(i);
+    expect(view.offset(view.position(offset))).toBe(offset);
+  }
+  expect(view.edited(view.value.replace("乙","乙丙"),4)).toBe(raw.replace("乙","乙丙"));
+  expect(view.edited("首\n"+view.value,1)).toBe("\uFEFF首\r\n"+raw.slice(1));
+  expect(view.edited("",1)).toBe("\uFEFF");
+  expect(view.edited(view.value.slice(0,-1),raw.length)).toBe(raw.slice(0,-2));
+});
+
+test("可见行装饰与命中使用原文坐标，排除围栏与隐藏行",()=>{
+  const raw="# 标题\n\n**甲** *乙* ~~丙~~ "+String.fromCharCode(96)+"x"+String.fromCharCode(96)+" [[海|浪]] [网址](https://example.org)\n\n- [x] 完成\n\n~~~\n- [ ] 围栏\n~~~\n\n![图](sea.png)\n\n|表|\n|-|\n|值|\n\n"+"无".repeat(500000);
+  const view=documentText(raw),catalog=new BlockDirectory(raw);
+  const render=(line:number)=>livePreview(view,catalog,{start:{line:0,column:0},end:{line:16,column:10}},[line,line],{fontSize:16,lineHeight:26,accent:"blue",muted:"gray",stone:"silver"});
+  const result=render(-1);
+  expect(result.blocks.length).toBe(2);
+  expect(result.hits.map(item=>item.task??item.link)).toEqual(["海","https://example.org",raw.indexOf("[x]")+1]);
+  expect(result.decorations.filter(item=>item.label==="").length>=10).toBe(true);
+  expect(result.decorations.find(item=>item.fontFamily==="monospace")?.range.start.line).toBe(2);
+  expect(render(0).decorations.some(item=>item.range.start.line===0&&item.label==="")).toBe(false);
+  expect(render(2).decorations.some(item=>item.range.start.line===2&&item.label!==undefined)).toBe(false);
+});
+
+test("更换文档与四模式复用同一会话，撤销不穿透文档",async()=>{
+  const app=await open("../MarkdownWitness.tsx",{platform:"windows",host:{handlers:{}}});
+  try{
+    for(const [body,mode] of [["首稿","live"],["新稿","source"],["末稿","split"]]){
+      await app.host.send("document",JSON.stringify({body,mode}));
+      await app.wait(50);
+      await app.host.send("focus","2");
+      await app.wait(45);
+      await app.keyboard.press("mod+z");
+      await app.host.send("snapshot","");
+      expect(app.texts().includes("2|"+body)).toBe(true);
+      await app.host.send("insert","文");
+      await app.host.send("selection","");
+      expect(app.texts().includes("1|3|3|false")).toBe(true);
+    }
+    await app.press("id:set-preview");await app.press("id:set-live");
+    await app.host.send("selection","");
+    expect(app.texts().includes("1|3|3|false")).toBe(true);
+  }finally{app.dispose();}
+});
+
+test("五种规模单轴跨屏选择，删除与撤销重做精确还原",async()=>{
+  const app=await open("../MarkdownWitness.tsx",{width:880,height:740,platform:"windows",host:{handlers:{}}});
+  try{
+    const mixed="\uFEFF# 标题\r\n\r\n👩‍💻e\u0301\r~~~\n[[海]]\r\n~~~\n\n|表|\n|-|\n|潮|\r\n\n![图](sea.png)\n";
+    for(const body of ["文".repeat(500),"潮汐\n\n".repeat(25000),"潮汐".repeat(250000),("风平浪静".repeat(24)+"海岸\n\n").repeat(10000),mixed]){
+      await app.host.send("document",JSON.stringify({body,mode:"live",embedded:true}));
+      await app.wait(80);
+      await app.host.send("focus","1");await app.wait(55);
+      await app.keyboard.press("mod+a");await app.host.send("selection","");
+      expect(app.texts().includes("1|"+Number(body.startsWith("\uFEFF"))+"|"+body.length+"|false")).toBe(true);
+      await app.keyboard.press("mod+c");
+      expect(app.clipboard()===documentText(body).value).toBe(true);
+      await app.keyboard.press("backspace");
+      const check=async(expected:string)=>{
+        await app.host.send("exact",expected);
+        expect(app.texts().includes("exact")).toBe(true);
+      };
+      const empty=body.startsWith("\uFEFF")?"\uFEFF":"";
+      await check(empty);await app.keyboard.press("mod+z");await check(body);
+      await app.keyboard.press("mod+y");await check(empty);
+      await app.keyboard.press("mod+shift+z");await check(empty);
+      console.log(JSON.stringify({units:body.length,restored:true,copy:app.clipboard()?.length}));
+    }
+  }finally{app.dispose();}
+},45000);
+
+test("编辑态单轴三处滚轮逐帧单调，不回拉到旧光标",async()=>{
+  const app=await open("./WindowWitness.tsx",{width:880,height:740,platform:"windows",clock:{},host:{handlers:{ready:true}}});
+  const clock=app.clock!;
+  clock.pause();
+  try{
+    for(const text of ["潮汐".repeat(250000),("风平浪静".repeat(24)+"海岸\n\n").repeat(10000)]){
+      await app.host.send("source",JSON.stringify({text,mode:"live",identity:text.length}));
+      await clock.runFor(160);
+      for(const fraction of [.1,.5,.9]){
+        await app.host.send("focus",text.length*fraction);await clock.runFor(120);
+        const start=app.host.posts().length;
+        await app.host.send("frames",30);
+        for(let i=0;i<10;i++){
+          await app.wheel("id:markdown-input",{y:32});await clock.runFor(40);
+        }
+        await clock.runFor(180);
+        const trace=app.host.posts().slice(start).map(post=>(post.data as Frame).scroll);
+        const reverse=Math.max(0,...trace.slice(1).map((value,index)=>trace[index]-value));
+        console.log(JSON.stringify({units:text.length,fraction,trace,reverse}));
+        expect(trace.length).toBe(30);
+        expect(trace.at(-1)!>trace[0]&&reverse<=1).toBe(true);
+      }
+    }
+  }finally{app.dispose();}
+},30000);
 
 test("目录与切片按真实连续差更新，测高随内容或布局失效",()=>{
  const body=Array.from({length:1000},(_,i)=>"段落"+i).join("\n\n"),catalog=new BlockDirectory(body);
  const next=new BlockDirectory(body+"\n\n尾",catalog,{from:body.length,removed:"",inserted:"\n\n尾"});
  expect(next.spliceFrom(catalog)).toEqual([1000,0,1]);
  expect(catalog.range(100,200).spliceFrom(catalog.range(100,200))).toEqual([0,0,0]);
+ expect(catalog.range(0,100).spliceFrom(catalog.range(0,101))).toEqual([100,1,0]);
  expect(catalog.range(80,200).spliceFrom(catalog.range(100,200))).toEqual([0,0,20]);
- expect(catalog.outside(1,3,false).spliceFrom(catalog.outside(2,3,false))).toEqual([0,1,1]);
- expect(catalog.outside(0,2,true).spliceFrom(catalog.outside(0,1,true))).toEqual([0,1,1]);
  const row=catalog.at(543),from=row.from+1,edited=new BlockDirectory(body.slice(0,from)+"新"+body.slice(from),catalog,{from,removed:"",inserted:"新"});
  expect(edited.at(543).id).toBe(row.id);
  expect(edited.spliceFrom(catalog)).toEqual([543,1,1]);
@@ -30,12 +132,12 @@ test("目录与切片按真实连续差更新，测高随内容或布局失效",
  expect(undo.move("标题一新",false,8)?.source).toBe("标题一");
 });
 
-test("超长表格、标题和围栏按预算切片，保留跨窗定义",()=>{
+test("超长表格、标题和围栏保留语义块，保留跨窗定义",()=>{
  const source="# "+"长".repeat(10000)+"\n\n|A|B|\n|---|---|\n"+"|中|🌊|\n".repeat(8000)+"\n~~~ts\n"+"🦉".repeat(20000)+"\n~~~";
  const catalog=new BlockDirectory(source);
  for(let index=0;index<catalog.length;index++){
    const row=catalog.at(index);
-   expect(row.source.length<=8192).toBe(true);
+   expect(row.source).toBe(source.slice(row.from,row.to));
    expect(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(row.source)).toBe(false);
  }
  expect(catalog.headings().length).toBe(1);
@@ -114,7 +216,7 @@ test("源码从单窗进入分段后，续写保持原光标和文本",async()=>
  }finally{app.dispose();}
 },15000);
 
-test("巨段按同宽实测切片校准总高，冷跳末段不扩张滚动范围",async()=>{
+test("巨段按实测正文高度定位，冷跳末段不扩张滚动范围",async()=>{
  const app=await open("./WindowWitness.tsx",{width:406,height:740,platform:"windows",clock:{},host:{handlers:{ready:true}}});
  const clock=app.clock!;
  clock.pause();
@@ -148,7 +250,7 @@ test("巨段按同宽实测切片校准总高，冷跳末段不扩张滚动范�
  }finally{app.dispose();}
 },15000);
 
-test("巨段首片扣除顶距，后续活动片占满列表视口",async()=>{
+test("巨段跨越旧切点保持同一个输入面及顶距",async()=>{
  const app=await open("./WindowWitness.tsx",{width:440,height:820,platform:"web",host:{handlers:{ready:true}}});
  try{
    await app.host.send("source",JSON.stringify({text:"潮汐".repeat(8200),mode:"live"}));
@@ -157,7 +259,15 @@ test("巨段首片扣除顶距，后续活动片占满列表视口",async()=>{
      await app.wait(160);
      const body=app.layout("id:markdown-body")!,input=app.layout("id:markdown-input")!;
      expect(input.clipped||input.hidden).toBe(false);
-     expect(input.height).toBe(body.height-(offset===0?16:0));
+     const pending=app.layoutTree(),surfaces=[],axes=[];
+     while(pending.length){
+       const node=pending.pop()!;
+       if(node.testID==="markdown-input")surfaces.push(node);
+       if(node.type==="scroll"||node.type==="list")axes.push(node);
+       pending.push(...node.children);
+     }
+     expect(surfaces.length).toBe(1);
+     expect(axes.length).toBe(1);
      expect(Math.abs(input.y+input.height-body.y-body.height)<=1).toBe(true);
    }
  }finally{app.dispose();}
@@ -212,7 +322,7 @@ test("三处原生阅读锚点逐帧保持，滚轮连续向下",async()=>{
  }finally{app.dispose();}
 },20000);
 
-test("编辑段与前后文共享实测几何，滚动到中间再编辑和切段",async()=>{
+test("整篇编辑不挂列表，切换光标不改滚动位置",async()=>{
  const app=await open("./WindowWitness.tsx",{width:860,height:680,platform:"windows",clock:{},host:{handlers:{ready:true}}});
  const clock=app.clock!;
  clock.pause();
@@ -239,8 +349,8 @@ test("编辑段与前后文共享实测几何，滚动到中间再编辑和切�
      await app.host.send("geometry");
      const geometry=app.host.posts().at(-1)!.data as {splices:number;retained:number;replacements:number};
      console.log(JSON.stringify({row,start,edit,switchRow,geometry}));
-     expect(geometry.splices>0&&geometry.retained>0).toBe(true);expect(geometry.replacements).toBe(0);
-     expect([...edit,...switchRow].every(frame=>Math.abs(frame.y-start.y)<=1)).toBe(true);
+     expect(geometry.splices).toBe(0);expect(geometry.replacements).toBe(0);
+     expect([...edit,...switchRow].every(frame=>Math.abs(frame.scroll-start.scroll)<=1)).toBe(true);
    }
  }finally{app.dispose();}
 },20000);

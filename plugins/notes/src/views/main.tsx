@@ -1,4 +1,4 @@
-import {platform,View,Text,signal,cleanup,effect,untracked,type InputRef,type ViewRef} from "nsh";
+import {platform,View,Text,signal,computed,cleanup,effect,untracked,type InputRef,type ViewRef} from "nsh";
 import {Input} from "../../../../apps/ui/FormControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {translate} from "../../i18n/messages.mts";
@@ -212,16 +212,17 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
    <NoteReferences api={api} fileId={id()} locale={p.locale} touch={touch()} open={open} hover={(target,node)=>{if(!touch())hover?.enter(target,node);}} leave={()=>hover?.leave()}/>
    <View class="flex-1"/>{prefs.values().show_char_count&&reader.count(value)!==undefined&&<Text style={{fontSize:12,color:theme()["text-muted"]}}>{reader.count(value)} {zh?"字符":"characters"}</Text>}{status()}</View>;
  }
+ const hasDocument=computed(()=>!!id());
  const content=()=><Editor embedded touch={touch()} locale={p.locale} resetToken={id()} label={t("markdownContent")} bind={editor.set}
    fontSize={prefs.typography().fontSize} lineHeight={prefs.typography().lineHeight} countEnabled={!compact&&prefs.values().show_char_count}
    stream={reader.stream()} onNavigate={reader.navigate} onWindowEdge={reader.edge} onFind={compact?undefined:reader.find}
    options={compact?{mode:"live",toolbar:false}:undefined} modeTarget={compact?undefined:modes.set} outlineTarget={compact?undefined:outline.set} outlineQuery={query()} onOutlineNavigate={()=>navigation.set(false)}
    status={compact?undefined:status} tools={compact?undefined:resources.tools} readingInset={compact?0:inset()} visible={visible()} count={compact?false:count}
-   source={draft.body()} onAdopt={draft.adopt} onDiverge={draft.edit} onChange={draft.edit} onFocusChange={draft.focus} readOnly={controlsDisabled()} onCompositionChange={active=>active?draft.composing.set(true):draft.resume()}
+   source={draft.body()} onAdopt={draft.adopt} onDiverge={draft.edit} onChange={draft.edit} onFocusChange={draft.focus} readOnly={controlsDisabled()||!!current()?.window} onCompositionChange={active=>active?draft.composing.set(true):draft.resume()}
    onLink={resources.link} onFiles={resources.files} onSave={draft.save} image={resources.image} onHoverLink={hoverLink} completions={resources.completions}/>;
  if(compact)return <View class="flex-1" style={{padding:16,gap:8}}>
-  {id()?<><View role="button" focusable accessibilityLabel={title()} onPress={()=>compact.open(id())} class="flex-row items-center" style={{gap:8,paddingVertical:4}}><DocumentIcon value={icon()}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontWeight:600,color:theme().text}}>{title()}</Text></View>
-   {content()}{(draft.problem()||draft.pending()||p.readOnly)&&status()}</>:draft.problem()?<Button label={t("retry")} press={()=>draft.select(compact.id)}/>:<Text style={{color:theme().text}}>{t("loading2")}</Text>}
+  {hasDocument()?<><View role="button" focusable accessibilityLabel={title()} onPress={()=>compact.open(id())} class="flex-row items-center" style={{gap:8,paddingVertical:4}}><DocumentIcon value={icon()}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontWeight:600,color:theme().text}}>{title()}</Text></View>
+   {content()}{(draft.problem()||draft.pending()||current()?.window||p.readOnly)&&status()}</>:draft.problem()?<Button label={t("retry")} press={()=>draft.select(compact.id)}/>:<Text style={{color:theme().text}}>{t("loading2")}</Text>}
  </View>;
  const showTree=()=>!single()||navigation()||!id(),showDocument=()=>!single()||!!id()&&!navigation();
  const sidebarWidth=()=>Math.min(width()*.55,sidebar());
@@ -246,7 +247,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
   <View class="flex-1" ref={node=>documentPane=node} focusable={documentFocus()} onBlur={()=>documentFocus.set(false)} onLayout={event=>documentWidth.set(event.bounds.size.width)} style={{flexDirection:"column",display:showDocument()?"flex":"none",backgroundColor:theme()["editor-bg"],overflow:"hidden"}}
    onTouchStart={event=>edge=single()&&event.pageX<=24?{x:event.pageX,y:event.pageY,id:event.identifier}:undefined}
    onTouchEnd={event=>{if(edge&&event.identifier===edge.id&&event.pageX-edge.x>60&&Math.abs(event.pageY-edge.y)<40)void back();edge=undefined;}} onTouchCancel={()=>edge=undefined}>
-   {id()?<View class="flex-1" style={{flexDirection:"column"}}>
+   {hasDocument()?<View class="flex-1" style={{flexDirection:"column"}}>
     <View style={{paddingLeft:reading()?Math.max(8,inset()-45):inset(),paddingRight:width()<=680?12:20,paddingTop:single()?0:width()<=680?16:20,paddingBottom:single()?0:width()<=680?8:4,gap:single()?0:4}}>
      <View class="flex-row items-center" style={{gap:8,minHeight:single()?44:0}}>
       {single()&&<Button variant="icon" icon="reeflat-chevron-left" label={t("noteNavigation")} height={touch()?44:32} width={touch()?44:32} press={()=>void back()}/>}

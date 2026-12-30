@@ -5,6 +5,7 @@ import {RowHeights} from "./scroll";
 import type {EditorMode} from "../editor-options";
 
 function Witness(){
+ const identity=signal(0);
  const mode=signal<EditorMode>("preview"),source=signal(""),origin=signal(0),locked=signal(true),font=signal(15),leading=signal(1.8),inset=signal(0),image=signal(48);
  let editor:MarkdownHandle,bindings=0,writes=0,readings=0;
  const measured=new Set<number>(),record=RowHeights.prototype.set,diff=BlockRows.prototype.spliceFrom;
@@ -30,6 +31,7 @@ function Witness(){
  cleanup(host.on("baseline",()=>{geometry.splices=0;geometry.replacements=0;geometry.retained=0;}));
  cleanup(host.on("source",request=>{
    const next=JSON.parse(String(request));
+   if(next.identity)identity.set(next.identity);
    if(next.mode)mode.set(next.mode);
    if(typeof next.start==="number")origin.set(next.start);
    source.set(next.text);locked.set(!!next.locked);
@@ -51,7 +53,7 @@ function Witness(){
    requestAnimationFrame(next);
  }));
  return <View class="flex-1">
-  <Editor bind={current=>{editor=current;bindings++;}} embedded options={{mode:mode(),toolbar:false}}
+  <Editor resetToken={identity()} bind={current=>{editor=current;bindings++;}} embedded options={{mode:mode(),toolbar:false}}
    label="阅读" source={source()} stream={{id:"one",revision:1,start:origin(),complete:!locked()}} readOnly={locked()}
    fontSize={font()} lineHeight={leading()} readingInset={inset()} onChange={value=>{source.set(value);writes++;}}
    image={()=><View style={{width:96,height:image()}}/>}/>

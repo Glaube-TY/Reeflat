@@ -76,6 +76,7 @@ export function noteReader(api:NotesClient,draft:ReturnType<typeof noteDraft>,ed
  function status(){
   if(draft.reading())return (zh?"只读 · 正在加载":"Read only · Loading")+(draft.progress()===null?"":" "+draft.progress()+"%");
   if(draft.turning())return zh?"正在读取相邻段落":"Reading paragraphs";
+  if(current()?.window)return zh?"超大文档 · 分区只读，可查找定位":"Large document · Read-only ranges, search available";
   if(scanning()&&!draft.pending())return zh?"正在补齐大纲":"Indexing headings";
   return "";
  }

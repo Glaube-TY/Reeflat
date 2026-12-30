@@ -1,6 +1,6 @@
 import { TextView } from "nsh/base";
 import type { ReadonlyListSource } from "nsh";
-export interface BlockSpan {from:number;to:number;source:string;kind:string;id:number;continued?:boolean}
+export interface BlockSpan {from:number;to:number;source:string;kind:string;id:number}
 export interface Heading {from:number;end:number;to:number;level:number;text:string;id:number;children:boolean}
 type Page={index:number;shift:number;rows:BlockSpan[];definitions:string[]};
 type Delta={from:number;removed:string;inserted:string};
@@ -73,22 +73,8 @@ function scan(source:string,start:number){
 
 function appendBlock(page:Page,block:Parsed,value:string,identity?:(offset:number)=>number){
   if(block.defines&&block.kind!=="codeBlock")page.definitions.push(value);
-  for(let at=0;at<value.length;){
-    let to=value.length;
-    const sliced=to-at>8192;
-    if(sliced){
-      to=at+4096;
-      const split=value.slice(at+1025,to).lastIndexOf("\n");
-      if(split>=0)to=at+1026+split;
-      while(to>at+1024&&(/[\uDC00-\uDFFF]/.test(value[to])||value[to-1]==="\r"&&value[to]==="\n"||
-        /[\u200d]/.test(value[to-1])||/^[\p{M}\u200d\u{1f3fb}-\u{1f3ff}]/u.test(value.slice(to,to+2))))to--;
-      if(/[\uDC00-\uDFFF]/.test(value[to]))to--;
-    }
-    const from=block.from+at;
-    page.rows.push({from,to:block.from+to,kind:at&&block.kind==="heading"?"paragraph":block.kind,
-      id:identity?.(from)??++sequence,source:value.slice(at,to),continued:sliced||at!==0});
-    at=to;
-  }
+  if(value)page.rows.push({from:block.from,to:block.from+value.length,kind:block.kind,
+    id:identity?.(block.from)??++sequence,source:value});
 }
 
 export function streamedDirectory(){
@@ -124,46 +110,31 @@ export function streamedDirectory(){
 
 function pageStart(page:Page){return page.rows[0].from+page.shift;}
 
-type Portion={start:number;length:number;single?:BlockSpan};
 type Continuity={version:number;prefix:number;suffix:number};
 type Prior=readonly BlockSpan[]|ReadonlyListSource<BlockSpan>;
 export type BlockSplice=readonly [number,number,number];
 
 export class BlockRows {
-  readonly length:number;
-  constructor(readonly catalog:BlockDirectory,readonly portions:readonly Portion[]){
-    this.length=portions.reduce((total,part)=>total+part.length,0);
-  }
-  private cursor(index:number){
-    for(const part of this.portions){
-      if(index<part.length)return {part,index};
-      index-=part.length;
-    }
-    throw RangeError("block index");
-  }
+  constructor(readonly catalog:BlockDirectory,readonly start:number,readonly length:number){}
   at(index:number){
-    const {part,index:offset}=this.cursor(index);
-    return part.single??this.catalog.at(part.start+offset);
+    if(index<0||index>=this.length)throw RangeError("block index");
+    return this.catalog.at(this.start+index);
   }
-  index(offset:number){return floorIndex(this.length,i=>this.at(i).from<=offset);}
   spliceFrom(previous:Prior):BlockSplice|undefined{
     const old=previous instanceof BlockDirectory?previous.range(0,previous.length):previous;
     if(!(old instanceof BlockRows))return;
     const same=this.catalog===old.catalog,proof=this.catalog.previous;
     if(!same&&proof?.version!==old.catalog.version)return;
     const match=(i:number,j:number,back:boolean)=>{
-      const left=this.cursor(i),right=old.cursor(j);
-      if(!left.part.single&&!right.part.single){
-        const a=left.part.start+left.index,b=right.part.start+right.index;
-        const head=same?this.catalog.length:proof!.prefix,tail=same?0:proof!.suffix;
-        let common=0;
-        if(a===b&&a<head)common=back?a+1:head-a;
-        else if(this.catalog.length-a===old.catalog.length-b&&a>=this.catalog.length-tail)
-          common=back?a+1-this.catalog.length+tail:this.catalog.length-a;
-        if(common>0)return Math.min(common,back?left.index+1:left.part.length-left.index,back?right.index+1:right.part.length-right.index);
-      }
-      const a=this.at(i),b=old.at(j);
-      return a.id===b.id&&a.kind===b.kind&&a.continued===b.continued&&a.source===b.source&&a.to-a.from===b.to-b.from?1:0;
+      const a=this.start+i,b=old.start+j;
+      const head=same?this.catalog.length:proof!.prefix,tail=same?0:proof!.suffix;
+      let common=0;
+      if(a===b&&a<head)common=back?a+1:head-a;
+      else if(this.catalog.length-a===old.catalog.length-b&&a>=this.catalog.length-tail)
+        common=back?a+1-this.catalog.length+tail:this.catalog.length-a;
+      if(common>0)return Math.min(common,back?i+1:this.length-i,back?j+1:old.length-j);
+      const left=this.at(i),right=old.at(j);
+      return left.id===right.id&&left.kind===right.kind&&left.source===right.source?1:0;
     };
     const limit=Math.min(this.length,old.length);
     let prefix=0,suffix=0,step=0;
@@ -185,7 +156,7 @@ export class BlockDirectory {
       let prefix=0;
       while(prefix<old.length&&prefix<prepared.length){
         const a=old.at(prefix),b=prepared.at(prefix);
-        if(a.from!==b.from||a.to!==b.to||a.kind!==b.kind||a.source!==b.source||a.continued!==b.continued)break;
+        if(a.from!==b.from||a.to!==b.to||a.kind!==b.kind||a.source!==b.source)break;
         prefix++;
       }
       this.length=prepared.length;this.definitions=prepared.definitions;
@@ -275,28 +246,10 @@ export class BlockDirectory {
     return index>=0?this.at(index):undefined;
   }
   range(start:number,end:number){
-    return new BlockRows(this,[{start,length:Math.max(0,end-start)}]);
+    return new BlockRows(this,start,Math.max(0,end-start));
   }
   spliceFrom(previous:Prior){
     return this.range(0,this.length).spliceFrom(previous);
-  }
-  outside(from:number,to:number,after:boolean){
-    const before=this.index(from-1);
-    const last=this.index(to);
-    const start=last<0?0:this.at(last).to<=to?last+1:last;
-    if(after&&start<this.length){
-      const row=this.at(start);
-      if(row.from<to)return new BlockRows(this,[{start,length:1,single:{...row,from:to,source:this.source.slice(to,row.to)}},{start:start+1,length:this.length-start-1}]);
-    }
-    if(!after&&before>=0){
-      const row=this.at(before);
-      if(row.to>from)return new BlockRows(this,[{start:0,length:before},{start:before,length:1,single:{...row,to:from,source:this.source.slice(row.from,from)}}]);
-    }
-    return after?this.range(start,this.length):this.range(0,before+1);
-  }
-  live(from:number,to:number,slot:BlockSpan){
-    const left=this.outside(from,to,false),right=this.outside(from,to,true);
-    return new BlockRows(this,[...left.portions,{start:left.length,length:1,single:slot},...right.portions]);
   }
   headings(){
     const headings:Heading[]=[],parents:Heading[]=[];
