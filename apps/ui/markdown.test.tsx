@@ -7,8 +7,19 @@ import {toggleFormat,listFormat,quoteFormat,headingLevel,insertBlock,link} from 
 import {chooseWiki,wikiQuery} from "./markdown/completion";
 import {changeTable,markdownTables,tableCellAt,tableCells} from "./markdown/tables";
 import {linkedMarkdown} from "./markdown/preview";
+import {editorMeasurementFamily} from "./markdown/Editor";
 import {lineForOffset,offsetForLine} from "./markdown/scroll";
 import {imageDimension,formatImage,imageSpans,trackImages} from "./markdown/image-format";
+
+test("Android 明暗切换隔离行宽缓存，保留主题字体优先级",()=>{
+ const family='"Noto Sans SC", sans-serif';
+ const measure=(dark:boolean)=>editorMeasurementFamily(family,"android",dark);
+ expect(measure(false)).toBe(family);
+ expect(measure(true).startsWith(family+",")).toBe(true);
+ expect(measure(true)).not.toBe(measure(false));
+ expect(measure(false)).toBe(family);
+ for(const os of ["windows","web","ios"])expect(editorMeasurementFamily(family,os,true)).toBe(family);
+});
 
 test("UTF-16 格式选区、标题和离线双链补全",()=>{
  const before="🌊中";expect(toggleFormat(before,{anchor:2,head:3},"bold").source).toBe("🌊**中**");

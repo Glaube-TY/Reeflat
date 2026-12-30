@@ -1,4 +1,4 @@
-import { fontScale, keymap, List, computed, untracked, Image, View, Text, Scroll, signal, effect, cleanup, type ViewRef, type ListRef } from "nsh";
+import { colorScheme, platform, fontScale, keymap, List, computed, untracked, Image, View, Text, Scroll, signal, effect, cleanup, type ViewRef, type ListRef } from "nsh";
 import {Editor as Surface,type EditorRef,type TextViewImage} from "nsh/base";
 import {documentText} from "./session";
 import {livePreview,toggleTask} from "./live";
@@ -22,6 +22,10 @@ import {changeTable,markdownTables,tableCellAt,type TableAction} from "./tables"
 import {footnote} from "./references";
 import {chooseWiki,wikiQuery} from "./completion";
 
+
+export function editorMeasurementFamily(family:string,os:string,dark:boolean){
+  return os==="android"&&dark?family+", system-ui":family;
+}
 
 const modeIcons={source:"reeflat-square-code",live:"reeflat-notes",preview:"reeflat-eye",split:"reeflat-split"} as const;
 const modeNames={source:"markdown.sourceMode",live:"markdown.livePreview",preview:"markdown.previewMode",split:"markdown.splitView"};
@@ -73,7 +77,10 @@ function EditorDocument(props:SharedEditorProps){
   const origin=()=>windowInfo?.start??0;
   const transition=signal<BlockDirectory|undefined>();
   const references=(value:string)=>directory().references(value,props.stream?.definitions);
-  const typography=computed(()=>bodyType(props.fontSize,props.lineHeight));
+  const typography=computed(()=>{
+    const type=bodyType(props.fontSize,props.lineHeight);
+    return {...type,fontFamily:editorMeasurementFamily(type.fontFamily,platform.os,colorScheme()==="dark")};
+  });
   const metric=(pane:string)=>{
     const {fontFamily,fontSize,lineHeight}=typography();
     return [mode(),pane,width,fontFamily,fontSize,lineHeight,fontScale()].join("|");
