@@ -145,13 +145,20 @@ fn inline(assets: &Value) -> Result<String> {
     }
     Ok(digest.finish())
 }
+fn verify_recorded_targets(db: &Connection, source: impl Read, blob: &Blob) -> Result<()> {
+    for asset in extract(&mut json!({}), source, blob)? {
+        require(baseline_target(db, &asset)?, MISSING)?;
+    }
+    Ok(())
+}
+
 fn verify_document(
     path: &Path,
     db: &Connection,
     unit: &Unit,
     file: &Change,
     version: &Change,
-    expected: String,
+    expected: Option<String>,
 ) -> Result<()> {
     let object = unit
         .changes
@@ -187,18 +194,22 @@ fn verify_document(
             contents.len() <= 87384 && object.blobs.is_empty(),
             INTEGRITY,
         )?;
-        fingerprint(
-            B64.decode(contents).map_err(|_| INTEGRITY)?.as_slice(),
-            &blob,
-        )?
+        let bytes = B64.decode(contents).map_err(|_| INTEGRITY)?;
+        if expected.is_none() {
+            return verify_recorded_targets(db, bytes.as_slice(), &blob);
+        }
+        fingerprint(bytes.as_slice(), &blob)?
     } else {
         require(
             object.blobs.as_slice() == std::slice::from_ref(&blob),
             INTEGRITY,
         )?;
+        if expected.is_none() {
+            return verify_recorded_targets(db, verified_object(path, &blob)?, &blob);
+        }
         body_digest(path, &blob)?
     };
-    require(actual == expected, INTEGRITY)
+    require(Some(actual) == expected, INTEGRITY)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -341,6 +352,35 @@ pub(in crate::workspace::sync::engine) fn seal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_markdown_requires_intact_body_and_live_attachment_at_replay() -> Result<()> {
+        let (_dir, _proof, root) = crate::workspace::tests::create()?;
+        let state = root.inner.lock().unwrap();
+        let db = &state.db[1];
+        let asset = id()?;
+        let bytes = format!("rf-asset:{asset}");
+        let blob = Blob {
+            sha256: digest(&bytes),
+            bytes: Sequence(bytes.len() as i64),
+        };
+        let verify = || verify_recorded_targets(db, bytes.as_bytes(), &blob);
+        assert_eq!(verify(), Err(MISSING));
+        let mut target = read_entity(db, "platform", "managed-file", &asset)?;
+        target["revision"] = json!("1");
+        target["fields"] =
+            json!({"moduleKey":{"value":"notes"},"path":{"value":"attachments/a.csv"}});
+        store_entity(db, &target)?;
+        verify()?;
+        assert_eq!(
+            verify_recorded_targets(db, vec![0; bytes.len()].as_slice(), &blob),
+            Err(INTEGRITY)
+        );
+        target["deleted"] = json!(true);
+        store_entity(db, &target)?;
+        assert_eq!(verify(), Err(MISSING));
+        Ok(())
+    }
 
     #[test]
     fn markdown_513_duplicates_do_not_hide_a_split_reference() -> Result<()> {
@@ -541,6 +581,7 @@ pub(in crate::workspace::sync::engine) fn load(
     path: &Path,
     db: &Connection,
     unit: &Unit,
+    committed: bool,
 ) -> Result<Vec<Dependency>> {
     let mut heads = BTreeMap::new();
     let mut paired = BTreeSet::new();
@@ -573,10 +614,18 @@ pub(in crate::workspace::sync::engine) fn load(
                     && change.blobs.as_slice() == std::slice::from_ref(&root.blob),
                 INTEGRITY,
             )?;
-            read_pages(verified_object(path, &root.blob)?, &root, &mut heads)?
+            Some(read_pages(
+                verified_object(path, &root.blob)?,
+                &root,
+                &mut heads,
+            )?)
         } else {
             require(change.blobs.is_empty(), INTEGRITY)?;
-            inline(assets)?
+            if committed && !file.fields.contains_key("assetReferences") {
+                None
+            } else {
+                Some(inline(assets)?)
+            }
         };
         verify_document(path, db, unit, file, change, expected)?;
     }

@@ -573,7 +573,7 @@ fn project_checked(
     echo_only: bool,
 ) -> Result<(Option<Committed>, Value)> {
     let mobile = managed::mobile::candidate(db, path, unit)?;
-    let pages = managed::references::load(path, db, unit)?;
+    let pages = managed::references::load(path, db, unit, committed.is_some())?;
     let mut conflict = validate_dependencies(db, unit, &pages)?;
     let mut echo = db
         .prepare_cached("SELECT 1 FROM sync_pending WHERE tx_id=? AND visible<>'reader'")?
