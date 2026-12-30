@@ -21,6 +21,7 @@ fn read_document(
     query["maxTextBytes"] = json!(FRAME);
     let hash = digest(source);
     let body = digest(source.split_once("\n---\n").unwrap().1);
+    let no_markers = !source.contains("[[") && !source.contains("\"rf-asset:");
     let mut restored = String::new();
     file_cache::take();
     loop {
@@ -29,6 +30,7 @@ fn read_document(
         assert_eq!(part["contentHash"], hash);
         if request.is_none() {
             assert_eq!(part["bodyRevision"], body);
+            assert_eq!(part["noReferenceMarkers"] == true, no_markers);
         }
         restored.push_str(part["text"].as_str().unwrap());
         if part["nextOffset"].is_null() {
@@ -60,7 +62,12 @@ fn linear_document_transfer() -> Result<()> {
         4089446,
         4 << 20,
     ] {
-        let source = document(size);
+        let mut source = document(size);
+        if size == 256 << 10 {
+            source.replace_range(FRAME - 1..FRAME + 1, "[[");
+        } else if size == 512 << 10 {
+            source.replace_range(size - 10.., "\"rf-asset:");
+        }
         let file = id()?;
         let request = id()?;
         let command = json!({"requestId":request});

@@ -178,6 +178,9 @@ impl Reader {
         let mut revisions = json!({});
         if markdown && let Ok(source) = &content {
             note_text_revisions(&mut revisions, source);
+            if !source.contains("[[") && !source.contains("\"rf-asset:") {
+                revisions["noReferenceMarkers"] = json!(true);
+            }
         }
         let snapshot = Arc::new(Snapshot { content, revisions });
         let mut cache = pool.lock().unwrap();

@@ -1043,7 +1043,7 @@ async function applyLinks(work,tree,inspectOnly){
  if(!work.scan||work.scan.version!==file.versionId){
   const header=await readNoteHeader(file.fileId,file.revision);
   if(header.file.versionId!==file.versionId)rejectOperation('conflict');
-  const offset=header.fields.bodyOffset;
+  const offset=header.file.noReferenceMarkers===true?file.size:header.fields.bodyOffset;
   work.scan={version:file.versionId,offset,reader:new ReferenceReader(offset,markdownReferences)};
  }
  const scan=work.scan;
