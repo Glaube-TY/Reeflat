@@ -9,6 +9,8 @@ publish = false
 release-rehearsal = []
 
 [dependencies]
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+unicode-segmentation = "1.14"
 reeflat-runner = { path = "../reeflat-runner" }
 ed25519-dalek = { version = "3", default-features = false }
 serde.workspace = true

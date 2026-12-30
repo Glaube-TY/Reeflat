@@ -136,9 +136,12 @@ pub(super) fn limit(v: &Value, revision: &str, unclaimed: bool) -> AccountResult
     for d in &devices {
         let platform = string(d, "platform");
         validate(
-            shape(d, "id displayName platform lastSeenAt", "currentHub online")
-                && (d.get("currentHub").is_none()
-                    || d["currentHub"].is_boolean() && d["online"].is_boolean())
+            shape(
+                d,
+                "id displayName platform lastSeenAt currentHub online",
+                "",
+            ) && d["currentHub"].is_boolean()
+                && d["online"].is_boolean()
                 && valid_name(string(d, "displayName"))
                 && (1..=30).contains(&platform.len())
                 && platform
@@ -157,56 +160,102 @@ pub(super) fn limit(v: &Value, revision: &str, unclaimed: bool) -> AccountResult
         request: String::new(),
     })
 }
+pub(super) fn profile(value: Value) -> AccountResult<Value> {
+    let digits = string(&value, "accountNo").as_bytes();
+    validate(
+        shape(&value, "displayName accountNo", "")
+            && display_name(&value)
+            && digits.len() == 10
+            && digits[0] != b'0'
+            && digits.iter().all(u8::is_ascii_digit),
+    )?;
+    Ok(value)
+}
+
+pub(super) fn safe_revision(value: &Value) -> bool {
+    value
+        .as_u64()
+        .is_some_and(|revision| revision <= 9_007_199_254_740_991)
+}
+
+pub(super) fn named(value: &Value, source: &str, revision: &str) -> bool {
+    valid_name(string(value, "displayName"))
+        && matches!(string(value, source), "auto" | "manual")
+        && safe_revision(&value[revision])
+}
+
 pub(super) fn devices(v: &Value) -> AccountResult<Value> {
-    let mut result = json!({});
-    for (key, id) in [
-        ("installations", "installationId"),
-        ("sessions", "installationId"),
-        ("workspaceDevices", "deviceId"),
-    ] {
-        let mut list = vec![];
-        for row in rows(v, key, 4096)? {
-            let session = key == "sessions";
-            let mut item = project(
-                &row,
-                &format!(
-                    "{id} lastActiveAt current {}",
-                    if session { "" } else { "platform label" }
-                ),
-            )?;
-            validate(
-                item["current"].is_boolean()
-                    && (if id == "deviceId" {
-                        is_id(string(&item, id))
-                    } else {
-                        session && item[id].is_null() || installation_id(string(&item, id))
-                    }),
-            )?;
-            stamp(&item["lastActiveAt"])?;
-            if !session {
-                validate(masked(string(&item, "label"), 4) && item["platform"].is_string())?;
-                if !matches!(
-                    string(&item, "platform"),
-                    "windows" | "macos" | "linux" | "android" | "ios" | "docker" | "web"
-                ) {
-                    item["platform"] = json!("other")
-                }
-            }
-            if key == "installations" && row.get("displayName").is_some() {
-                validate(
-                    valid_name(string(&row, "displayName"))
-                        && row["online"].is_boolean()
-                        && row["currentHub"].is_boolean(),
-                )?;
-                item["label"] = row["displayName"].clone();
-                item["online"] = row["online"].clone();
-                item["currentHub"] = row["currentHub"].clone();
-            }
-            list.push(item)
-        }
-        result[key] = json!(list)
+    let flags = &v["truncated"];
+    validate(
+        shape(
+            v,
+            "seatLimit installations sessions workspaceDevices truncated",
+            "",
+        ) && safe_revision(&v["seatLimit"])
+            && number(v, "seatLimit") > 0
+            && shape(flags, "sessions workspaceDevices", ""),
+    )?;
+    for key in ["sessions", "workspaceDevices"] {
+        validate(
+            flags[key].is_boolean()
+                && array(v, key).len() <= 100
+                && (flags[key] != true || array(v, key).len() == 100),
+        )?;
     }
-    Ok(result)
+    for key in ["installations", "sessions", "workspaceDevices"] {
+        let mut seen = BTreeSet::new();
+        let mut current = false;
+        for row in v[key].as_array().ok_or(PROTOCOL)? {
+            let id = string(row, "installationId");
+            validate(
+                row["current"].is_boolean()
+                    && (installation_id(id)
+                        || key != "installations" && row["installationId"].is_null()),
+            )?;
+            stamp(&row["lastActiveAt"])?;
+            if key != "workspaceDevices" && row["current"] == true {
+                validate(!current)?;
+                current = true;
+            }
+            if key != "sessions" {
+                validate(
+                    matches!(
+                        string(row, "platform"),
+                        "windows"
+                            | "android"
+                            | "linux"
+                            | "macos"
+                            | "docker"
+                            | "web"
+                            | "ios"
+                            | "other"
+                    ) && valid_name(string(row, "displayName")),
+                )?;
+            }
+            validate(match key {
+                "installations" => {
+                    shape(
+                        row,
+                        "installationId platform displayName nameSource nameRevision currentHub online lastActiveAt current",
+                        "",
+                    ) && named(row, "nameSource", "nameRevision")
+                        && row["currentHub"].is_boolean()
+                        && row["online"].is_boolean()
+                        && seen.insert(id)
+                }
+                "sessions" => shape(row, "installationId lastActiveAt current", ""),
+                _ => {
+                    shape(
+                        row,
+                        "deviceId installationId platform displayName lastActiveAt current",
+                        "",
+                    ) && is_id(string(row, "deviceId"))
+                        && seen.insert(string(row, "deviceId"))
+                }
+            })?;
+        }
+    }
+    Ok(v.clone())
 }
 pub(super) fn methods(v: &Value, account: &Value) -> AccountResult<Value> {
     let mut actions = json!({});
@@ -295,11 +344,20 @@ pub(super) fn term(kind: &str, end: &Value) -> bool {
     }
 }
 pub(super) fn grants(v: &Value, id: &str) -> AccountResult<Value> {
-    validate(v["accountId"] == id && is_id(id))?;
+    validate(
+        shape(v, "accountId effectiveAccess grants redemptions", "")
+            && shape(&v["effectiveAccess"], "selfHostedSync officialCloudHub", "")
+            && v["accountId"] == id
+            && is_id(id),
+    )?;
     let mut result = json!({"effectiveAccess":{}});
     for key in ["selfHostedSync", "officialCloudHub"] {
         let cover = &v["effectiveAccess"][key];
-        validate(key != "officialCloudHub" || cover["purchasable"] == false)?;
+        validate(if key == "officialCloudHub" {
+            shape(cover, "state endsAt purchasable", "") && cover["purchasable"] == false
+        } else {
+            shape(cover, "state endsAt", "")
+        })?;
         let row = project(cover, "state endsAt")?;
         validate(match string(&row, "state") {
             "none" | "permanent" => row["endsAt"].is_null(),
@@ -310,7 +368,7 @@ pub(super) fn grants(v: &Value, id: &str) -> AccountResult<Value> {
     }
     for key in ["grants", "redemptions"] {
         let mut list = vec![];
-        for row in rows(v, key, 30)? {
+        for row in rows(v, key, if key == "grants" { usize::MAX } else { 30 })? {
             let grant = key == "grants";
             let record = project(
                 &row,
@@ -320,14 +378,21 @@ pub(super) fn grants(v: &Value, id: &str) -> AccountResult<Value> {
                     "redemptionId entitlementKey grantType redeemedAt status"
                 },
             )?;
+            validate(
+                record.as_object().map(|fields| fields.len())
+                    == row.as_object().map(|fields| fields.len()),
+            )?;
             if grant {
                 validate(
-                    is_id(string(&record, "grantId"))
+                    matches!(
+                        string(&record, "entitlementKey"),
+                        "self_hosted_sync" | "official_cloud_hub"
+                    ) && is_id(string(&record, "grantId"))
                         && term(string(&record, "grantType"), &record["endsAt"])
                         && matches!(string(&record, "status"), "active" | "expired" | "revoked")
                         && matches!(
                             string(&record, "sourceType"),
-                            "redemption" | "admin_grant" | "migration_backfill"
+                            "redemption" | "admin_grant" | "migration_backfill" | "payment"
                         ),
                 )?;
                 stamp(&record["startsAt"])?;

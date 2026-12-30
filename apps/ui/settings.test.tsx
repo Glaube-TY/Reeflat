@@ -3,7 +3,7 @@ import {activeCredentials} from "./assistant";
 import {requiresNewKey,validWindow} from "./ProviderManager";
 import {externalAgentAvailable} from "./ExternalAgentSettings";
 import {selectAvailableModel} from "../../plugins/assistant/src/ModelPicker";
-import {displayNameValid,installationCode,currentSessionDetail} from "./AccountSettings";
+import {displayNameValid,readableNumber,forDevice} from "./AccountSettings";
 import {secureAddress,updateSize,validPort} from "./ServiceSettings";
 import {hostAppearanceStore} from "./native-appearance";
 import {formatLanBytes,readVersionFrames,stageMergeText} from "./SyncSettings";
@@ -91,21 +91,13 @@ test("端口、HTTPS 地址与账号名边界",()=>{
  expect(displayNameValid("-name")).toBe(false);
 });
 
-test("同名安装的显示编号可辨认，排序不改变选择",()=>{
- const first="old-Windows-K40-12345678",second="new-Android-NAS-12345678",other="other-abcdef09";
- const visible=[first,second,other];
- expect(installationCode(other,visible)).toBe("abcdef09");
- expect(installationCode(first,visible)).not.toBe(installationCode(second,visible));
- expect(installationCode(first,[...visible].reverse())).toBe(installationCode(first,visible));
-});
-
-test("当前账号会话采用真实会话字段与匹配的安装标识",()=>{
- const stamp="2026-12-12T09:32:16Z";
- const sessions=[{installationId:"other",current:false,lastActiveAt:stamp},{installationId:"current",current:true,lastActiveAt:stamp}];
- const installations=[{installationId:"current",label:"•••1234",platform:"windows"}];
- expect(currentSessionDetail(sessions,installations,"zh","已登录")).toBe("•••1234 · "+localTime(stamp,"zh"));
- expect(currentSessionDetail([{installationId:null,current:true,lastActiveAt:stamp}],[],"en","Signed in")).toBe("Signed in · "+localTime(stamp,"en"));
- expect(currentSessionDetail(sessions.filter(session=>!session.current),installations,"zh","已登录")).toBe(undefined);
+test("账号编号分组，空间仅匹配非空安装标识",()=>{
+ expect(readableNumber("1234567890")).toBe("123 456 7890");
+ for(const value of ["","0123456789","123","账户","1234567890A"])expect(readableNumber(value)).toBe("");
+ const row={displayName:"Phone",platform:"android",installationId:"a",deviceId:"d",current:false,lastActiveAt:""};
+ expect(forDevice(row,"a")).toBe(true);
+ expect(forDevice(row,"b")).toBe(false);
+ expect(forDevice({...row,installationId:null},"a")).toBe(false);
 });
 test("共享主题写回与本机偏好隔离",async()=>{
  const writes:string[]=[];
@@ -254,11 +246,11 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.sync.conflicts.list":{items:[{name:"example.md",fileId:"file",fingerprint:"fingerprint",versions:[{transactionId:"local",versionId:"original",size:72<<20,local:true},{transactionId:"remote",size:96<<20,local:false}]}]},
     "platform.sync.conflicts.version":{fileId:"file",size:1,offset:0,nextOffset:null,contentBase64:btoa(input?.transactionId==="local"?"L":input?.transactionId==="remote"?"R":"B")},
     "platform.sync.conflicts.resolve":{requestId:"request",status:"confirmed",published:true},
-    "platform.account.status":{signedIn:sync||switching||initial==="seats-active",supported:sync||switching||initial==="guest"||initial.startsWith("seats-"),entitlements:sync?["selfHostedMultiDevice"]:[]},
+    "platform.account.status":{signedIn:sync||switching||initial==="seats-active",supported:sync||switching||initial==="guest"||initial.startsWith("seats-"),account:{accountId:"hidden-owner",membershipState:"permanent"},entitlements:sync||switching?["selfHostedMultiDevice"]:[]},
     "platform.account.login.limit.status":initial==="seats-limit"?{devices:seatDevices,limit:2}:null,
-    "platform.account.profile.read":{displayName:"Example"},
-    "platform.account.devices.read":{installations:seatDevices.map((seat,index)=>({installationId:seat.id,label:switching&&switched&&index===1?"新中枢":seat.displayName,platform:seat.platform,current:index===0,currentHub:switching&&index===(switched?1:0),lastActiveAt:seat.lastSeenAt})),sessions:[],workspaceDevices:[]},
-    "platform.account.grants.read":{grants:[],redemptions:[]},
+    "platform.account.profile.read":{displayName:"Example",accountNo:"1234567890"},
+    "platform.account.devices.read":{seatLimit:5,truncated:{sessions:false,workspaceDevices:false},installations:seatDevices.map((seat,index)=>({installationId:seat.id,nameSource:"auto",nameRevision:0,online:true,displayName:switching&&switched&&index===1?"新中枢":seat.displayName,platform:seat.platform,current:index===0,currentHub:switching&&index===(switched?1:0),lastActiveAt:seat.lastSeenAt})),sessions:[],workspaceDevices:[{displayName:"Phone",installationId:seatDevices[1].id,platform:"android",current:false,deviceId:"binding",lastActiveAt:seatTime}]},
+    "platform.account.grants.read":{effectiveAccess:{selfHostedSync:{state:"permanent",endsAt:null}},grants:[{entitlementKey:"self_hosted_sync",status:"active",sourceType:"payment",startsAt:seatTime}],redemptions:[]},
     "platform.agent.settings.read":{context:"ctx",state:1,enabled:true},
     "platform.agent.models.list":[{id:"p",name:"Model",revision:1,modelId:"main",keyMask:"••••",baseUrl:"https://example.invalid",timeoutSeconds:45,models:[{id:"main",efforts:["low"]}]}],
     "platform.agent.models.refresh":{models:[{id:"extra"}]},
@@ -339,6 +331,9 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     return JSON.stringify({ok:true,result});
    }
    if(operationId==="platform.local-api.read")device.push("read");
+   if(initial==="seats-active"&&operationId==="platform.account.installation.name"){
+    writes.push(input);return JSON.stringify({ok:false,code:"installation_name_conflict"});
+   }
    if(initial==="seats-active"&&operationId==="platform.account.profile.read")device.push("profile");
    if(operationId==="platform.local-api.configure")writes.push(input);
    if(operationId==="platform.extensions.trust.set"){writes.push(input);trust=input.value;}
@@ -396,33 +391,33 @@ test("独立存储只清理确认的上传残留，弱存储和无残留时隐�
  for(const initial of ["sync-clean","sync-empty","sync-limited"]){
   const {app,writes}=await settingsApp(1280,initial);
   try{
-   await app.press("id:settings-tab-sync");await app.waitFor("id:高级详情");await app.press("id:高级详情");
-   await app.waitFor("id:分析存储空间");await app.scroll("id:settings-content-sync",1200);await app.press("id:分析存储空间");
+   await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:高级与维护");await app.press("id:高级与维护");
+   await app.waitFor("id:分析存储空间");await app.scroll("id:sync-detail",1200);await app.press("id:分析存储空间");
    await app.waitFor("text:候选 2 项 · 已确认废弃 "+(initial==="sync-empty"?0:1)+" 项");
    expect(writes).toEqual([{context:"ctx",action:"analyze"}]);
    expect(app.shows("id:清理上传残留")).toBe(initial==="sync-clean");
    if(initial!=="sync-clean")continue;
-   await app.scroll("id:settings-content-sync",1200);await app.press("id:清理上传残留");await app.waitFor("id:确认清理");
+   await app.scroll("id:sync-detail",1200);await app.press("id:清理上传残留");await app.waitFor("id:确认清理");
    expect(writes.length).toBe(1);await app.press("id:确认清理");await app.waitFor("text:已移除 1 项 · 已释放 2.0 KiB");
    expect(writes).toEqual([{context:"ctx",action:"analyze"},{context:"ctx",action:"reclaim"}]);
-   await app.scroll("id:settings-content-sync",-1200);await app.press("id:立即同步");await app.waitFor("text:同步清单过大。请分批提交。");
+   await app.scroll("id:sync-detail",-1200);await app.press("id:立即同步");await app.waitFor("text:同步清单过大。请分批提交。");
   }finally{app.dispose();}
  }
 });
-test("未登录时仅引导至个人账号，不请求中枢与存储配置",async()=>{
+test("未登录时仅展示登录卡，不请求中枢与存储配置",async()=>{
  const {app,writes,device}=await settingsApp(1280,"guest");
  try{
-  await app.press("id:settings-tab-sync");await app.waitFor("id:前往登录");
-  expect(app.shows("text:多端同步（端到端加密）")).toBe(true);
-  for(const key of ["text:同步冲突","id:维护窗口","id:高级详情","text:已收到","text:独立存储"])expect(app.shows(key)).toBe(false);
+  await app.press("id:settings-tab-sync");await app.waitFor("id:sync-account");
+  expect(app.shows("text:登录 Reeflat")).toBe(true);
+  for(const key of ["text:同步冲突","id:维护窗口","id:高级与维护","text:已收到","text:独立存储"])expect(app.shows(key)).toBe(false);
   expect(device).toEqual([]);expect(writes).toEqual([]);
-  await app.press("id:前往登录");await app.waitFor("id:登录");
+  await app.press("id:sync-account");await app.waitFor("id:登录");
  }finally{app.dispose();}
 });
 test("首次开启需二次确认密码，已有中枢只请求一次密码",async()=>{
  const {app,writes}=await settingsApp(1280,"sync-first");
  try{
-  await app.press("id:settings-tab-sync");await app.waitFor("text:数据中枢");await app.press("text:数据中枢");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("text:数据中枢");await app.press("text:数据中枢");
   await app.waitFor("id:将此设备设为数据中枢");
   expect(app.shows("id:维护窗口")).toBe(false);
   await app.type("id:设置同步密码（至少 8 位）","example-A");
@@ -434,14 +429,14 @@ test("首次开启需二次确认密码，已有中枢只请求一次密码",asy
  }finally{app.dispose();}
  const join=await settingsApp(1280,"sync-join");
  try{
-  await join.app.press("id:settings-tab-sync");await join.app.waitFor("id:输入同步密码并加入已有空间");
+  await join.app.press("id:settings-tab-sync");await join.app.waitFor("text:Example");await join.app.press("id:sync-space");await join.app.waitFor("id:输入同步密码并加入已有空间");
   expect(join.app.shows("id:确认同步密码")).toBe(false);expect(join.writes).toEqual([]);
  }finally{join.app.dispose();}
 });
 for(const strength of ["weak","strong","strong-dark"])test("独立存储实测兼容性后才允许预览 "+strength,async()=>{
  const {app,writes}=await settingsApp(1280,"sync-"+strength);
  try{
-  await app.press("id:settings-tab-sync");await app.waitFor("id:服务地址");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:服务地址");
   expect(app.shows("id:预览已有空间")).toBe(false);
   await app.type("id:服务地址","https://example.invalid/dav");expect(app.value("id:服务地址")).toBe("https://example.invalid/dav");
   await app.type("id:用户名","sample");await app.type("id:存储服务密码","sample");
@@ -455,16 +450,16 @@ for(const strength of ["weak","strong","strong-dark"])test("独立存储实测�
   }
   expect(app.spanStyle("text:强兼容 · 支持多端同步").color).toBe(strength==="strong-dark"?"#6ee2a2ff":"#137344ff");
   if(strength==="strong-dark")return;
-  await app.scroll("id:settings-content-sync",1200);await app.type("id:同步密码","example-A");await app.press("id:预览已有空间");
+  await app.scroll("id:sync-detail",1200);await app.type("id:同步密码","example-A");await app.press("id:预览已有空间");
   await app.waitFor("text:Shared");expect(writes.length).toBe(2);
-  await app.scroll("id:settings-content-sync",1200);await app.press("id:确认加入");await app.waitUntil(()=>writes.length===3);
+  await app.scroll("id:sync-detail",1200);await app.press("id:确认加入");await app.waitUntil(()=>writes.length===3);
   expect(writes[2]).toEqual({...(writes[1] as object),action:"join",digest:"root"});
  }finally{app.dispose();}
 });
 test("等待其他设备切换时只能刷新，不能代为续办",async()=>{
  const {app,writes}=await settingsApp(1280,"sync-waiting");
  try{
-  await app.press("id:settings-tab-sync");await app.waitFor("text:正在完成同步方式切换。");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("text:正在完成同步方式切换。");
   expect(app.shows("id:重试")).toBe(false);
   expect(app.shows("id:重新读取")).toBe(true);
   expect(writes).toEqual([]);
@@ -473,7 +468,7 @@ test("等待其他设备切换时只能刷新，不能代为续办",async()=>{
 test("独立存储回迁确认前仅允许重新核对，确认后直接继续",async()=>{
  const {app,writes}=await settingsApp(1280,"sync-check-return");
  try{
-  await app.press("id:settings-tab-sync");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");
   await app.waitFor("id:重新核对");
   expect(app.shows("id:重试")).toBe(false);
   expect(app.shows("id:继续同步")).toBe(false);
@@ -487,12 +482,12 @@ test("改密与对端重新解锁分别提交，详情默认折叠",async()=>{
  for(const unlock of [false,true]){
   const {app,writes}=await settingsApp(1280,unlock?"sync-unlock":"sync-rotate");
   try{
-   await app.press("id:settings-tab-sync");await app.waitFor("text:我的同步设备");
+   await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:高级与维护");
    expect(app.shows("id:维护窗口")).toBe(false);
    if(unlock){
     await app.waitFor("text:同步密码已更新，请输入新同步密码继续同步");
     await app.type("id:新同步密码","example-B");await app.press("id:继续同步");
-    await app.waitFor("text:已同步");
+    await app.waitFor("text:已连接");
     expect(writes).toEqual([{context:"ctx",action:"unlock",password:"example-B"}]);
    }else{
     await app.press("id:修改同步密码");await app.waitFor("id:当前同步密码");
@@ -506,9 +501,9 @@ test("改密与对端重新解锁分别提交，详情默认折叠",async()=>{
 test("旧存储只引导新空间，不提供原地接入",async()=>{
  const {app,writes}=await settingsApp(1280,"sync-retired-storage");
  try{
-  await app.press("id:settings-tab-sync");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");
   await app.waitFor("text:旧版存储同步已停用。本机数据已保留。请新建数据空间后重新连接。");
-  for(const selector of ["text:独立存储","text:数据中枢","id:继续同步","id:高级详情"])expect(app.shows(selector)).toBe(false);
+  for(const selector of ["text:独立存储","text:数据中枢","id:继续同步","id:高级与维护"])expect(app.shows(selector)).toBe(false);
   expect(writes).toEqual([]);
  }finally{app.dispose();}
 });
@@ -520,7 +515,7 @@ for(const [code,message] of [
 ])test("改密失败仅在旧密码明确不符时就近报错并恢复焦点 "+code,async()=>{
  const {app,writes}=await settingsApp(1280,"sync-rotate-"+code);
  try{
-  await app.press("id:settings-tab-sync");await app.waitFor("id:修改同步密码");await app.press("id:修改同步密码");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:修改同步密码");await app.press("id:修改同步密码");
   await app.type("id:当前同步密码","example-A");await app.type("id:新同步密码","example-B");await app.type("id:确认新密码","example-B");
   await app.press("id:修改同步密码");await app.waitFor("text:"+message);
   expect(writes.length).toBe(1);
@@ -539,7 +534,7 @@ for(const language of ["zh","en"] as const)test("移交方向与迁移目标明�
  for(const initial of ["sync-online","sync-rotate","sync-moved-hub","sync-moved-storage"]){
   const {app,writes}=await settingsApp(1280,initial,false,undefined,language);
   try{
-   await app.press("id:settings-tab-sync");
+   await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");
    if(initial.startsWith("sync-moved")){
     const hub=initial==="sync-moved-hub";
     await app.waitFor("text:"+(hub?zh?"已切换为数据中枢":"Sync switched to a data hub":zh?"已切换为独立存储":"Sync switched to independent storage"));
@@ -572,8 +567,8 @@ test("局域网流量按原始十进制计数保留精确字节",()=>{
 test("局域网加速遵守关闭偏好，按需刷新与核验本次字节来源",async()=>{
  const {app,writes,device}=await settingsApp(1280,"sync-lan");
  try{
-  const toggle="label:局域网加速",verify="id:核验附件",details="id:高级详情",content="id:settings-content-sync";
-  await app.press("id:settings-tab-sync");await app.waitFor(details);
+  const toggle="label:局域网加速",verify="id:核验附件",details="id:高级与维护",content="id:sync-detail";
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor(details);
   expect(app.shows(toggle)).toBe(false);expect(app.shows(verify)).toBe(false);
   await app.press(details);await app.waitFor(toggle);await app.scroll(content,1600);
   expect(app.accessibility(toggle)?.checked).toBe("false");
@@ -592,7 +587,7 @@ test("核验无可用附件时提示，数据中枢不提供独立存储加速�
  for(const hub of [false,true]){
   const {app,writes}=await settingsApp(1280,hub?"sync-online":"sync-lan-empty");
   try{
-   await app.press("id:settings-tab-sync");await app.waitFor("id:高级详情");await app.press("id:高级详情");await app.scroll("id:settings-content-sync",1600);
+   await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:高级与维护");await app.press("id:高级与维护");await app.scroll("id:sync-detail",1600);
    expect(app.shows("label:局域网加速")).toBe(!hub);expect(app.shows("id:核验附件")).toBe(!hub);
    if(hub){expect(writes).toEqual([]);continue;}
    await app.press("id:核验附件");await app.waitFor("text:暂无已同步的多块附件可核验。");
@@ -605,7 +600,7 @@ test("取消迁移预检和旧位置离线新建均无副作用",async()=>{
   const {app,writes}=await settingsApp(1280,offline?"sync-offline":"sync-online");
   try{
    const action=offline?"id:以本机副本新建空间":"id:切换同步方式";
-   await app.press("id:settings-tab-sync");await app.waitFor(action);await app.press(action);
+   await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor(action);await app.press(action);
    await app.waitFor(offline?"id:确认新建独立空间":"text:待发送 0 项 · 冲突 0 项");
    await app.keyboard.press("escape");
    expect(writes).toEqual([]);
@@ -615,10 +610,10 @@ test("取消迁移预检和旧位置离线新建均无副作用",async()=>{
 test("确认新建后显示独立空间位置，不重复创建",async()=>{
  const {app,writes}=await settingsApp(1280,"sync-offline");
  try{
-  await app.press("id:settings-tab-sync");await app.waitFor("id:以本机副本新建空间");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:以本机副本新建空间");
   await app.press("id:以本机副本新建空间");await app.waitFor("id:确认新建独立空间");
   await app.press("id:确认新建独立空间");await app.waitFor("text:example-directory");
-  expect(app.shows("id:复制空间标识")).toBe(true);
+  expect(app.shows("id:复制空间标识")).toBe(false);
   expect(app.shows("id:以本机副本新建空间")).toBe(false);
   expect(writes).toEqual([{context:"ctx",action:"copy"}]);
  }finally{app.dispose();}
@@ -626,10 +621,10 @@ test("确认新建后显示独立空间位置，不重复创建",async()=>{
 for(const role of ["hub","client"])test("空选不切主，重登后仅显式恢复 "+role,async()=>{
  const {app,writes}=await settingsApp(1280,"resume-"+role);
  try{
-  await app.press("id:settings-tab-account");
-  await app.waitFor("text:已占用的安装席位：2");
-  expect(app.shows("id:切为中枢")).toBe(false);
   await app.press("id:settings-tab-sync");
+  await app.waitFor("text:已登录 2 / 5 台设备");
+  expect(app.shows("id:设为数据中枢")).toBe(false);
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");
   await app.waitFor("id:重新授权并恢复同步");
   expect(writes).toEqual([]);
   await app.press("id:重新授权并恢复同步");
@@ -641,7 +636,7 @@ for(const role of ["hub","client"])test("空选不切主，重登后仅显式恢
 for(const [reason,message] of [["denied","账号服务拒绝绑定此空间设备。同步已暂停，本地数据仍保留。"],["legacy","账号服务尚不支持设备恢复。"],["revoked","无法恢复此设备。请核对原账号和设备授权。"]])test("空间设备恢复失败时保留入口 "+reason,async()=>{
  const {app,writes}=await settingsApp(1280,"resume-hub-"+reason);
  try{
-  await app.press("id:settings-tab-sync");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");
   await app.waitFor("id:重新授权并恢复同步");await app.press("id:重新授权并恢复同步");
   await app.waitFor("text:"+message);
   expect(app.shows("id:重新授权并恢复同步")).toBe(true);
@@ -651,11 +646,12 @@ for(const [reason,message] of [["denied","账号服务拒绝绑定此空间设�
 test("并发切主只读核对新代次且不重发",async()=>{
  const {app,writes}=await settingsApp(1280,"switch-race");
  try{
-  await app.press("id:settings-tab-account");
-  await app.waitFor("id:切为中枢");await app.press("id:切为中枢");
-  await app.waitFor("text:正在核对数据并切换中枢…");
+  await app.press("id:settings-tab-sync");
+  await app.waitFor("id:sync-device-1");await app.press("id:sync-device-1");
+  await app.waitFor("id:设为数据中枢");await app.press("id:设为数据中枢");
+  await app.waitUntil(()=>writes.length===1);
   await app.waitFor("text:新中枢");
-  expect(app.shows("id:切为中枢")).toBe(false);
+  expect(app.shows("id:设为数据中枢")).toBe(false);
   expect(writes.length).toBe(1);
   expect(app.shows("text:中枢状态已变化，请刷新设备列表")).toBe(false);
  }finally{app.dispose();}
@@ -663,36 +659,53 @@ test("并发切主只读核对新代次且不重发",async()=>{
 test("账号加载中可立即切走，页签往返不会重读账号",async()=>{
  const {app,device}=await settingsApp(1280,"seats-active");
  try{
-  await app.press("id:settings-tab-account");
+  await app.press("id:settings-tab-sync");
   await app.press("id:settings-tab-network");
   await app.waitFor("id:服务端口");
-  await app.press("id:settings-tab-account");
-  await app.waitFor("text:已占用的安装席位：2");
+  await app.press("id:settings-tab-sync");
+  await app.waitFor("text:已登录 2 / 5 台设备");
   await app.press("id:settings-tab-general");
-  await app.press("id:settings-tab-account");
+  await app.press("id:settings-tab-sync");
   expect(device.filter(key=>key==="profile")).toEqual(["profile"]);
  }finally{app.dispose();}
 });
-test("满额接替与已登录释放分别列最近活动，确认前不变更安装",async()=>{
- const timestamp=localTime("2026-12-12T09:32:16Z","zh");
- const rows=["fixture-first-A0001234","fixture-next-A0001234"];
- for(const scenario of ["seats-limit","seats-active"]){
-  const {app,writes}=await settingsApp(1280,scenario);
-  try{
-   await app.press("id:settings-tab-account");
-   await app.waitFor("text:已占用的安装席位：2");
-   const target=scenario==="seats-limit"?rows[0]:rows[1];
-   const detail="android · 最近活动 "+timestamp+" · #"+installationCode(target,rows);
-   await app.waitFor("text:"+detail);
-   const action=scenario==="seats-limit"?"接替此安装":"释放席位";
-   await app.press("id:"+action+(scenario==="seats-limit"?" >> nth=0":""));
-   const effect=scenario==="seats-limit"?"让所选旧安装退出，在此安装上登录？旧安装的本地数据不会删除。":"释放其他安装的席位并结束其会话？不会删除对端的离线本地副本。";
-   await app.waitFor("text:Reeflat · "+detail+" · "+effect);
+test("满额登录先确认，取消后不退出其他设备",async()=>{
+ const {app,writes}=await settingsApp(1280,"seats-limit");
+ try{
+  await app.press("id:settings-tab-sync");await app.press("id:sync-account");
+  await app.waitFor("text:设备上限 2");await app.press("id:接替此设备 >> nth=0");
+  await app.keyboard.press("escape");expect(writes).toEqual([]);
+ }finally{app.dispose();}
+});
+test("设备改名冲突重读目录，绝不重发过期修改",async()=>{
+ const {app,writes}=await settingsApp(1280,"seats-active");
+ try{
+  await app.press("id:settings-tab-sync");await app.waitFor("id:sync-device-1");
+  await app.press("id:sync-device-1");await app.press("id:重命名设备");await app.type("id:设备名称","家用");
+  await app.press("id:保存");await app.waitFor("text:设备名已变化，请核对后再改名");
+  expect(writes.length).toBe(1);
+  const request=writes[0] as {expectedRevision:number;mode:string;installationId:string};
+  expect(request.mode).toBe("manual");expect(request.expectedRevision).toBe(0);
+  expect(request.installationId).toBe("fixture-next-A0001234");
+ }finally{app.dispose();}
+});
+
+test("账号子页可返回，编号、购买记录和两种设备权限各自独立",async()=>{
+ const {app,writes}=await settingsApp(1280,"seats-active");
+ try{
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");
+  expect(app.shows("id:settings-tab-account")).toBe(false);
+  await app.press("id:sync-account");await app.waitFor("text:123 456 7890");
+  expect(app.shows("text:hidden-owner")).toBe(false);
+  await app.keyboard.press("escape");await app.waitFor("id:sync-service");
+  await app.press("id:sync-service");await app.waitFor("text:生效中");
+  await app.press("id:sync-back");await app.press("id:sync-device-1");
+  for(const action of ["撤销对此空间的访问","从账号移除此设备"]){
+   await app.waitFor("id:"+action);await app.press("id:"+action);
    await app.keyboard.press("escape");
-   await app.waitUntil(()=>!app.shows("text:Reeflat · "+detail+" · "+effect));
    expect(writes).toEqual([]);
-  }finally{app.dispose();}
- }
+  }
+ }finally{app.dispose();}
 });
 
 test("助理入口按宿主隔离并校验覆盖值、凭据到期和推理档位",()=>{
@@ -764,8 +777,8 @@ test("凭据名称回车只签发一次并可撤销",async()=>{
 test("维护决议失败刷新、退役、显式激活与导入二次确认",async()=>{
  const {app,writes}=await settingsApp(1280,"pending");
  try{
-  await app.press("id:settings-tab-sync");await app.waitFor("id:高级详情");await app.press("id:高级详情");
-  await app.waitFor("id:维护窗口");await app.scroll("id:settings-content-sync",1200);await app.press("id:维护窗口");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:高级与维护");await app.press("id:高级与维护");
+  await app.waitFor("id:维护窗口");await app.scroll("id:sync-detail",1200);await app.press("id:维护窗口");
   const confirm=async(label:string)=>{
    await app.waitFor("id:"+label);
    await app.press("id:"+label);
@@ -789,8 +802,8 @@ test("维护决议失败刷新、退役、显式激活与导入二次确认",asy
 test("退役后按回执另存，取消不导入",async()=>{
  const {app,writes,device}=await settingsApp(1280,"retired");
  try{
-  await app.press("id:settings-tab-sync");await app.waitFor("id:高级详情");await app.press("id:高级详情");
-  await app.waitFor("id:维护窗口");await app.scroll("id:settings-content-sync",1200);await app.press("id:维护窗口");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:高级与维护");await app.press("id:高级与维护");
+  await app.waitFor("id:维护窗口");await app.scroll("id:sync-detail",1200);await app.press("id:维护窗口");
   await app.waitFor("id:导出差异");
   expect(app.shows("id:另存 ZIP")).toBe(false);
   await app.press("id:导出差异");await app.waitFor("id:另存 ZIP");await app.press("id:另存 ZIP");
@@ -1044,8 +1057,8 @@ test("设置窗导航、主题回执、保活草稿与子弹窗关闭",async()=>
  try{
   await app.waitUntil(()=>app.layout("id:settings")?.x===140);
   await app.press("id:settings-tab-data");await app.waitFor("id:打开其他空间");
-  await app.press("id:settings-tab-sync");await app.waitFor("id:高级详情");await app.press("id:高级详情");
-  await app.waitFor("id:维护窗口");await app.scroll("id:settings-content-sync",1200);await app.press("id:维护窗口");
+  await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:高级与维护");await app.press("id:高级与维护");
+  await app.waitFor("id:维护窗口");await app.scroll("id:sync-detail",1200);await app.press("id:维护窗口");
   await app.waitFor("id:导出差异");await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("id:maintenance"));
   expect(writes.length).toBe(0);
   await app.press("id:settings-tab-extensions");
@@ -1073,7 +1086,7 @@ test("直接选版只提交凭据，长文本零正文读取",async()=>{
  for(const [choice,transactionId] of [["保留当前版本","local"],["采用来向版本","remote"]]){
   const {app,writes,versionReads}=await settingsApp();
   try{
-   await app.press("id:settings-tab-sync");
+   await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");
    await app.waitFor("id:查看版本");await app.press("id:查看版本");
    await app.waitFor("id:"+choice);await app.press("id:"+choice);
    await app.waitUntil(()=>writes.length===1);
@@ -1084,7 +1097,7 @@ test("直接选版只提交凭据，长文本零正文读取",async()=>{
 });
 
 test("设置描述表用同一稳定键定位页面与分组",()=>{
- expect(tabs.map(tab=>tab.key).sort()).toEqual(["about","account","agent","api","data","extensions","general","network","sync"]);
+ expect(tabs.map(tab=>tab.key).sort()).toEqual(["about","agent","api","data","extensions","general","network","sync"]);
  expect(new Set(tabs.map(tab=>tab.page)).size).toBe(tabs.length);
  expect(new Set(tabs.map(tab=>tab.group)).size).toBe(4);
  expect(tabs.every(tab=>!!tab.icon&&!!tab.title)).toBe(true);

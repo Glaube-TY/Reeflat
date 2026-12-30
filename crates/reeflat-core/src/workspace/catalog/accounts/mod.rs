@@ -2,6 +2,7 @@ use super::*;
 use crate::account::{Binding as AccountBinding, KeyHistory, timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use reeflat_contract::account::{KeySet, SYNC_CAPABILITY};
+mod device_name;
 mod directory;
 pub(super) use directory::hub_timing;
 mod http;
@@ -255,6 +256,7 @@ impl Accounts {
                 "code.verify" => "action recipient code password",
                 "browser.poll" => "code",
                 "login.replace" | "workspace-device.revoke" => "deviceId",
+                "installation.name" => "mode",
                 "installation.release" => "installationId",
                 "identity.unlink" => "identityId",
                 "profile.update" => "displayName expectedDisplayName",
@@ -269,15 +271,21 @@ impl Accounts {
             if !shape(
                 &input,
                 &format!("context {keys}"),
-                if op == "installation.release" {
+                if op == "installation.name" {
+                    "installationId expectedRevision displayName"
+                } else if op == "installation.release" {
                     "confirmHub"
                 } else {
                     ""
                 },
-            ) || !input
-                .as_object()
-                .is_some_and(|o| o.values().all(Value::is_string))
-                || keys == "requestId" && !is_id(string(&input, "requestId"))
+            ) || !input.as_object().is_some_and(|o| {
+                o.iter().all(|(key, value)| {
+                    value.is_string()
+                        || op == "installation.name"
+                            && key == "expectedRevision"
+                            && safe_revision(value)
+                })
+            }) || keys == "requestId" && !is_id(string(&input, "requestId"))
             {
                 return Err(invalid());
             }
@@ -469,6 +477,7 @@ impl Flow<'_, '_> {
                     | "login/replace"
                     | "login/claim"
                     | "account/identities/unlink"
+                    | "account/installations/name"
                     | "account/installations/release"
                     | "account/workspace-devices/revoke"
             );

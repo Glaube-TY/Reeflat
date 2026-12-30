@@ -53,6 +53,7 @@ impl Failure {
                         | "account_exists"
                         | "rate_limited"
                         | "entitlement_required"
+                        | "device_limit_reached"
                         | "device_not_found"
                         | "data_space_mismatch"
                         | "account_busy"
@@ -73,6 +74,12 @@ impl Failure {
                         | "redemption_rate_limited"
                         | "offline_hub_confirmation_required"
                         | "current_hub_online"
+                        | "authentication_required"
+                        | "installation_name_conflict"
+                        | "installation_not_found"
+                        | "account_profile_conflict"
+                        | "account_display_name_invalid"
+                        | "hub_selection_changed"
                         | "redemption_disabled"
                         | "account_service_unavailable"
                 ) =>
@@ -126,6 +133,13 @@ impl Failure {
                         | "device_restore_busy"
                         | "device_restore_unavailable"
                         | "hub_selection_changed"
+                        | "entitlement_required"
+                        | "authentication_required"
+                        | "device_limit_reached"
+                        | "installation_name_conflict"
+                        | "current_hub_online"
+                        | "account_busy"
+                        | "rate_limited"
                         | "hub_not_found"
                         | "hub_lease_expired"
                         | "space_not_empty"
@@ -211,6 +225,25 @@ fn priority(code: &'static str, start: u8, codes: &[&str]) -> (u8, &'static str)
 }
 #[test]
 fn sync_failures_keep_public_codes() {
+    for code in [
+        "hub_selection_changed",
+        "entitlement_required",
+        "authentication_required",
+        "device_limit_reached",
+        "installation_name_conflict",
+        "current_hub_online",
+    ] {
+        assert_eq!(
+            Failure::Api {
+                code: code.into(),
+                status: 409,
+                unknown: false
+            }
+            .code(),
+            code
+        );
+        assert_eq!(Failure::Cause(code.into()).code(), code);
+    }
     for code in [
         "invalid_sync_configuration",
         "sync_key_unavailable",

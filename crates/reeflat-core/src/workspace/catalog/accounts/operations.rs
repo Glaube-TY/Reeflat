@@ -256,7 +256,11 @@ impl Flow<'_, '_> {
         match op {
             "status" | "login.cancel" => {
                 self.h.accounts.update(&self.stored.value);
-                Ok(status(&self.stored.value, true))
+                let mut result = status(&self.stored.value, true);
+                if signed {
+                    result["suggestedName"] = json!(self.c.vault.name);
+                }
+                Ok(result)
             }
             "login" | "register" => {
                 let email = string(&input, "email").trim();
@@ -386,17 +390,61 @@ impl Flow<'_, '_> {
                     }
                     self.send("profile", input, true)?
                 };
-                if op == "profile.update" && (!shape(&v, "displayName", "") || !display_name(&v)) {
+                if op == "profile.update" {
+                    profile(v).map_err(|_| UNCERTAIN)
+                } else {
+                    profile(v)
+                }
+            }
+            "devices.read" => {
+                let mut overview = devices(&self.request(
+                    &format!("account/devices?dataSpaceId={}", self.h.space),
+                    None,
+                    true,
+                )?)?;
+                overview["suggestedName"] = json!(self.c.vault.name);
+                Ok(overview)
+            }
+            "installation.name" => {
+                let target = match string(&input, "mode") {
+                    "auto" if shape(&input, "mode", "") => {
+                        input["displayName"] = json!(self.c.vault.name);
+                        self.c.vault.installation.clone()
+                    }
+                    "manual" | "reset" => {
+                        let manual = input["mode"] == "manual";
+                        if !shape(
+                            &input,
+                            if manual {
+                                "mode installationId expectedRevision displayName"
+                            } else {
+                                "mode installationId expectedRevision"
+                            },
+                            "",
+                        ) || !installation_id(string(&input, "installationId"))
+                            || !safe_revision(&input["expectedRevision"])
+                        {
+                            return Err(invalid());
+                        }
+                        if manual {
+                            input["displayName"] = json!(
+                                device_name::clean(string(&input, "displayName"))
+                                    .ok_or_else(invalid)?
+                            );
+                        }
+                        string(&input, "installationId").to_owned()
+                    }
+                    _ => return Err(invalid()),
+                };
+                let answer = self.send("account/installations/name", input, true)?;
+                if !shape(&answer, "installationId displayName source revision", "")
+                    || answer["installationId"] != target
+                    || !named(&answer, "source", "revision")
+                {
                     return Err(UNCERTAIN);
                 }
-                validate(display_name(&v))?;
-                project(&v, "displayName")
+                Ok(answer)
             }
-            "devices.read" => devices(&self.request(
-                &format!("account/devices?dataSpaceId={}", self.h.space),
-                None,
-                true,
-            )?),
             "grants.read" => grants(
                 &self.request("account/grants", None, true)?,
                 string(&self.stored.value["account"], "accountId"),

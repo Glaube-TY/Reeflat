@@ -65,6 +65,7 @@ impl SecretProtector for AndroidSecrets {
 }
 use serde_json::{Value, json};
 struct NotificationBridge {
+    name: String,
     vm: JavaVM,
     object: GlobalRef,
 }
@@ -92,6 +93,9 @@ impl NotificationBridge {
     }
 }
 impl reeflat_core::workspace::catalog::Platform for NotificationBridge {
+    fn device_name(&self) -> Option<&str> {
+        Some(&self.name)
+    }
     fn provider_proxy(&self, target: &str) -> Result<Option<String>> {
         let reply = self.invoke("providerProxy", &json!({"target":target}))?;
         Ok((!reply.is_empty()).then_some(reply))
@@ -137,6 +141,7 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_open(
     initialize: jni::sys::jboolean,
     notifications: JObject,
     proxy: JObject,
+    name: JString,
 ) -> jni::sys::jboolean {
     let open = || -> Option<()> {
         let path: String = env.get_string(&path).ok()?.into();
@@ -157,6 +162,7 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_open(
         let root = Root::open(directory, intent, Arc::new(store)).ok()?;
         let notifications = env.new_global_ref(notifications).ok()?;
         let bridge = NotificationBridge {
+            name: env.get_string(&name).ok()?.into(),
             vm: env.get_java_vm().ok()?,
             object: notifications.clone(),
         };

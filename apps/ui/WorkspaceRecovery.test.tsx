@@ -2,7 +2,7 @@ import {test,expect,open} from "nsh/test";
 import {createWorkspaceRecovery} from "./WorkspaceRecovery";
 import {serialize,verifyBaseline,workbenchReceiver,acceptSyncNotice,syncAttention,syncNotice,syncNoticeAction,type Workbench,type SyncNotice} from "./workbench";
 import {actionFailureText} from "./feedback-copy";
-import {settingsReads} from "./AccountSettings";
+import {settingsReads} from "./account-state";
 
 const original="01000000-0000-7000-8000-000000000001";
 const workspaceId="01000000-0000-7000-8000-000000000002";

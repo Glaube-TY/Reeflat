@@ -33,7 +33,7 @@ public final class MainActivity extends Activity {
     private volatile CapsuleNavigation navigation;
     private volatile boolean preparing;
     private volatile boolean foreground;
-    private static native boolean open(String path, AndroidSecrets secrets, boolean initialize, ReeflatNotifications notifications, AndroidNetworkProxy proxy);
+    private static native boolean open(String path, AndroidSecrets secrets, boolean initialize, ReeflatNotifications notifications, AndroidNetworkProxy proxy, String name);
     private static native void close(String path);
     private static native String exchange(String path, String request);
     private static native String launcherIcon(String name,String encoded);
@@ -444,7 +444,7 @@ public final class MainActivity extends Activity {
             File storage = new File(app.getParentFile().getCanonicalFile(), app.getName());
             String path = new File(new File(storage, files.getName()), "reeflat-root").getAbsolutePath();
             AndroidSecrets secrets = new AndroidSecrets(path);
-            if (!open(path,secrets,secrets.initialize,notifications,new AndroidNetworkProxy(getApplicationContext()))) throw new IOException("workspace_open_failed");
+            if (!open(path,secrets,secrets.initialize,notifications,new AndroidNetworkProxy(getApplicationContext()), DeviceName.read(getContentResolver()))) throw new IOException("workspace_open_failed");
             ReeflatAlarmScheduler.rearm(getApplicationContext());
             return path;
         }, root -> {

@@ -89,14 +89,7 @@ impl Vault {
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
             INVALID,
         )?;
-        let name = std::env::var(if cfg!(windows) {
-            "COMPUTERNAME"
-        } else {
-            "HOSTNAME"
-        })
-        .ok()
-        .filter(|n| valid_name(n) && n.len() <= 128)
-        .unwrap_or_else(|| format!("Reeflat {platform}"));
+        let name = device_name::suggestion(options);
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Installation<'a> {

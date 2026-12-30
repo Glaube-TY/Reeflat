@@ -22,9 +22,13 @@ pub(super) fn failure(e: Failure) -> Error {
             Error(code)
         }
         Failure::DeviceLimit => Error("device_limit_reached"),
-        Failure::Api { status: 403, .. } | Failure::Account("entitlement_required") => {
+        Failure::Api { code, .. } if code == "current_hub_online" => Error("current_hub_online"),
+        Failure::Api { code, .. } if code == "account_busy" => Error("account_busy"),
+        Failure::Api { code, .. } if code == "rate_limited" => Error("rate_limited"),
+        Failure::Api { code, .. } if code == "entitlement_required" => {
             Error("entitlement_required")
         }
+        Failure::Account("entitlement_required") => Error("entitlement_required"),
         Failure::Api { status: 409, .. } => Error("hub_selection_changed"),
         _ => UNAVAILABLE,
     }
@@ -134,9 +138,13 @@ impl Host {
                         && ids.insert(key)
                         && shape(
                             item,
-                            "id displayName platform lastSeenAt location",
-                            "availableUntil currentHub online",
+                            "id displayName platform lastSeenAt location currentHub online",
+                            "availableUntil",
                         )
+                        && item["currentHub"].is_boolean()
+                        && item["online"].is_boolean()
+                        && valid_name(string(item, "displayName"))
+                        && stamp(&item["lastSeenAt"]).is_ok()
                 }),
             BAD,
         )?;
@@ -786,7 +794,7 @@ impl Host {
             let seats = overview["installations"].as_array().ok_or(BAD)?;
             let devices = overview["workspaceDevices"].as_array().ok_or(BAD)?;
             let installation = self.vault()?.installation.clone();
-            if devices.len() < 100
+            if overview["truncated"]["workspaceDevices"] == false
                 && seats.iter().any(|entry| {
                     entry["current"] == true && entry["installationId"] == installation
                 })

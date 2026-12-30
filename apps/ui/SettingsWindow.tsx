@@ -8,7 +8,6 @@ import {settingsWidth,message,native,Label,type SettingsScope,type Page,type Con
 import {AgentSettings} from "./AgentSettings";
 import {General,DataSpace} from "./GeneralSettings";
 import {Account} from "./AccountSettings";
-import {Synchronization} from "./SyncSettings";
 import {Extensions,PluginAPI} from "./ExtensionSettings";
 import {Network,About} from "./ServiceSettings";
 
@@ -18,8 +17,7 @@ export const tabs:SettingsTab[]=[
  {key:"agent",title:"settings.section.agent",icon:"reeflat-assistant",page:AgentSettings,group:"settings.app"},
  {key:"extensions",title:"settings.section.extensions",icon:"reeflat-component",page:Extensions,group:"settings.app"},
  {key:"data",title:"settings.section.data",icon:"reeflat-database",page:DataSpace,group:"settings.dataAndSync"},
- {key:"account",title:"account.title",icon:"reeflat-account",page:Account,group:"settings.dataAndSync"},
- {key:"sync",title:"settings.section.sync",icon:"reeflat-sync",page:Synchronization,group:"settings.dataAndSync"},
+ {key:"sync",title:"settings.section.sync",icon:"reeflat-sync",page:Account,group:"settings.dataAndSync"},
  {key:"network",title:"settings.section.network",icon:"reeflat-network",page:Network,group:"settings.accessAndApi"},
  {key:"api",title:"settings.section.api",icon:"reeflat-api",page:PluginAPI,group:"settings.accessAndApi"},
  {key:"about",title:"settings.section.about",icon:"reeflat-info",page:About,group:"settings.product"}
@@ -48,7 +46,8 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  const start=tabs.find(tab=>tab.key===initial)?.key??(narrow()?"":"general");
  const route=signal(start),mountedTabs=new Map(tabs.map(({key})=>[key,signal(key===start)])),width=signal(168),available=signal(false);
  const selected=()=>route()||(narrow()?"":prior),detail=()=>narrow()&&!!selected();
- const scope:SettingsScope={...options,active:selected,select,pending:new Map(),writing:new Set(),update:available.set};
+ const child=signal("");
+ const scope:SettingsScope={...options,syncNavigation:{title:child.set,wide:()=>!narrow()},active:selected,select,pending:new Map(),writing:new Set(),update:available.set};
  const t=message(scope),zh=()=>scope.locale()==="zh";
  const nodes=new Map<string,ViewRef>();
  const preference=sessionProjection<Sidebar>("settings",scope.current().context);
@@ -76,6 +75,7 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  }
  function beforeClose(reason:"outside"|"escape"|"programmatic"){
   if(scope.writing.size)return false;
+  if(reason==="escape"&&selected()==="sync"&&scope.syncNavigation?.back?.())return false;
   if(reason==="escape"&&detail()){select("");return false;}
   if(discard||!dirty(true))return true;
   protect(()=>{discard=true;void layers.dismiss("programmatic");});
@@ -117,15 +117,15 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  function Panel(props:{tab:SettingsTab}){
   const {key,page:Component}=props.tab,mounted=mountedTabs.get(key)!;
   effect(()=>{if(selected()===key)mounted.set(true);});
-  return <View role="tabpanel" accessibilityElementsHidden={selected()!==key} style={{display:selected()===key?"flex":"none",pointerEvents:selected()===key?"auto":"none",flex:1}}>{key==="extensions"?<View testID="settings-content-extensions" style={{flex:1,minHeight:0,width:Math.max(0,size()-2-railWidth()),paddingHorizontal:narrow()?16:28,paddingTop:narrow()?12:16}}>{mounted()&&<Component scope={scope}/>}</View>:<Scroll testID={"settings-content-"+key}>
+  return <View role="tabpanel" accessibilityElementsHidden={selected()!==key} style={{display:selected()===key?"flex":"none",pointerEvents:selected()===key?"auto":"none",flex:1}}>{key==="sync"?mounted()&&<Component scope={scope}/>:key==="extensions"?<View testID="settings-content-extensions" style={{flex:1,minHeight:0,width:Math.max(0,size()-2-railWidth()),paddingHorizontal:narrow()?16:28,paddingTop:narrow()?12:16}}>{mounted()&&<Component scope={scope}/>}</View>:<Scroll testID={"settings-content-"+key}>
    <View style={{width:size()-2-railWidth(),paddingHorizontal:narrow()?16:28,paddingVertical:narrow()?12:16,gap:narrow()?16:20}}>{mounted()&&<Component scope={scope}/>}</View>
   </Scroll>}</View>;
  }
  presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top,beforeClose,initialFocus:focus,returnFocus:()=>requestAnimationFrame(restore),
  content:()=><View role="dialog" style={{flexDirection:narrow()?"column":"row",width:size(),height:Math.min(680,windowSize().height-top-48),borderRadius:16,borderCurve:"continuous",overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border,boxShadow:theme()["dialog-shadow"]}}>
   {narrow()&&<View class="flex-row items-center" style={{gap:12,height:52,paddingHorizontal:16,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
-   {!!selected()&&<Button variant="icon" label={t("workbench.mobileBack")} icon="reeflat-chevron-left" width={32} height={32} testID="settings-back" bind={node=>back=node} press={()=>select("")}/>}
-   <Text role="header" testID="settings-heading" style={{flex:1,fontSize:16,fontWeight:600,color:theme().text}}>{t(tabs.find(tab=>tab.key===selected())?.title??"settings.settings")}</Text>
+   {!!selected()&&<Button variant="icon" label={t("workbench.mobileBack")} icon="reeflat-chevron-left" width={32} height={32} testID="settings-back" bind={node=>back=node} press={()=>{if(selected()!=="sync"||!scope.syncNavigation?.back?.())select("");}}/>}
+   <Text role="header" testID="settings-heading" style={{flex:1,fontSize:16,fontWeight:600,color:theme().text}}>{selected()==="sync"&&child()||t(tabs.find(tab=>tab.key===selected())?.title??"settings.settings")}</Text>
   </View>}
   <View accessibilityElementsHidden={detail()} style={{display:detail()?"none":"flex",pointerEvents:detail()?"none":"auto",flex:narrow()?1:undefined,width:narrow()?size()-2:railWidth(),borderRightWidth:narrow()?0:1,borderColor:theme()["border-soft"]}}>
    <Scroll class="flex-1">{navigation()}</Scroll>

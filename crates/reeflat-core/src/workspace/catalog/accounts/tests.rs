@@ -6,6 +6,39 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 const DEVICE: &str = "01812345-0000-7000-8000-000000000001";
 const SPACE: &str = "01812345-0000-7000-8000-000000000002";
 const KEY: &str = "edge@+._:-1";
+#[test]
+fn consumer_directory_and_purchase_history_are_strict() {
+    for invalid in [
+        json!(1234567890),
+        json!("0123456789"),
+        json!("123456789"),
+        json!("123456789０"),
+    ] {
+        assert!(profile(json!({"displayName":"A","accountNo":invalid})).is_err());
+    }
+    let mut directory = json!({"seatLimit":9,"truncated":{"sessions":false,"workspaceDevices":false},"installations":[],"sessions":[],"workspaceDevices":[{"installationId":null,"platform":"android","displayName":"Phone","deviceId":DEVICE,"lastActiveAt":date(now()),"current":false}]});
+    assert!(devices(&directory).is_ok());
+    directory["truncated"]["sessions"] = json!(true);
+    assert!(devices(&directory).is_err());
+    directory["truncated"]["sessions"] = json!(false);
+    directory["workspaceDevices"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("installationId");
+    assert!(devices(&directory).is_err());
+    let purchase = json!({"grantId":DEVICE,"entitlementKey":"self_hosted_sync","grantType":"permanent","startsAt":date(now()),"endsAt":null,"status":"active","sourceType":"payment"});
+    let mut history = json!({"accountId":SPACE,"grants":vec![purchase;31],"redemptions":[],"effectiveAccess":{"selfHostedSync":{"state":"permanent","endsAt":null},"officialCloudHub":{"state":"none","endsAt":null,"purchasable":false}}});
+    assert_eq!(
+        grants(&history, SPACE).unwrap()["grants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        31
+    );
+    history["grants"][0]["sourceType"] = json!("unexpected");
+    assert!(grants(&history, SPACE).is_err());
+}
+
 fn date(at: i64) -> String {
     OffsetDateTime::from_unix_timestamp(at)
         .unwrap()
@@ -157,6 +190,14 @@ impl AccountTransport for Service {
         if let Some(hook) = hook {
             hook(&path, status);
         }
+        if path == "account/installations/name" {
+            let header = wire::decode_value(&B64.decode(r.installation.unwrap()).unwrap()).unwrap();
+            let input = wire::decode_value(r.body.unwrap()).unwrap();
+            assert!(shape(&header, "key displayName platform", ""));
+            if input["mode"] == "auto" {
+                assert_eq!(input["displayName"], header["displayName"])
+            }
+        }
         if path.ends_with("/devices/restore") {
             assert!(!r.access.is_empty());
             let registration = wire::decode_value(r.body.unwrap()).unwrap();
@@ -300,7 +341,7 @@ fn credentials() -> Value {
     json!({"email":"demo","password":"fixture"})
 }
 fn login_limit() -> Value {
-    json!({"error":"device_limit_reached","ticket":"fixture","devices":[{"id":B64.encode([3;32]),"displayName":"Device","platform":"windows","lastSeenAt":date(now())}],"limit":1})
+    json!({"error":"device_limit_reached","ticket":"fixture","devices":[{"id":B64.encode([3;32]),"displayName":"Device","platform":"windows","currentHub":false,"online":false,"lastSeenAt":date(now())}],"limit":1})
 }
 fn proof_reply(h: &Host, kid: &str) -> Value {
     let issued = now();
@@ -415,9 +456,9 @@ fn binding_revocation_requires_a_complete_current_device_listing() -> Result<()>
     let account = host.sync_access().unwrap();
     let proof = json!({"deviceId":host.device,"dataSpaceId":host.space,"term":"4","memberGen":"7"});
     let own = &host.accounts.client.as_ref().unwrap().vault.installation;
-    let overview = json!({"installations":[{"installationId":own,"current":true,"label":"•••0001","platform":"docker","lastActiveAt":date(now())}],"sessions":[],"workspaceDevices":[]});
+    let overview = json!({"seatLimit":5,"truncated":{"sessions":false,"workspaceDevices":false},"installations":[{"installationId":own,"current":true,"displayName":"Server","nameRevision":0,"nameSource":"auto","currentHub":false,"online":true,"platform":"docker","lastActiveAt":date(now())}],"sessions":[],"workspaceDevices":[]});
     let devices = format!("account/devices?dataSpaceId={}", host.space);
-    let binding = json!({"deviceId":host.device,"platform":"docker","current":true,"label":"•••0001","lastActiveAt":date(now())});
+    let binding = json!({"deviceId":host.device,"platform":"docker","current":true,"installationId":own,"displayName":"Server","lastActiveAt":date(now())});
     let check = || host.bucket_request(&account, "sync/writer-proof", Some(proof.clone()));
     for count in [1, 100, 0] {
         let mut listed = overview.clone();
@@ -425,7 +466,18 @@ fn binding_revocation_requires_a_complete_current_device_listing() -> Result<()>
         if count == 100 {
             item["deviceId"] = json!(id()?)
         }
-        listed["workspaceDevices"] = json!(vec![item; count]);
+        listed["truncated"]["workspaceDevices"] = json!(count == 100);
+        listed["workspaceDevices"] = json!(
+            (0..count)
+                .map(|_| {
+                    let mut row = item.clone();
+                    if count == 100 {
+                        row["deviceId"] = json!(id().unwrap())
+                    }
+                    row
+                })
+                .collect::<Vec<_>>()
+        );
         service.reply(
             "sync/writer-proof",
             401,
@@ -536,7 +588,7 @@ fn moved_client_keeps_unpublished_note_only_on_this_device_after_reopen() -> Res
     let fingerprint = digest(encode(&(epoch, &pin))?);
     let active = json!({"hubId":remote,"epoch":epoch,"hubIdentity":fingerprint,"term":5,"generation":id()?,"phase":"active","leaseUntil":reeflat_contract::now_ms()+45000});
     service.ok("hub/presence", json!({"published":true}));
-    service.ok("hub/devices", json!({"devices":[{"id":remote,"displayName":"Next","platform":"windows","lastSeenAt":date(now()),"location":{"format":"2","capability":"hub","epoch":epoch,"identity":fingerprint,"serverKey":pin,"address":endpoint,"remoteAddress":""}}]}));
+    service.ok("hub/devices", json!({"devices":[{"id":remote,"displayName":"Next","platform":"windows","lastSeenAt":date(now()),"currentHub":false,"online":true,"location":{"format":"2","capability":"hub","epoch":epoch,"identity":fingerprint,"serverKey":pin,"address":endpoint,"remoteAddress":""}}]}));
     let welcome = json!({"protocol":2,"requiredFeatures":sync::required_features(),"spaceId":host.space,"epoch":epoch,"summary":{}});
     let replacement = std::thread::spawn(move || -> Result<()> {
         use std::io::{BufRead, BufReader, Read, Write};
@@ -1117,7 +1169,7 @@ fn broker_account_lifecycle() -> Result<()> {
         .map(|d| (d.operation_id.clone(), d))
         .collect::<BTreeMap<_, _>>();
     println!("DESCRIPTORS {}", json!(descriptors));
-    assert_eq!(descriptors.len(), 27);
+    assert_eq!(descriptors.len(), 28);
     let mut visited = BTreeSet::new();
     let mut run = |name: &'static str, input| {
         visited.insert(name);
@@ -1222,15 +1274,54 @@ fn broker_account_lifecycle() -> Result<()> {
             .len(),
         2
     );
-    s.ok("profile", json!({"displayName":"Name"}));
+    s.ok(
+        "profile",
+        json!({"displayName":"Name","accountNo":"1234567890"}),
+    );
     run("profile.read", json!({}));
-    s.ok("profile", json!({"displayName":"新名"}));
+    s.ok(
+        "profile",
+        json!({"displayName":"新名","accountNo":"1234567890"}),
+    );
     run(
         "profile.update",
         json!({"displayName":"新名","expectedDisplayName":"Name"}),
     );
-    s.ok(&format!("account/devices?dataSpaceId={}",h.space),json!({"sessions":[],"installations":[],"workspaceDevices":[{"deviceId":h.device,"label":"•••0001","platform":"windows","current":true,"lastActiveAt":date(now())}]}));
-    run("devices.read", json!({}));
+    s.ok(&format!("account/devices?dataSpaceId={}",h.space),json!({"seatLimit":6,"truncated":{"sessions":false,"workspaceDevices":false},"sessions":[],"installations":[],"workspaceDevices":[{"deviceId":h.device,"installationId":null,"displayName":"Computer","platform":"windows","current":true,"lastActiveAt":date(now())}]}));
+    assert_eq!(run("devices.read", json!({}))["seatLimit"], 6);
+    let target = h
+        .accounts
+        .client
+        .as_ref()
+        .unwrap()
+        .vault
+        .installation
+        .clone();
+    for (index, mode) in ["auto", "manual", "reset"].iter().enumerate() {
+        let mut input = json!({"mode":mode});
+        if index != 0 {
+            input["installationId"] = json!(target);
+            input["expectedRevision"] = json!(index);
+        }
+        if index == 1 {
+            input["displayName"] = json!("书房");
+        }
+        s.ok("account/installations/name",json!({"installationId":target,"displayName":"书房","revision":index+1,"source":if index==1 {"manual"} else {"auto"}}));
+        assert_eq!(run("installation.name", input)["revision"], index + 1);
+    }
+    s.reply(
+        "account/installations/name",
+        409,
+        json!({"error":"installation_name_conflict"}),
+    );
+    assert!(
+        invoke(
+            &h,
+            "installation.name",
+            json!({"mode":"reset","expectedRevision":0,"installationId":target})
+        )
+        .is_err()
+    );
     s.ok("account/grants",json!({"accountId":SPACE,"grants":[],"redemptions":[],"effectiveAccess":{"selfHostedSync":{"state":"permanent","endsAt":null},"officialCloudHub":{"state":"none","endsAt":null,"purchasable":false}}}));
     run("grants.read", json!({}));
     s.ok("account/identities/unlink", json!({"unlinked":true}));
@@ -1294,7 +1385,7 @@ fn broker_account_lifecycle() -> Result<()> {
     s.ok("revoke", json!({"revoked":true}));
     run("revoke", json!({}));
     assert!(!lease.current() && h.sync_access().is_err());
-    assert_eq!(visited.len(), 27);
+    assert_eq!(visited.len(), 28);
     assert!(s.replies.lock().unwrap().is_empty());
     h.close();
     Ok(())
@@ -1455,7 +1546,7 @@ fn directory_rejects_space_ids_and_propagates_failures() -> Result<()> {
     call(&host, "login", credentials());
     let ctx = Context::default();
     let directory = || host.sync_credentials(&ctx, true);
-    let mut row = json!({"id":B64.encode([1;32]),"displayName":"Reeflat windows","platform":"windows","lastSeenAt":date(now()),"location":null});
+    let mut row = json!({"id":B64.encode([1;32]),"displayName":"Reeflat windows","platform":"windows","lastSeenAt":date(now()),"currentHub":false,"online":true,"location":null});
     service.ok("hub/devices", json!({"devices":[row]}));
     assert_eq!(directory()?, json!([row]));
     row["id"] = json!(SPACE);
@@ -2038,7 +2129,7 @@ fn explicit_hub_resume_preserves_revocation_until_confirmed() -> Result<()> {
         let generation = id()?;
         let active = json!({"hubId":remote,"epoch":epoch,"hubIdentity":fingerprint,"term":5,"generation":generation,"phase":"active","leaseUntil":reeflat_contract::now_ms()+45000});
         service.ok("hub/selection", json!({"active":active,"selection":active}));
-        service.ok("hub/devices", json!({"devices":[{"id":remote,"displayName":"Next","platform":"windows","lastSeenAt":date(now()),"location":{"format":"2","capability":"hub","epoch":epoch,"identity":fingerprint,"serverKey":pin,"address":endpoint,"remoteAddress":""}}]}));
+        service.ok("hub/devices", json!({"devices":[{"id":remote,"displayName":"Next","platform":"windows","lastSeenAt":date(now()),"currentHub":false,"online":true,"location":{"format":"2","capability":"hub","epoch":epoch,"identity":fingerprint,"serverKey":pin,"address":endpoint,"remoteAddress":""}}]}));
         live_hub(&service, &active, 9);
         bind(&service);
         service.ok("entitlements", proof_reply(&host, KEY));
@@ -2273,7 +2364,7 @@ fn directory_and_transport_boundaries() -> Result<()> {
             .into_iter()
             .filter(|v| v.operation_id.starts_with("platform.account."))
             .count();
-        assert_eq!(count, 27);
+        assert_eq!(count, 28);
         assert_eq!(call(&h, "status", json!({}))["supported"], true);
         let mut ctx = Context::default();
         ctx.transport = "http".into();
@@ -2394,7 +2485,7 @@ fn online_handover_does_not_select_an_unreachable_candidate() -> Result<()> {
     let active = json!({"hubId":own,"epoch":epoch,"generation":generation,"term":1,"phase":"active","leaseUntil":reeflat_contract::now_ms()+30000});
     service.ok("hub/selection", json!({"active":active,"selection":active}));
     service.ok("hub/devices", json!({"devices":[{
-        "id":target,"platform":"windows","displayName":"Candidate","lastSeenAt":date(now()),"online":true,
+        "id":target,"platform":"windows","displayName":"Candidate","lastSeenAt":date(now()),"currentHub":false,"online":true,
         "location":{"format":"2","capability":"hub","epoch":epoch,"identity":digest(encode(&(epoch.as_str(),server_key.as_str()))?),"serverKey":server_key,"address":format!("https://127.0.0.1:{port}"),"remoteAddress":""}
     }]}));
     let before = service.calls.load(Ordering::Relaxed);

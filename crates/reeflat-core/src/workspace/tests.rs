@@ -199,8 +199,13 @@ fn envelopes_and_classification() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(encoded, index);
+    assert_eq!(backup::metadata(&encode(&m)?, 10, index.len() as u64)?, m);
+    let mut future = backup::release(APP_VERSION)?;
+    future.patch += 1;
+    let mut newer = m;
+    newer.min_app_version = future.to_string();
     assert_eq!(
-        backup::metadata(&encode(&m)?, 10, index.len() as u64),
+        backup::metadata(&encode(&newer)?, 10, index.len() as u64),
         Err(Error("upgrade_required"))
     );
     Ok(())

@@ -12,6 +12,7 @@ import {sessionProjection,type Locale,type Workbench,type Preferences} from "./w
 import type {WorkspaceRecovery} from "./WorkspaceRecovery";
 
 export type SettingsScope={
+ syncNavigation?:{title:(value:string)=>void;back?:()=>boolean;wide:()=>boolean};
  locale:()=>Locale;
  seed:HostSeed;
  appearance:ReturnType<typeof attachAppearance>;

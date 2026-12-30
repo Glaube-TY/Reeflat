@@ -28,7 +28,8 @@ export type Sheet={back:()=>void;register:(back:()=>void)=>void};
 export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,"select"|"active"|"pending"|"writing"|"update">}){
  const mounted=new Map(tabs.map(({key})=>[key,signal(p.start===key)]));
  const path=signal([p.start]),active=()=>path().at(-1)!,available=signal(false);
- const scope:SettingsScope={...p.options,select,active,pending:new Map(),writing:new Set(),update:available.set};
+ const child=signal("");
+ const scope:SettingsScope={...p.options,syncNavigation:{title:child.set,wide:()=>false},select,active,pending:new Map(),writing:new Set(),update:available.set};
  const t=message(scope),title=(id:string)=>t(tabs.find(tab=>tab.key===id)?.title??"settings.settings");
  let prior:ViewRef,backButton:ViewRef;
  function navigate(next:string[]){
@@ -39,11 +40,11 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
   requestAnimationFrame(()=>{(active()?backButton:prior)?.focus();});
  }
  function select(key:string){if(active()!==key)navigate(visit(path(),key));}
- const back=()=>navigate(path().slice(0,-1));
+ const back=()=>{if(active()!=="sync"||!scope.syncNavigation?.back?.())navigate(path().slice(0,-1));};
  p.register(back);
  if(scope.seed.android)void native<{result?:{phase:string}}>("update.snapshot").then(reply=>available.set(["available","ready"].includes(reply.result?.phase??""))).catch(()=>{});
  return <View style={{flex:1,backgroundColor:theme().canvas}}>
- <Header locale={scope.locale()} title={title(active())} back={back} bind={node=>backButton=node}/>
+ <Header locale={scope.locale()} title={active()==="sync"&&child()||title(active())} back={back} bind={node=>backButton=node}/>
  <View style={{flex:1,display:active()?"none":"flex"}}><Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(),paddingVertical:16,gap:16}}>
  {settingsGroups.map(group=><View role="group" accessibilityLabel={t(group)} style={{backgroundColor:theme().surface,borderRadius:parseFloat(theme()["card-radius"]),borderCurve:"continuous",overflow:"hidden"}}>
  {tabs.filter(tab=>tab.group===group).map(({key:id,icon},i)=>{
@@ -59,7 +60,7 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
  </View></Scroll></View>
  {tabs.map(({key:id,page:Component})=>{
   const visited=mounted.get(id)!;
-  return <View accessibilityElementsHidden={active()!==id} style={{flex:1,pointerEvents:active()===id?"auto":"none",display:active()===id?"flex":"none"}}>{visited()&&(id==="extensions"?<View style={{flex:1,paddingHorizontal:inset(12),paddingVertical:16}}><Component scope={scope}/></View>:<Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(12),paddingVertical:16,gap:16}}><Component scope={scope}/></View></Scroll>)}</View>;
+  return <View accessibilityElementsHidden={active()!==id} style={{flex:1,pointerEvents:active()===id?"auto":"none",display:active()===id?"flex":"none"}}>{visited()&&(id==="sync"?<Component scope={scope}/>:id==="extensions"?<View style={{flex:1,paddingHorizontal:inset(12),paddingVertical:16}}><Component scope={scope}/></View>:<Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(12),paddingVertical:16,gap:16}}><Component scope={scope}/></View></Scroll>)}</View>;
  })}
  </View>;
 }

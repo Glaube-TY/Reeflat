@@ -117,7 +117,7 @@ export async function invoke<T>(operationId:string,input:object={},abort?:AbortS
  abort?.addEventListener("abort",cancel);
  ticket?.expired.catch(cancel);
  try{
- const boundary=/^platform\.(account\.(?!(?:status|methods|profile\.read|devices\.read|grants\.read|login\.limit\.status)$)|sync\.(bind|unbind|reset|connect|disconnect)|marketplace\.install|plugins\.(enable|disable|install|remove|update|permissions))/.test(operationId);
+ const boundary=/^platform\.(account\.(?!(?:status|methods|portal|proofs|proof\.status|profile\.read|devices\.read|grants\.read|login\.limit\.status)$)|sync\.(bind|unbind|reset|connect|disconnect)|marketplace\.install|plugins\.(enable|disable|install|remove|update|permissions))/.test(operationId);
  if(boundary)authorization.set(authorization()+1);
  const answer=JSON.parse(await requestPacket(operationId,packet,abort,ticket));
  if(operationId==="platform.views.invoke"&&answer.id===id&&answer.code!=="unknown"&&answer.code!=="plugin_outcome_unknown"&&Array.isArray(answer.systemReceipts)){

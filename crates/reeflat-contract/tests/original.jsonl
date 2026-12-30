@@ -76,7 +76,7 @@
 ["error","unknown","internal_error"]
 ["error","arbitrary","internal_error"]
 ["error","plugin_outcome_unknown","plugin_outcome_unknown"]
-["error","device_limit_reached","internal_error"]
+["error","device_limit_reached","device_limit_reached"]
 ["error","unsafe_path","internal_error"]
 ["api","invalid_credentials","invalid_credentials"]
 ["api","invalid_email","invalid_email"]

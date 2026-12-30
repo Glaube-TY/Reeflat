@@ -79,6 +79,9 @@ pub(super) fn provider_public(ip: &std::net::IpAddr) -> bool {
     icons::public(ip)
 }
 pub trait Platform: Send + Sync {
+    fn device_name(&self) -> Option<&str> {
+        None
+    }
     fn provider_proxy(&self, _target: &str) -> Result<Option<String>> {
         Ok(None)
     }
