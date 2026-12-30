@@ -120,6 +120,12 @@ pub(super) fn parse_json(path: &str, raw: &[u8]) -> Result<Value> {
     if context_error(&reply) {
         return Err(Error("agent_context_limit"));
     }
+    if matches!(
+        string(&reply["choices"][0], "finish_reason"),
+        "length" | "content_filter"
+    ) {
+        return Err(INCOMPLETE);
+    }
     let message = &reply["choices"][0]["message"];
     require(message.is_object(), MODEL)?;
     Ok(message.clone())
@@ -153,7 +159,6 @@ impl Chat {
                     .any(|v| !v.is_null() && v != "" && !v.as_array().is_some_and(Vec::is_empty))
             });
             let text = string(delta, "content");
-            require(self.text.len() + text.len() <= FRAME, INVALID_REPLY)?;
             self.text.push_str(text);
             for tool in array(delta, "tool_calls") {
                 let index = tool["index"].as_u64().unwrap_or(0) as usize;
@@ -264,8 +269,9 @@ pub(super) fn stream(
             match kind {
                 "response.output_text.delta" | "response.refusal.delta" => {
                     let delta = string(&event, "delta");
-                    require(text.len() + delta.len() <= FRAME, INVALID_REPLY)?;
-                    text.push_str(delta)
+                    if text.len() < stream::PART {
+                        text.push_str(delta)
+                    }
                 }
                 "response.completed" => {
                     let mut message = completed(&event["response"])?;
@@ -280,11 +286,16 @@ pub(super) fn stream(
             }
         } else {
             let start = chat.text.len();
-            if chat.accept(&event)? {
+            let status = chat.accept(&event);
+            if status.as_ref().is_ok_and(|v| *v) || chat.text.len() > start {
                 progress(
                     &chat.text[start..],
                     number(&event["usage"], "prompt_tokens").max(0) as usize,
-                )
+                );
+            }
+            status?;
+            if chat.text.len() > stream::PART {
+                chat.text.truncate(clip(&chat.text, stream::PART).len())
             }
         }
     }

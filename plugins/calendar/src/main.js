@@ -71,7 +71,11 @@ async function ownEvent(eventId) {
 }
 
 async function eventNotifications(input) {
-  const result = await page({reminders:true}, input.cursor);
+  const range = {reminders:true};
+  if (input.fromMs !== undefined) range.from = new Date(input.fromMs).toISOString();
+  if (input.untilMs !== undefined) range.until = new Date(input.untilMs).toISOString();
+  if (range.from && range.until && range.from >= range.until) invalid();
+  const result = await page(range, input.cursor);
   if (result.pending) rejectOperation('plugin_index_not_ready');
   return {
     items: result.items.map(event => ({

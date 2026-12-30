@@ -1789,6 +1789,8 @@
       "inputSchema": {
         "type": "object",
         "properties": {
+          "fromMs": {"type":"integer","minimum":0,"maximum":253402300799999},
+          "untilMs": {"type":"integer","minimum":1,"maximum":253402300800000},
           "cursor": {
             "type": "string"
           }
@@ -1804,6 +1806,8 @@
       "inputSchema": {
         "type": "object",
         "properties": {
+          "fromMs": {"type":"integer","minimum":0,"maximum":253402300799999},
+          "untilMs": {"type":"integer","minimum":1,"maximum":253402300800000},
           "cursor": {
             "type": "string"
           }

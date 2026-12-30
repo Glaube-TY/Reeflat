@@ -25,8 +25,10 @@ mod grants;
 mod memory;
 mod models;
 mod references;
+mod shelf;
 use grants::plugins;
 mod protocol;
+mod stream;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -98,7 +100,7 @@ impl Store<'_> {
         Ok(())
     }
     fn list(&self) -> Result<Vec<Saved>> {
-        self.records("model:", 16)
+        self.records("model:", -1)
     }
     fn records<T: DeserializeOwned>(&self, prefix: &str, limit: i64) -> Result<Vec<T>> {
         self.before(prefix, &format!("{prefix}\x7f"), limit)
@@ -229,7 +231,20 @@ impl Providers {
             require(bytes.len() <= 65536, INVALID)?;
             return self.external(h, ctx, parse(argument(bytes)?)?);
         }
-        require(bytes.len() <= 24000, INVALID)?;
+        let request_budget = if matches!(
+            op,
+            "draft.attach"
+                | "draft.save"
+                | "memory.save"
+                | "run.start"
+                | "context.read"
+                | "context.compact"
+        ) {
+            192 << 10
+        } else {
+            24000
+        };
+        require(bytes.len() <= request_budget, INVALID)?;
         let input = argument(bytes)?;
         require(input.is_object(), INVALID)?;
         if op == "sessions.approval"
@@ -250,14 +265,6 @@ impl Providers {
                 schema["required"] = json!([])
             }
             let fields = &mut schema["properties"];
-            if let Some(attachments) = fields.get_mut("attachments") {
-                let maximum = attachments["maxItems"].as_u64().ok_or(BAD)?;
-                require(
-                    array(&input, "attachments").len() as u64 <= maximum,
-                    INVALID,
-                )?;
-                attachments.as_object_mut().ok_or(BAD)?.remove("maxItems");
-            }
             if op == "run.start" {
                 fields["regenerate"]["properties"]["position"]
                     .as_object_mut()
@@ -293,6 +300,8 @@ impl Providers {
             }
             _ if op.starts_with("confirmations.") => self.confirmations(h, ctx, op, &input),
             "references.search" => references::search(h, ctx, parse(input)?),
+            "sessions.export" => self.export_session(h, ctx, &input),
+            "sessions.part" => self.access(h, ctx, |s| s.message_part(&input)),
             _ if op.starts_with("memory.") => self.memory(h, ctx, op, input),
             _ if op.starts_with("sessions.")
                 || op.starts_with("groups.")

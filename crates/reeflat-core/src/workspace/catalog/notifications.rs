@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+mod windows;
 const HORIZON: i64 = 30 * 86400000;
 fn ms() -> i64 {
     reeflat_contract::now_ms() as i64
@@ -6,7 +8,9 @@ fn ms() -> i64 {
 #[derive(Default)]
 pub(super) struct Reminders {
     started: i64,
-    revision: u64,
+    edits: u64,
+    totals: Option<NotificationTotals>,
+    scans: BTreeMap<(String, String, String), SourceScan>,
     account: String,
     clicks: BTreeMap<String, (Instant, String, String, String)>,
     fallbacks: BTreeMap<String, (Instant, String, i64)>,
@@ -32,36 +36,40 @@ struct DesktopClick {
 }
 
 impl ApplicationSettings {
-    fn desktop_clicks<T>(
-        &self,
-        apply: impl FnOnce(&mut BTreeMap<String, DesktopClick>) -> (T, bool),
-    ) -> Result<T> {
-        self.change("desktop-notification-clicks", 16384, |raw| {
-            let mut clicks = if raw.is_empty() {
-                BTreeMap::new()
-            } else {
-                wire::decode(raw).map_err(|_| BAD)?
-            };
-            let (result, changed) = apply(&mut clicks);
-            Ok((
-                result,
-                changed.then(|| serde_json::to_vec(&clicks)).transpose()?,
-            ))
-        })
+    fn store_desktop_click(&self, token: &str, click: &DesktopClick) -> Result<()> {
+        let tx = self.notification_settings()?.unchecked_transaction()?;
+        tx.execute("DELETE FROM application_settings WHERE setting_key GLOB 'desktop-click/*' AND json_extract(value_json,'$.expires')<=?", [ms()])?;
+        tx.execute(
+            "INSERT INTO application_settings VALUES(?,?)",
+            params![
+                format!("desktop-click/{}", digest(token)),
+                serde_json::to_string(click)?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
-    pub fn desktop_notification_workspace(&self, token: &str) -> Result<Option<String>> {
+    fn desktop_click(db: &Connection, token: &str) -> Result<Option<DesktopClick>> {
         if !desktop_click_token(token) {
             return Ok(None);
         }
-        let time = ms();
-        self.desktop_clicks(|clicks| {
-            let space = clicks
-                .get(&digest(token))
-                .filter(|click| click.expires > time)
-                .map(|click| click.space.clone());
-            (space, false)
-        })
+        let stored: Option<String> = db
+            .query_row(
+                "SELECT value_json FROM application_settings WHERE setting_key=?",
+                [format!("desktop-click/{}", digest(token))],
+                |row| row.get(0),
+            )
+            .optional()?;
+        stored
+            .map(|raw| wire::decode(raw.as_bytes()).map_err(|_| BAD))
+            .transpose()
+    }
+
+    pub fn desktop_notification_workspace(&self, token: &str) -> Result<Option<String>> {
+        Ok(Self::desktop_click(self.notification_settings()?, token)?
+            .filter(|click| click.expires > ms())
+            .map(|click| click.space))
     }
 
     fn take_desktop_click(
@@ -73,21 +81,27 @@ impl ApplicationSettings {
         require(desktop_click_token(token), INVALID)?;
         let policy = self.notification_policy(None)?;
         require(policy["enabled"] == true, MISSING)?;
-        self.desktop_clicks(|clicks| {
-            let hash = digest(token);
-            let matches = clicks.get(&hash).is_some_and(|click| {
-                click.expires > time
-                    && (
-                        click.space.as_str(),
-                        click.generation.as_str(),
-                        click.account.as_str(),
-                    ) == scope
-                    && click.version == number(&policy, "version")
-            });
-            let click = if matches { clicks.remove(&hash) } else { None };
-            (click, matches)
-        })?
-        .ok_or(MISSING)
+        let tx = self.notification_settings()?.unchecked_transaction()?;
+        let click = Self::desktop_click(&tx, token)?.ok_or(MISSING)?;
+        require(
+            click.expires > time
+                && (
+                    click.space.as_str(),
+                    click.generation.as_str(),
+                    click.account.as_str(),
+                ) == scope
+                && click.version == number(&policy, "version"),
+            MISSING,
+        )?;
+        require(
+            tx.execute(
+                "DELETE FROM application_settings WHERE setting_key=?",
+                [format!("desktop-click/{}", digest(token))],
+            )? == 1,
+            MISSING,
+        )?;
+        tx.commit()?;
+        Ok(click)
     }
 
     pub fn notification_policy(&self, change: Option<&Value>) -> Result<Value> {
@@ -147,29 +161,136 @@ fn fire_at(v: &Value) -> Result<i64> {
     )?;
     Ok(micros / 1000)
 }
-fn bounds(provider: usize, total: usize, bytes: usize) -> Result<()> {
-    require(
-        provider <= 256 && total <= 4096 && bytes <= 32 * 1024 * 1024,
-        LARGE,
-    )
+struct NotificationTotals {
+    scope: String,
+    stamp: u64,
+    observed: i64,
+    expires: i64,
+    values: (i64, i64, i64, i64),
 }
-fn reconcile(
+
+impl NotificationTotals {
+    fn read(
+        db: &Connection,
+        cache: &Mutex<Reminders>,
+        active: &str,
+        time: i64,
+    ) -> Result<(i64, i64, i64, i64)> {
+        let stamp = db.total_changes();
+        if let Some(previous) = &cache.lock().unwrap().totals
+            && previous.scope == active
+            && previous.stamp == stamp
+            && (previous.observed..previous.expires).contains(&time)
+        {
+            return Ok(previous.values);
+        }
+        let (values,expires) = db.query_row(&format!("SELECT count(*) FILTER(WHERE {PENDING}),count(*) FILTER(WHERE {PENDING} AND delivery_state='unknown'),
+            count(*) FILTER(WHERE {HISTORY}), count(*) FILTER(WHERE {UPCOMING}),
+            min(CASE WHEN fire_at>=?3 THEN fire_at-?4+1 ELSE fire_at+1 END)
+              FILTER(WHERE schedule_state='planned' AND delivery_state='none' AND fire_at>=?2)
+            FROM notification_jobs WHERE {VISIBLE}"),
+            params![active,time,time+HORIZON,HORIZON],|row|Ok(((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?),row.get::<_,Option<i64>>(4)?)))?;
+        cache.lock().unwrap().totals = Some(Self {
+            scope: active.to_owned(),
+            stamp,
+            observed: time,
+            expires: expires.unwrap_or(i64::MAX),
+            values,
+        });
+        Ok(values)
+    }
+}
+
+#[derive(Default, Clone)]
+struct SourceScan {
+    generation: String,
+    revision: u64,
+    checked_at: i64,
+    cursor: Option<String>,
+    failure: Option<String>,
+    complete: bool,
+}
+
+impl SourceScan {
+    fn begin(&mut self, revision: u64, now: i64) -> bool {
+        if self.revision == revision && now >= self.checked_at {
+            if self.complete && now - self.checked_at < 86400000
+                || self.failure.is_some() && now - self.checked_at < 5000
+            {
+                return false;
+            }
+            if self.cursor.is_some() && self.failure.is_none() {
+                return true;
+            }
+        }
+        *self = Self {
+            revision,
+            checked_at: now,
+            ..Self::default()
+        };
+        true
+    }
+}
+
+fn reconcile_page(
     db: &Connection,
     install: &str,
     module: &str,
-    items: &[(String, Value)],
+    source: &str,
+    items: &[Value],
     time: i64,
-) -> Result<()> {
-    bounds(items.len(), 0, 0)?;
+    prior: Option<&str>,
+    next: Option<&str>,
+) -> Result<bool> {
+    let mut changed = 0;
     let tx = db.unchecked_transaction()?;
-    let mut remaining = tx
-        .prepare(
-            "SELECT job_id FROM notification_jobs WHERE module_key=? AND schedule_state='planned'",
-        )?
-        .query_map([module], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    let mut seen = BTreeSet::new();
-    for (source, v) in items {
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS notification_arrivals(
+        owner TEXT,source TEXT,job TEXT,identity TEXT,
+        PRIMARY KEY(owner,source,job), UNIQUE(owner,source,identity)) WITHOUT ROWID;
+        CREATE TEMP TABLE IF NOT EXISTS notification_due(
+        owner TEXT, source TEXT, due INTEGER, job TEXT,
+        PRIMARY KEY(due,job), UNIQUE(owner,source,job)) WITHOUT ROWID;
+        CREATE TEMP TABLE IF NOT EXISTS notification_positions(
+        owner TEXT,source TEXT,position TEXT,PRIMARY KEY(owner,source,position)) WITHOUT ROWID;",
+    )?;
+    let clear = || -> Result<()> {
+        tx.execute(
+            "DELETE FROM notification_arrivals WHERE owner=? AND source=?",
+            [install, source],
+        )?;
+        tx.execute(
+            "DELETE FROM notification_positions WHERE owner=? AND source=?",
+            [install, source],
+        )?;
+        Ok(())
+    };
+    if prior.is_none() {
+        clear()?;
+        tx.execute(
+            "DELETE FROM notification_due WHERE owner=? AND source=?",
+            [install, source],
+        )?;
+    } else {
+        require(
+            tx.prepare(
+                "SELECT 1 FROM notification_positions WHERE owner=? AND source=? AND position=?",
+            )?
+            .exists(params![install, source, prior.map(digest)])?,
+            CONFLICT,
+        )?;
+    }
+    if let Some(cursor) = next {
+        require(
+            !cursor.is_empty()
+                && tx.execute(
+                    "INSERT OR IGNORE INTO notification_positions VALUES(?,?,?)",
+                    params![install, source, digest(cursor)],
+                )? == 1,
+            INVALID,
+        )?;
+    }
+    for v in items {
         let id = string(v, "id");
         let occurrence = string(v, "occurrenceKey");
         let fire = fire_at(v)?;
@@ -180,8 +301,7 @@ fn reconcile(
                 && reeflat_contract::schema::plugin_key(module)
                 && reeflat_contract::schema::plugin_key(source)
                 && !occurrence.contains('\0')
-                && (1..=128).contains(&occurrence.encode_utf16().count())
-                && seen.insert((id, occurrence)),
+                && (1..=128).contains(&occurrence.encode_utf16().count()),
             INVALID,
         )?;
         for (key, limit) in [("title", 512), ("body", 1024)] {
@@ -200,7 +320,13 @@ fn reconcile(
             wire::marshal_json(&json!([install, module, id, occurrence, fire]))
                 .map_err(|_| INVALID)?,
         );
-        remaining.remove(&key);
+        require(
+            tx.execute(
+                "INSERT OR IGNORE INTO notification_arrivals VALUES(?,?,?,?)",
+                params![install, source, key, format!("{id}/{occurrence}")],
+            )? == 1,
+            INVALID,
+        )?;
         if fire < time - HORIZON {
             continue;
         }
@@ -219,16 +345,18 @@ fn reconcile(
             )
             .optional()?;
         require(prev.as_ref().is_none_or(|old| old == source), BAD)?;
-        tx.execute("INSERT INTO notification_jobs VALUES(?,?,?,?,?,?,?,'planned',1,?,?,?,'none',NULL,NULL,NULL,?) ON CONFLICT(job_id) DO UPDATE SET schedule_generation=schedule_generation+1,schedule_state='planned',payload_json=excluded.payload_json,payload_hash=excluded.payload_hash,target_json=excluded.target_json,cleared_at=NULL,updated_at=excluded.updated_at WHERE delivery_state='none' AND (schedule_state!='planned' OR payload_hash!=excluded.payload_hash OR target_json IS NOT excluded.target_json)",params![key,install,module,source,id,occurrence,fire,payload,digest(&payload),target,time])?;
+        changed += tx.execute("INSERT INTO notification_jobs VALUES(?,?,?,?,?,?,?,'planned',1,?,?,?,'none',NULL,NULL,NULL,?) ON CONFLICT(job_id) DO UPDATE SET schedule_generation=schedule_generation+1,schedule_state='planned',payload_json=excluded.payload_json,payload_hash=excluded.payload_hash,target_json=excluded.target_json,cleared_at=NULL,updated_at=excluded.updated_at WHERE delivery_state='none' AND (schedule_state!='planned' OR payload_hash!=excluded.payload_hash OR target_json IS NOT excluded.target_json)",params![key,install,module,source,id,occurrence,fire,payload,digest(&payload),target,time])?;
+        tx.execute("INSERT OR IGNORE INTO notification_due SELECT installation_id,source_key,fire_at,job_id FROM notification_jobs WHERE job_id=? AND schedule_state='planned' AND delivery_state='none'",[&key])?;
     }
-    for key in remaining {
-        tx.execute("UPDATE notification_jobs SET schedule_state='cancelled',cleared_at=coalesce(cleared_at,?),updated_at=? WHERE job_id=?",params![time,time,key])?;
+    if next.is_none() {
+        changed += tx.execute("UPDATE notification_jobs SET schedule_state='cancelled',cleared_at=coalesce(cleared_at,?1),updated_at=?1
+            WHERE installation_id=?2 AND module_key=?3 AND source_key=?4 AND schedule_state='planned'
+            AND NOT EXISTS(SELECT 1 FROM notification_arrivals WHERE owner=?2 AND source=?4 AND job=job_id)", params![time,install,module,source])?;
+        changed += tx.execute("DELETE FROM notification_jobs WHERE installation_id=? AND source_key=? AND updated_at<? AND (schedule_state='cancelled' OR delivery_state!='none')", params![install,source,time-HORIZON])?;
+        clear()?;
     }
-    tx.execute("DELETE FROM notification_jobs WHERE updated_at<? AND (schedule_state='cancelled' OR delivery_state!='none')",[time-HORIZON])?;
-    let (total,bytes)=tx.query_row("SELECT count(*),coalesce(sum(length(cast(payload_json as blob))),0) FROM notification_jobs",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    bounds(items.len(), total, bytes)?;
     tx.commit()?;
-    Ok(())
+    Ok(changed > 0)
 }
 fn recover(db: &Connection) -> Result<()> {
     db.execute(
@@ -270,6 +398,273 @@ impl Host {
     fn policy(&self) -> Result<Value> {
         ApplicationSettings::open(&self.options.settings)?.notification_policy(None)
     }
+    fn read_notification_source(
+        self: &Arc<Self>,
+        binding: &Arc<Binding>,
+        source: &Value,
+        scan: &mut SourceScan,
+    ) -> Result<bool> {
+        let operation = string(source, "operation");
+        let manifest = &binding.package.manifest;
+        let filtered = array(manifest, "operations").iter().any(|spec| {
+            spec["key"] == operation
+                && spec["inputSchema"]["properties"]["fromMs"].is_object()
+                && spec["inputSchema"]["properties"]["untilMs"].is_object()
+        });
+        let mut args = if filtered {
+            json!({"fromMs":scan.checked_at-HORIZON,"untilMs":scan.checked_at+HORIZON+86400000})
+        } else {
+            json!({})
+        };
+        if let Some(cursor) = &scan.cursor {
+            args["cursor"] = json!(cursor);
+        }
+        let mut ctx = Context::default();
+        ctx.read_only = true;
+        let page = unpack(self.operation(&ctx, binding, operation, Some(&raw(&args)?))?)?;
+        let items = array(&page, "items");
+        require(
+            shape(&page, "items nextCursor", "")
+                && page["items"].is_array()
+                && items.len() <= 5
+                && canonical(&page)?.len() <= 15360,
+            INVALID,
+        )?;
+        for item in items {
+            if let Some(target) = item.get("target") {
+                require(
+                    array(manifest, "entitySources")
+                        .iter()
+                        .any(|s| s["key"] == target["sourceKey"]),
+                    DENIED,
+                )?;
+            }
+        }
+        let next = match &page["nextCursor"] {
+            Value::Null => None,
+            Value::String(cursor) => Some(cursor.clone()),
+            _ => return Err(INVALID),
+        };
+        require(binding.current(), DENIED)?;
+        let stores = self.root.inner.lock().unwrap();
+        stores.check()?;
+        require(
+            self.content_revision(binding.key()) == scan.revision,
+            CONFLICT,
+        )?;
+        let changed = reconcile_page(
+            &stores.db[3],
+            &binding.installation,
+            binding.key(),
+            string(source, "key"),
+            items,
+            scan.checked_at,
+            scan.cursor.as_deref(),
+            next.as_deref(),
+        )?;
+        scan.complete = next.is_none();
+        scan.cursor = next;
+        Ok(changed)
+    }
+
+    fn advance_notifications(self: &Arc<Self>, sources: &[Arc<Binding>]) {
+        let mut scans = self.reminders.lock().unwrap().scans.clone();
+        let mut dirty = false;
+        let now = ms();
+        let mut active = BTreeMap::new();
+        for binding in sources {
+            for source in array(&binding.package.manifest, "notificationSources") {
+                let key = (
+                    binding.installation.clone(),
+                    binding.key().to_owned(),
+                    string(source, "key").to_owned(),
+                );
+                let mut scan = scans
+                    .remove(&key)
+                    .filter(|prior| prior.generation == binding.activation)
+                    .unwrap_or_default();
+                let revision = self.content_revision(binding.key());
+                if binding.builtin && scan.cursor.is_some() && scan.failure.is_none() {
+                    scan.revision = revision;
+                }
+                dirty |= scan.generation.is_empty();
+                let failure = scan.failure.clone();
+                if scan.begin(revision, now) {
+                    scan.generation = binding.activation.clone();
+                    for _ in 0..4 {
+                        let page = self.read_notification_source(binding, source, &mut scan);
+                        if let Err(error) = page {
+                            if error == CONFLICT && scan.cursor.is_some() {
+                                scan = SourceScan::default();
+                                scan.begin(self.content_revision(binding.key()), ms());
+                                scan.generation = binding.activation.clone();
+                                continue;
+                            }
+                            scan.failure = Some(error.0.into());
+                            scan.checked_at = ms();
+                            break;
+                        }
+                        dirty |= page.unwrap_or_default();
+                        if scan.complete {
+                            break;
+                        }
+                    }
+                }
+                dirty |= failure != scan.failure;
+                active.insert(key, scan);
+            }
+        }
+        let mut reminders = self.reminders.lock().unwrap();
+        if dirty || !scans.is_empty() {
+            reminders.edits += 1;
+        }
+        reminders.scans = active;
+    }
+
+    pub(super) fn notification_revision(&self) -> String {
+        self.reminders.lock().unwrap().edits.to_string()
+    }
+
+    pub(super) fn notification_pending(&self) -> bool {
+        self.reminders
+            .lock()
+            .unwrap()
+            .scans
+            .values()
+            .any(|scan| !scan.complete && scan.failure.is_none())
+    }
+
+    fn delivery_sources(&self, sources: &[Arc<Binding>]) -> BTreeSet<(String, String)> {
+        let reminders = self.reminders.lock().unwrap();
+        let mut ready = BTreeSet::new();
+        for binding in sources {
+            for source in array(&binding.package.manifest, "notificationSources") {
+                let name = string(source, "key").to_owned();
+                let key = (
+                    binding.installation.clone(),
+                    binding.key().to_owned(),
+                    name.clone(),
+                );
+                if reminders.scans.get(&key).is_some_and(|scan| {
+                    scan.failure.is_none()
+                        && (scan.complete || scan.cursor.is_some())
+                        && scan.revision == self.content_revision(binding.key())
+                        && scan.generation == binding.activation
+                }) {
+                    ready.insert((binding.installation.clone(), name));
+                }
+            }
+        }
+        ready
+    }
+
+    fn deliver_notifications(
+        &self,
+        binding: &Binding,
+        jobs: &[Value],
+        account: &str,
+        revision: u64,
+        policy: &Value,
+    ) -> Result<()> {
+        let job = &jobs[0];
+        let aggregate = jobs.len() > 1;
+        let token = sync::B64.encode(random_token()?);
+        let preview = !aggregate && policy["showPreview"] == true;
+        let rows = jobs
+            .iter()
+            .map(|row| json!({"jobId":row["jobId"],"state":row["state"]}))
+            .collect::<Vec<_>>();
+        let payload = json!({"title":job["payload"]["title"],"body":job["payload"]["body"],"token":token,"count":jobs.len(),"showPreview":preview,"preview":preview,"version":policy["version"],"jobs":rows});
+        let current = binding.current()
+            && account == self.accounts.notification_account()
+            && self.content_revision(binding.key()) == revision
+            && self.policy()? == *policy;
+        let result = if current && let Some(platform) = &self.options.platform {
+            if self.options.backend == "windows" {
+                let click = DesktopClick {
+                    space: self.space.clone(),
+                    generation: self.root.generation().generation,
+                    account: account.to_owned(),
+                    job: if aggregate {
+                        String::new()
+                    } else {
+                        string(job, "jobId").to_owned()
+                    },
+                    state: if aggregate {
+                        String::new()
+                    } else {
+                        string(job, "state").to_owned()
+                    },
+                    version: number(policy, "version"),
+                    expires: ms() + 600_000,
+                };
+                if ApplicationSettings::open(&self.options.settings)
+                    .and_then(|settings| settings.store_desktop_click(&token, &click))
+                    .is_err()
+                {
+                    eprintln!("notification route unavailable");
+                }
+            } else {
+                let mut reminders = self.reminders.lock().unwrap();
+                reminders
+                    .clicks
+                    .retain(|_, (start, _, _, _)| start.elapsed() < Duration::from_secs(600));
+                reminders.clicks.insert(
+                    token.clone(),
+                    (
+                        Instant::now(),
+                        string(job, "jobId").into(),
+                        string(job, "state").into(),
+                        account.to_owned(),
+                    ),
+                );
+            }
+            platform
+                .notify(&payload)
+                .unwrap_or_else(|_| "unknown".into())
+        } else {
+            "unavailable".into()
+        };
+        if result == "deferred" && self.options.backend == "android" {
+            self.reminders.lock().unwrap().clicks.remove(&token);
+            let stores = self.root.inner.lock().unwrap();
+            stores.db[3].execute("UPDATE notification_jobs SET delivery_state='none',delivered_at=NULL WHERE job_id=? AND delivery_state='dispatching' AND schedule_generation=?",params![string(job,"jobId"),number(job,"scheduleGeneration")])?;
+            return Ok(());
+        }
+        let outcome = match result.as_str() {
+            "accepted" | "failed" | "permission-denied" | "unavailable" => result.as_str(),
+            _ => "unknown",
+        };
+        let rows = self.root.inner.lock().unwrap();
+        let tx = rows.db[3].unchecked_transaction()?;
+        for row in jobs {
+            tx.execute("UPDATE notification_jobs SET delivery_state=?,updated_at=? WHERE job_id=? AND delivery_state='dispatching' AND schedule_generation=?",params![outcome,ms(),string(row,"jobId"),number(row,"scheduleGeneration")])?;
+            tx.execute(
+                "DELETE FROM notification_due WHERE due=? AND job=?",
+                params![number(row, "fireAt"), string(row, "jobId")],
+            )?;
+        }
+        tx.commit()?;
+        drop(rows);
+        if self.options.backend == "windows" && outcome == "failed" && preview {
+            let mut reminders = self.reminders.lock().unwrap();
+            reminders
+                .fallbacks
+                .retain(|_, (since, _, _)| since.elapsed() < Duration::from_secs(15));
+            if reminders.account == account {
+                reminders.fallbacks.insert(
+                    string(job, "jobId").into(),
+                    (
+                        Instant::now(),
+                        string(job, "state").into(),
+                        number(policy, "version"),
+                    ),
+                );
+            }
+        }
+        self.wake.notify_all();
+        Ok(())
+    }
     pub(super) fn notification_tick(self: &Arc<Self>) -> Result<()> {
         let account = self.accounts.notification_account();
         let previous = {
@@ -279,7 +674,8 @@ impl Host {
             } else {
                 reminders.clicks.clear();
                 reminders.fallbacks.clear();
-                reminders.revision = 0;
+                reminders.scans.clear();
+                reminders.edits += 1;
                 Some(std::mem::replace(&mut reminders.account, account.clone()))
             }
         };
@@ -287,75 +683,24 @@ impl Host {
             && self.options.backend == "windows"
             && !previous.is_empty()
         {
-            ApplicationSettings::open(&self.options.settings)?.desktop_clicks(|clicks| {
-                let count = clicks.len();
-                clicks.retain(|_, click| click.space != self.space || click.account != previous);
-                ((), clicks.len() != count)
-            })?;
+            ApplicationSettings::open(&self.options.settings)?.notification_settings()?.execute(
+                "DELETE FROM application_settings WHERE setting_key GLOB 'desktop-click/*' AND json_extract(value_json,'$.space')=? AND json_extract(value_json,'$.account')=?",
+                params![self.space, previous],
+            )?;
         }
-        if previous.is_some()
+        if previous
+            .as_ref()
+            .is_some_and(|owner| !owner.is_empty() || account.is_empty())
             && let Some(platform) = &self.options.platform
         {
             platform.alarms(&self.policy()?, &Value::Null)?;
         }
         let sources = self.bindings_for_notifications();
-        if sources.is_empty() || self.root.offline() {
+        if self.root.offline() {
             return Ok(());
         }
         let revision = self.revision.load(Ordering::Acquire);
-        if revision != self.reminders.lock().unwrap().revision {
-            for b in &sources {
-                let mut items = vec![];
-                for source in array(&b.package.manifest, "notificationSources") {
-                    let mut args = json!({});
-                    let mut cursors = BTreeSet::new();
-                    let mut ctx = Context::default();
-                    ctx.read_only = true;
-                    loop {
-                        let page = unpack(self.operation(
-                            &ctx,
-                            b,
-                            string(source, "operation"),
-                            Some(&raw(&args)?),
-                        )?)?;
-                        require(
-                            shape(&page, "items nextCursor", "")
-                                && page["items"].is_array()
-                                && array(&page, "items").len() <= 5
-                                && canonical(&page)?.len() <= 15360,
-                            INVALID,
-                        )?;
-                        for item in array(&page, "items") {
-                            if let Some(target) = item.get("target") {
-                                require(
-                                    array(&b.package.manifest, "entitySources")
-                                        .iter()
-                                        .any(|s| s["key"] == target["sourceKey"]),
-                                    DENIED,
-                                )?;
-                            }
-                            items.push((string(source, "key").to_string(), item.clone()));
-                            bounds(items.len(), 0, 0)?;
-                        }
-                        if page["nextCursor"].is_null() {
-                            break;
-                        }
-                        let cursor = page["nextCursor"].as_str().ok_or(INVALID)?;
-                        require(
-                            cursors.len() < 255 && cursors.insert(cursor.to_owned()),
-                            INVALID,
-                        )?;
-                        args = json!({"cursor":cursor});
-                    }
-                }
-                require(b.current(), DENIED)?;
-                let stores = self.root.inner.lock().unwrap();
-                stores.check()?;
-                require(self.revision.load(Ordering::Acquire) == revision, CONFLICT)?;
-                reconcile(&stores.db[3], &b.installation, b.key(), &items, ms())?;
-            }
-            self.reminders.lock().unwrap().revision = revision;
-        }
+        self.advance_notifications(&sources);
         let policy = self.policy()?;
         if self.options.backend == "android"
             && let Some(platform) = &self.options.platform
@@ -377,124 +722,65 @@ impl Host {
             .unwrap()
             .started
             .max(number(&policy, "enabledAt"));
-        for b in sources {
-            let jobs = self.jobs_for(&b)?;
-            for job in jobs
+        for binding in sources {
+            let revision = self.content_revision(binding.key());
+            let active = self.delivery_sources(std::slice::from_ref(&binding));
+            let keys = active
                 .iter()
-                .filter(|row| row["status"] == "planned" && number(row, "fireAt") <= now)
-                .take(32)
-            {
-                let id = string(job, "jobId");
-                let generation = number(job, "scheduleGeneration");
-                if !b.current()
-                    || !claim(
-                        &self.root.inner.lock().unwrap().db[3],
-                        id,
-                        generation,
-                        cut,
-                        now,
-                    )?
-                {
+                .filter(|(owner, _)| owner == &binding.installation)
+                .collect::<Vec<_>>();
+            if keys.is_empty() || !binding.current() {
+                continue;
+            }
+            let claimed = {
+                let stores = self.root.inner.lock().unwrap();
+                stores.check()?;
+                let db = &stores.db[3];
+                let jobs = Self::due_jobs(db, &serde_json::to_string(&keys)?, 0, now + 1)?;
+                if jobs.is_empty() {
                     continue;
                 }
-                let token = sync::B64.encode(random_token()?);
-                let payload = json!({"title":job["payload"]["title"],"body":job["payload"]["body"],"token":token,"count":1,"showPreview":policy["showPreview"],"preview":policy["showPreview"],"version":policy["version"],"jobs":[{"jobId":id,"state":job["state"]}]});
-                let current = b.current()
-                    && account == self.accounts.notification_account()
-                    && self.revision.load(Ordering::Acquire) == revision
-                    && self.policy()? == policy;
-                let result = if current && let Some(platform) = &self.options.platform {
-                    let stored = if self.options.backend == "windows" {
-                        let time = ms();
-                        let click = DesktopClick {
-                            space: self.space.clone(),
-                            generation: self.root.generation().generation,
-                            account: account.clone(),
-                            job: id.into(),
-                            state: string(job, "state").into(),
-                            version: number(&policy, "version"),
-                            expires: time + 600_000,
-                        };
-                        ApplicationSettings::open(&self.options.settings).and_then(|settings| {
-                            settings.desktop_clicks(|clicks| {
-                                let previous = clicks.len();
-                                clicks.retain(|_, entry| entry.expires > time);
-                                let key = digest(&token);
-                                if clicks.contains_key(&key)
-                                    || clicks.len() >= 32
-                                    || clicks
-                                        .values()
-                                        .filter(|entry| entry.space == click.space)
-                                        .count()
-                                        >= 12
-                                {
-                                    return (false, clicks.len() != previous);
-                                }
-                                clicks.insert(key, click);
-                                (true, true)
-                            })
-                        })
+                let tx = db.unchecked_transaction()?;
+                let mut claimed = Vec::new();
+                for job in jobs {
+                    if claim(
+                        &tx,
+                        string(&job, "jobId"),
+                        number(&job, "scheduleGeneration"),
+                        cut,
+                        now,
+                    )? {
+                        claimed.push(job);
                     } else {
-                        let mut reminders = self.reminders.lock().unwrap();
-                        reminders.clicks.retain(|_, (start, _, _, _)| {
-                            start.elapsed() < Duration::from_secs(600)
-                        });
-                        reminders.clicks.insert(
-                            token.clone(),
-                            (
-                                Instant::now(),
-                                id.into(),
-                                string(job, "state").into(),
-                                account.clone(),
-                            ),
-                        );
-                        Ok(true)
-                    };
-                    if matches!(stored, Ok(true)) {
-                        platform
-                            .notify(&payload)
-                            .unwrap_or_else(|_| "unknown".into())
-                    } else {
-                        "failed".into()
-                    }
-                } else {
-                    "unavailable".into()
-                };
-                let outcome = match result.as_str() {
-                    "accepted" | "failed" | "permission-denied" | "unavailable" => result.as_str(),
-                    _ => "unknown",
-                };
-                let updated=self.root.inner.lock().unwrap().db[3].execute("UPDATE notification_jobs SET delivery_state=?,updated_at=? WHERE job_id=? AND delivery_state='dispatching' AND schedule_generation=?",params![outcome,ms(),id,generation])?;
-                if updated == 1
-                    && self.options.backend == "windows"
-                    && outcome == "failed"
-                    && policy["showPreview"] == true
-                {
-                    let mut reminders = self.reminders.lock().unwrap();
-                    reminders
-                        .fallbacks
-                        .retain(|_, (since, _, _)| since.elapsed() < Duration::from_secs(15));
-                    if reminders.account == account && reminders.fallbacks.len() < 12 {
-                        reminders.fallbacks.insert(
-                            id.to_owned(),
-                            (
-                                Instant::now(),
-                                string(job, "state").into(),
-                                number(&policy, "version"),
-                            ),
-                        );
+                        tx.execute(
+                            "DELETE FROM notification_due WHERE due=? AND job=?",
+                            params![number(&job, "fireAt"), string(&job, "jobId")],
+                        )?;
                     }
                 }
-                self.wake.notify_all();
+                tx.commit()?;
+                self.reminders.lock().unwrap().edits += 1;
+                claimed
+            };
+            let batch = if self.options.backend == "windows" {
+                32
+            } else {
+                1
+            };
+            for jobs in claimed.chunks(batch) {
+                self.deliver_notifications(&binding, jobs, &account, revision, &policy)?;
             }
         }
         Ok(())
     }
-    fn jobs_for(&self, b: &Binding) -> Result<Vec<Value>> {
-        let s = self.root.inner.lock().unwrap();
-        s.check()?;
-        let mut stmt=s.db[3].prepare("SELECT * FROM notification_jobs WHERE installation_id=? AND module_key=? ORDER BY fire_at,job_id")?;
-        let mut rows = stmt.query([&b.installation, b.key()])?;
+    fn due_jobs(db: &Connection, keys: &str, start: i64, until: i64) -> Result<Vec<Value>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT j.* FROM notification_due q CROSS JOIN notification_jobs j ON j.job_id=q.job
+            WHERE due>=? AND due<? AND j.schedule_state='planned' AND j.delivery_state='none'
+            AND (owner,source) IN (SELECT value->>0,value->>1 FROM json_each(?))
+            ORDER BY due,job LIMIT 32",
+        )?;
+        let mut rows = stmt.query(params![start, until, keys])?;
         let mut items = vec![];
         while let Some(row) = rows.next()? {
             items.push(Self::decode_job(row)?);
@@ -599,6 +885,10 @@ impl Host {
                     (&self.space, &generation, account),
                     time,
                 )?;
+                if click.job.is_empty() && click.state.is_empty() {
+                    require(self.accounts.notification_account() == account, DENIED)?;
+                    return Ok(json!({"center":true}));
+                }
                 key = click.job;
                 expected = click.state;
                 policy_version = Some(click.version);
@@ -654,6 +944,7 @@ impl Host {
             return Ok(json!({"center":true,"jobId":key}));
         }
         require(valid_digest(&expected)&&self.root.inner.lock().unwrap().db[3].execute("UPDATE notification_jobs SET read_at=?,updated_at=? WHERE job_id=? AND schedule_generation=? AND delivery_state NOT IN ('none','dispatching')",params![time,time,key,number(&job,"scheduleGeneration")])?==1,CONFLICT)?;
+        self.reminders.lock().unwrap().edits += 1;
         self.changed();
         Ok(json!(true))
     }
@@ -683,7 +974,6 @@ impl Host {
             policy.as_object_mut().unwrap().extend(json!({"configurationState":"ready","supported":true,"nativeSupported":native,"permissionState":if native{"granted"}else{"not-applicable"},"mode":"while-running"}).as_object().unwrap().clone());
             return Ok(policy);
         }
-        let mut jobs = vec![];
         let account = self.accounts.notification_account();
         let mut sources = self.bindings_for_notifications();
         if ctx.agent_provider.is_some() {
@@ -710,31 +1000,44 @@ impl Host {
         ) {
             return self.notification_action(ctx, op, v, &account, &sources);
         }
-        for b in &sources {
-            jobs.extend(self.jobs_for(b)?)
+        let mut scope = Vec::new();
+        let mut errors = Vec::new();
+        {
+            let reminders = self.reminders.lock().unwrap();
+            for binding in &sources {
+                for source in array(&binding.package.manifest, "notificationSources") {
+                    let key = (
+                        binding.installation.clone(),
+                        binding.key().to_owned(),
+                        string(source, "key").to_owned(),
+                    );
+                    if let Some(error) = reminders
+                        .scans
+                        .get(&key)
+                        .and_then(|scan| scan.failure.as_ref())
+                    {
+                        errors.push(json!({"provider":key.1,"source":key.2,"code":error}));
+                    }
+                    scope.push(key);
+                }
+            }
         }
-        require(
-            self.accounts.notification_account() == account && sources.iter().all(|b| b.current()),
-            DENIED,
-        )?;
-        jobs.sort_by_key(|j| (number(j, "fireAt"), string(j, "jobId").to_owned()));
+        let active = serde_json::to_string(&scope)?;
         let time = ms();
         let until = time + HORIZON;
-        match op {
+        let outcome = match op {
             "notifications.status" => {
                 require(v.is_null(), INVALID)?;
                 let mut counts = BTreeMap::new();
-                for job in jobs {
-                    let status = if !job["readAt"].is_null() || !job["clearedAt"].is_null() {
-                        "dismissed"
-                    } else {
-                        string(&job, "deliveryState")
-                    };
-                    *counts.entry(status.to_owned()).or_insert(0) += 1;
+                let enabled = self.policy()?["enabled"].clone();
+                let stores = self.root.inner.lock().unwrap();
+                stores.check()?;
+                let mut query = stores.db[3].prepare_cached(&format!("SELECT CASE WHEN read_at IS NOT NULL OR cleared_at IS NOT NULL THEN 'dismissed' ELSE delivery_state END AS status,count(*) FROM notification_jobs WHERE {VISIBLE} GROUP BY status"))?;
+                let mut rows = query.query([&active])?;
+                while let Some(row) = rows.next()? {
+                    counts.insert(row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
                 }
-                Ok(
-                    json!({"enabled":self.policy()?["enabled"],"supported":true,"mode":"while-running","configurationState":"ready","counts":counts,"nativeSupported":native}),
-                )
+                json!({"enabled":enabled,"supported":true,"mode":"while-running","configurationState":"ready","counts":counts,"nativeSupported":native,"errors":errors})
             }
             "notifications.conflicts" | "platform.notifications.conflicts" => {
                 let width = v
@@ -748,65 +1051,159 @@ impl Host {
                 )?;
                 let width = width * 60000;
                 let start = fire_at(v)? / width * width;
-                jobs.retain(|j| {
-                    j["status"] == "planned"
-                        && (start..start + width).contains(&number(j, "fireAt"))
-                        && !(j["notificationId"] == v["excludeNotificationId"]
-                            && j["provider"] == v["excludeProvider"])
-                });
-                Ok(
-                    json!({"bucketStart":start,"bucketEnd":start+width,"coverageUntil":until,"count":jobs.len(),"items":jobs}),
-                )
+                let stores = self.root.inner.lock().unwrap();
+                stores.check()?;
+                let filter = format!(
+                    "{VISIBLE} AND schedule_state='planned' AND delivery_state='none' AND fire_at>=?2 AND fire_at<?3 AND NOT(module_key=?4 AND notification_id=?5)"
+                );
+                let args = params![
+                    active,
+                    start,
+                    start + width,
+                    string(v, "excludeProvider"),
+                    string(v, "excludeNotificationId")
+                ];
+                let db = &stores.db[3];
+                let count: i64 = db.query_row(
+                    &format!("SELECT count(*) FROM notification_jobs WHERE {filter}"),
+                    args,
+                    |row| row.get(0),
+                )?;
+                let mut query = db.prepare_cached(&format!(
+                    "SELECT * FROM notification_jobs WHERE {filter} ORDER BY fire_at,job_id LIMIT 5"
+                ))?;
+                let mut rows = query.query(args)?;
+                let mut jobs = vec![];
+                while let Some(row) = rows.next()? {
+                    jobs.push(Self::decode_job(row)?);
+                }
+                json!({"bucketStart":start,"bucketEnd":start+width,"coverageUntil":until,"count":count,"items":jobs,"hasMore":count>5})
             }
             "platform.notifications.list" => {
-                let feed = v["feed"].as_str().unwrap_or("pending");
-                let limit = v.get("limit").map_or(10, |_| number(v, "limit"));
-                require(
-                    matches!(feed, "pending" | "history" | "upcoming") && (1..=20).contains(&limit),
-                    INVALID,
-                )?;
-                let pending = |j: &Value| {
-                    !matches!(string(j, "deliveryState"), "none" | "dispatching")
-                        && j["readAt"].is_null()
-                        && j["clearedAt"].is_null()
-                };
-                let unread = jobs.iter().filter(|j| pending(j)).count();
-                let unknown = jobs
-                    .iter()
-                    .filter(|j| pending(j) && j["deliveryState"] == "unknown")
-                    .count();
-                jobs.retain(|j| match feed {
-                    "upcoming" => {
-                        j["status"] == "planned" && (time..until).contains(&number(j, "fireAt"))
+                let stores = self.root.inner.lock().unwrap();
+                stores.check()?;
+                let mut page =
+                    Self::notification_page(&stores.db[3], &self.reminders, &active, v, time)?;
+                if let Some(rows) = page["items"].as_array_mut() {
+                    for entry in rows {
+                        if let Some(provider) = sources
+                            .iter()
+                            .find(|binding| binding.key() == entry["provider"])
+                        {
+                            entry["providerLabel"] = provider.package.manifest["name"].clone();
+                        }
                     }
-                    "pending" => pending(j),
-                    _ => {
-                        !matches!(string(j, "deliveryState"), "none" | "dispatching") && !pending(j)
-                    }
-                });
-                if feed != "upcoming" {
-                    jobs.reverse()
                 }
-                let total = jobs.len();
-                let cursor = string(v, "cursor");
-                if !cursor.is_empty() {
-                    let at = jobs
-                        .iter()
-                        .position(|j| j["jobId"] == cursor)
-                        .ok_or(INVALID)?;
-                    jobs.drain(..=at);
-                }
-                let more = jobs.len() > limit as usize;
-                jobs.truncate(limit as usize);
-                let next = more.then(|| jobs.last().unwrap()["jobId"].clone());
-                Ok(
-                    json!({"items":jobs,"totalCount":total,"unreadCount":unread,"unconfirmedCount":unknown,"nextCursor":next,"coverageUntil":until,"errors":[]}),
-                )
+                page["errors"] = json!(errors);
+                page
             }
-            _ => Err(INVALID),
+            _ => return Err(INVALID),
+        };
+        require(
+            self.accounts.notification_account() == account && sources.iter().all(|b| b.current()),
+            DENIED,
+        )?;
+        Ok(outcome)
+    }
+
+    fn notification_page(
+        db: &Connection,
+        cache: &Mutex<Reminders>,
+        active: &str,
+        v: &Value,
+        time: i64,
+    ) -> Result<Value> {
+        let until = time + HORIZON;
+        let mut feed = v["feed"].as_str().unwrap_or("pending");
+        let limit = v.get("limit").map_or(10, |_| number(v, "limit"));
+        let around = string(v, "around");
+        let cursor = string(v, "cursor");
+        require(
+            matches!(feed, "pending" | "history" | "upcoming")
+                && (1..=20).contains(&limit)
+                && (around.is_empty() || cursor.is_empty()),
+            INVALID,
+        )?;
+        let previous = cursor.starts_with('-');
+        let anchor = if around.is_empty() {
+            cursor.trim_start_matches('-')
+        } else {
+            around
+        };
+        let position = if anchor.is_empty() {
+            None
+        } else {
+            require(valid_digest(anchor), INVALID)?;
+            let (fire, group) = db.query_row(&format!("SELECT fire_at, CASE WHEN {PENDING} THEN 'pending' WHEN {HISTORY} THEN 'history' WHEN {UPCOMING} THEN 'upcoming' ELSE '' END FROM notification_jobs WHERE {VISIBLE} AND job_id=?4"),
+                params![active,time,until,anchor], |row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?))).optional()?.ok_or(MISSING)?;
+            if !around.is_empty() {
+                feed = match group.as_str() {
+                    "history" => "history",
+                    "pending" => "pending",
+                    "upcoming" => "upcoming",
+                    _ => return Err(MISSING),
+                };
+            }
+            Some(fire)
+        };
+        let counts = NotificationTotals::read(db, cache, active, time)?;
+        let (test, total) = match feed {
+            "upcoming" => (UPCOMING, counts.3),
+            "history" => (HISTORY, counts.2),
+            _ => (PENDING, counts.0),
+        };
+        let ascending = (feed == "upcoming") ^ previous;
+        let (order, op, bound) = if ascending {
+            ("ASC", ">", -1)
+        } else {
+            ("DESC", "<", i64::MAX)
+        };
+        let inclusive = if around.is_empty() { "" } else { "=" };
+        let mut query = db.prepare_cached(&format!(
+            "SELECT * FROM notification_jobs INDEXED BY idx_notification_jobs_fire_at
+            WHERE (fire_at,job_id){op}{inclusive}(?4,?5) AND {test} AND {VISIBLE}
+            ORDER BY fire_at {order},job_id {order} LIMIT ?6"
+        ))?;
+        let mut rows = query.query(params![
+            active,
+            time,
+            until,
+            position.unwrap_or(bound),
+            anchor,
+            limit + 1
+        ])?;
+        let mut jobs = vec![];
+        let mut length = 0;
+        let mut more = false;
+        while let Some(row) = rows.next()? {
+            let job = Self::decode_job(row)?;
+            length += serde_json::to_vec(&job)?.len();
+            if jobs.len() == limit as usize || length > 14336 && !jobs.is_empty() {
+                more = true;
+                break;
+            }
+            jobs.push(job);
         }
+        let continuing = more.then(|| jobs.last().unwrap()["jobId"].clone());
+        let opposite = position.and_then(|_| jobs.first().map(|row| row["jobId"].clone()));
+        let (prior, next) = if previous {
+            jobs.reverse();
+            (continuing, opposite)
+        } else {
+            (opposite, continuing)
+        };
+        let prior = prior.and_then(|key| key.as_str().map(|id| format!("-{id}")));
+        Ok(
+            json!({"feed":feed,"items":jobs,"totalCount":total,"unreadCount":counts.0,"unconfirmedCount":counts.1,"nextCursor":next,"previousCursor":prior,"coverageUntil":until}),
+        )
     }
 }
+const VISIBLE: &str = "(installation_id,module_key,source_key) IN (SELECT value->>0,value->>1,value->>2 FROM json_each(?1))";
+const PENDING: &str =
+    "delivery_state NOT IN ('none','dispatching') AND read_at IS NULL AND cleared_at IS NULL";
+const HISTORY: &str = "delivery_state NOT IN ('none','dispatching') AND (read_at IS NOT NULL OR cleared_at IS NOT NULL)";
+const UPCOMING: &str =
+    "schedule_state='planned' AND delivery_state='none' AND fire_at>=?2 AND fire_at<?3";
 fn desktop_click_token(token: &str) -> bool {
     token.len() == 32
         && token
@@ -849,9 +1246,22 @@ impl Host {
         let space = digest(format!("{}:{}", self.space, self.device));
         let account = digest(&current);
         let mut jobs = vec![];
-        for source in sources {
-            require(source.current(), DENIED)?;
-            jobs.extend(self.jobs_for(source)?);
+        require(sources.iter().all(|source| source.current()), DENIED)?;
+        let active = self.delivery_sources(sources);
+        if !active.is_empty() {
+            let keys = serde_json::to_string(&active)?;
+            let stores = self.root.inner.lock().unwrap();
+            let mut start = now + 1;
+            for _ in 0..16 {
+                let upcoming = Self::due_jobs(&stores.db[3], &keys, start, now + 48 * 3600000)?;
+                let Some(first) = upcoming.first() else { break };
+                start = (number(first, "fireAt") / 15000 + 1) * 15000;
+                jobs.extend(
+                    upcoming
+                        .into_iter()
+                        .take_while(|job| number(job, "fireAt") < start),
+                );
+            }
         }
         let version = number(policy, "version");
         let mut fresh = now + 86400000;
@@ -942,21 +1352,18 @@ mod tests {
             sync::B64.encode(random_token()?),
         ];
         for (position, token) in tokens.iter().enumerate() {
-            settings.desktop_clicks(|clicks| {
-                clicks.insert(
-                    digest(token),
-                    DesktopClick {
-                        space: "space".into(),
-                        generation: "generation".into(),
-                        account: "account".into(),
-                        state: "state".into(),
-                        job: format!("reminder-{position}"),
-                        version: number(&version, "version"),
-                        expires: time + 600_000,
-                    },
-                );
-                ((), true)
-            })?;
+            settings.store_desktop_click(
+                token,
+                &DesktopClick {
+                    space: "space".into(),
+                    generation: "generation".into(),
+                    account: "account".into(),
+                    state: "state".into(),
+                    job: format!("reminder-{position}"),
+                    version: number(&version, "version"),
+                    expires: time + 600_000,
+                },
+            )?;
         }
         drop(settings);
         let settings = ApplicationSettings::open(folder.path())?;
@@ -1107,17 +1514,17 @@ mod tests {
         let enabled = settings.notification_policy(Some(&change))?;
         assert_eq!(enabled["version"], 2);
         assert_eq!(settings.notification_policy(Some(&change)), Err(CONFLICT));
-        assert_eq!(bounds(256, 4096, 33554432), Ok(()));
-        for (provider, total, bytes) in [(257, 0, 0), (0, 4097, 0), (0, 0, 33554433)] {
-            assert_eq!(bounds(provider, total, bytes), Err(LARGE))
-        }
+
         let install = id()?;
         let fire = "2026-01-01T00:00:00.000Z";
         let item = json!({"id":id()?,"occurrenceKey":"once","fireAt":fire,"title":{"zh":"提醒","en":"Reminder"},"body":{"zh":"","en":""}});
         let at = fire_at(&item)?;
-        let jobs = vec![("reminders".into(), item)];
+        let jobs = vec![item];
         let s = root.inner.lock().unwrap();
         let db = &s.db[3];
+        let reconcile = |db: &Connection, install: &str, module: &str, jobs: &[Value], at| {
+            reconcile_page(db, install, module, "reminders", jobs, at, None, None)
+        };
         reconcile(db, &install, "notes", &jobs, at)?;
         let key: String = db.query_row("SELECT job_id FROM notification_jobs", [], |r| r.get(0))?;
         assert!(claim(db, &key, 1, at, at)?);

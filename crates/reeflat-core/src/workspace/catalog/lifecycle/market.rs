@@ -1,4 +1,5 @@
 use super::*;
+mod cache;
 #[cfg(test)]
 mod tests;
 mod trust;
@@ -39,6 +40,8 @@ fn configured() -> Option<Origin> {
 #[derive(Default)]
 pub(in crate::workspace::catalog) struct Market {
     index: Mutex<Option<Arc<Index>>>,
+    assets: cache::Assets,
+    client: Mutex<Option<(Option<ureq::Proxy>, ureq::Agent)>>,
     #[cfg(test)]
     endpoint: Mutex<Option<Origin>>,
 }
@@ -62,6 +65,15 @@ fn limit(path: &str) -> Result<usize> {
         _ => Err(INVALID),
     }
 }
+fn valid_tag(s: &str) -> bool {
+    let text = s.strip_prefix("W/").unwrap_or(s);
+    (2..=256).contains(&text.len())
+        && text.starts_with('"')
+        && text.ends_with('"')
+        && text[1..text.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"')
+}
 impl Origin {
     fn slot(&self) -> String {
         format!(
@@ -70,7 +82,37 @@ impl Origin {
         )
     }
     #[expect(deprecated)]
-    fn response(&self, h: &Host, path: &str) -> Result<ureq::Body> {
+    fn client(&self, h: &Host, proxy: Option<ureq::Proxy>) -> ureq::Agent {
+        let mut pool = h.market.client.lock().unwrap();
+        if let Some((active, client)) = pool.as_ref()
+            && *active == proxy
+        {
+            return client.clone();
+        }
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .proxy(proxy.clone())
+            .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::Rustls)
+                    .root_certs(ureq::tls::RootCerts::WebPki)
+                    .unversioned_rustls_crypto_provider(Arc::new(
+                        rustls::crypto::ring::default_provider(),
+                    ))
+                    .build(),
+            )
+            .build()
+            .into();
+        *pool = Some((proxy, client.clone()));
+        client
+    }
+    fn request(
+        &self,
+        h: &Host,
+        path: &str,
+        validator: Option<&str>,
+    ) -> Result<(Option<ureq::Body>, Option<String>)> {
         let max = limit(path)?;
         let local = cfg!(any(debug_assertions, test))
             && self
@@ -91,31 +133,46 @@ impl Origin {
         } else {
             ureq::Proxy::try_from_env()
         };
-        let client: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .proxy(proxy)
+        let client = self.client(h, proxy);
+        let mut request = client
+            .get(&url)
+            .config()
             .timeout_global(Some(Duration::from_secs(if path.ends_with(".zip") {
                 180
             } else {
                 12
             })))
-            .http_status_as_error(false)
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .provider(ureq::tls::TlsProvider::Rustls)
-                    .root_certs(ureq::tls::RootCerts::WebPki)
-                    .unversioned_rustls_crypto_provider(Arc::new(
-                        rustls::crypto::ring::default_provider(),
-                    ))
-                    .build(),
-            )
             .build()
-            .into();
-        let response = client
-            .get(&url)
-            .header("Accept-Encoding", "identity")
-            .call()
-            .map_err(|_| OFFLINE)?;
+            .header("Accept-Encoding", "identity");
+        if path == "head.json" {
+            request = request.header("Cache-Control", "no-cache");
+        }
+        if let Some(tag) = validator {
+            require(path == "head.json", INVALID)?;
+            request = request.header("If-None-Match", tag);
+        }
+        let response = request.call().map_err(|_| OFFLINE)?;
+        #[cfg(test)]
+        if !local {
+            println!(
+                "MARKET_GET {path} status={} conditional={}",
+                response.status().as_u16(),
+                validator.is_some()
+            );
+        }
+        let tag = response
+            .headers()
+            .get("etag")
+            .and_then(|value| value.to_str().ok())
+            .filter(|s| valid_tag(s))
+            .map(str::to_owned);
+        if response.status().as_u16() == 304 {
+            require(
+                validator.is_some() && (tag.is_none() || tag.as_deref() == validator),
+                PROOF,
+            )?;
+            return Ok((None, tag));
+        }
         let status = response.status();
         if status.is_server_error() || status.as_u16() == 429 {
             return Err(OFFLINE);
@@ -138,22 +195,26 @@ impl Origin {
                 },
             )?;
         }
-        Ok(response.into_body())
+        Ok((Some(response.into_body()), tag))
+    }
+    fn response(&self, h: &Host, path: &str) -> Result<ureq::Body> {
+        self.request(h, path, None)?.0.ok_or(PROOF)
     }
     fn get(&self, h: &Host, path: &str) -> Result<Vec<u8>> {
+        self.read(path, self.response(h, path)?)
+    }
+    fn read(&self, path: &str, mut body: ureq::Body) -> Result<Vec<u8>> {
         require(!path.ends_with(".zip"), INVALID)?;
         let max = limit(path)?;
         let mut raw = Vec::new();
-        self.response(h, path)?
-            .as_reader()
+        body.as_reader()
             .take(max as u64 + 1)
             .read_to_end(&mut raw)
             .map_err(|_| OFFLINE)?;
         require(raw.len() <= max, LARGE)?;
         Ok(raw)
     }
-    fn download(&self, h: &Host) -> Result<Value> {
-        let head = trust::decode(&self.get(h, "head.json")?)?;
+    fn download(&self, h: &Host, head: Value) -> Result<Value> {
         let keys = trust::decode(&self.get(h, "keys.json")?)?;
         trust::header(&self.root, &keys, &head, elapsed().as_millis() as i64)?;
         let raw = self.get(h, string(&head, "snapshotPath"))?;
@@ -206,7 +267,39 @@ impl Host {
         require(&index.floor == floor, CONFLICT)
     }
     fn refresh_catalog(self: &Arc<Self>, source: &Origin) -> Result<Arc<Index>> {
-        let mut doc = source.download(self)?;
+        let cached = self
+            .catalog_index()
+            .ok()
+            .filter(|index| index.fresh().is_ok());
+        let validator = cached
+            .as_ref()
+            .and_then(|index| index.etag.lock().unwrap().clone());
+        let (response, etag) = source.request(self, "head.json", validator.as_deref())?;
+        let head = match response {
+            Some(body) => trust::decode(&source.read("head.json", body)?)?,
+            None => cached.as_ref().ok_or(PROOF)?.head.clone(),
+        };
+        if let Some(index) = cached.filter(|index| index.head == head) {
+            let _guard = self.mutation.lock().unwrap();
+            require(self.catalog_index()?.floor == index.floor, CONFLICT)?;
+            index.fresh()?;
+            if etag.is_some() && validator != etag {
+                ApplicationSettings::open(&self.options.settings)?.change(
+                    &source.slot(),
+                    MAX_CACHE,
+                    |raw| {
+                        let mut doc: Value = serde_json::from_slice(raw)?;
+                        require(doc["floor"] == index.floor, CONFLICT)?;
+                        doc["etag"] = json!(etag);
+                        Ok(((), Some(serde_json::to_vec(&doc)?)))
+                    },
+                )?;
+                *index.etag.lock().unwrap() = etag;
+            }
+            return Ok(index);
+        }
+        let mut doc = source.download(self, head)?;
+        doc["etag"] = json!(etag);
         let index = Arc::new(Index::verify(&source.root, &doc, false)?);
         doc["floor"] = index.floor.clone();
         let encoded = serde_json::to_vec(&doc)?;
@@ -246,21 +339,42 @@ impl Host {
         }
         Ok(index)
     }
-    fn market_page(&self, index: &Index, v: &Value, offline: bool, preview: bool) -> Result<Value> {
+    fn market_page(
+        &self,
+        index: &Index,
+        v: &Value,
+        offline: bool,
+        preview: bool,
+        checked: bool,
+    ) -> Result<Value> {
         index.fresh()?;
         let kind = string(v, "kind");
         let query = string(v, "query").trim().to_lowercase();
         let after = string(v, "after");
+        let before = string(v, "before");
         require(
             matches!(kind, "plugin" | "theme")
                 && query.len() <= 512
-                && (after.is_empty() || v["sequence"] == index.floor["sequence"]),
+                && (before.is_empty() || after.is_empty())
+                && ((before.is_empty() && after.is_empty())
+                    || v["sequence"] == index.floor["sequence"]),
             INVALID,
         )?;
         let mut rows = Vec::new();
         let mut more = false;
-        for (key, row) in &index.rows {
-            if key.as_str() <= after || row["kind"] != kind {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let entries: Box<dyn Iterator<Item = _> + '_> = if before.is_empty() {
+            Box::new(index.rows.range::<str, _>((Excluded(after), Unbounded)))
+        } else {
+            Box::new(
+                index
+                    .rows
+                    .range::<str, _>((Unbounded, Excluded(before)))
+                    .rev(),
+            )
+        };
+        for (key, row) in entries {
+            if row["kind"] != kind {
                 continue;
             }
             let m = &row["metadata"];
@@ -299,15 +413,23 @@ impl Host {
             } else {
                 compatible(m).err().map(|e| e.0)
             };
-            rows.push(json!({"key":key,"kind":kind,"health":row["health"],"repository":row["repository"],"metadata":m,"sha256":row["release"]["sha256"],"version":row["release"]["version"],"issue":issue,"installed":prior["installed"]==true,"current":prior["installed"]==true&&prior["digest"]==row["release"]["sha256"],"expectedRevision":prior["revision"]}));
+            rows.push(json!({"key":key,"kind":kind,"health":row["health"],"repository":row["repository"],"metadata":m,"iconSha256":row["display"][string(m,"appIcon")]["sha256"],"sha256":row["release"]["sha256"],"version":row["release"]["version"],"issue":issue,"installed":prior["installed"]==true,"current":prior["installed"]==true&&prior["digest"]==row["release"]["sha256"],"expectedRevision":prior["revision"]}));
         }
-        let next = if more {
-            rows.last().unwrap()["key"].clone()
+        if !before.is_empty() {
+            rows.reverse();
+        }
+        let next = if !before.is_empty() || more {
+            rows.last().map(|row| &row["key"])
         } else {
-            Value::Null
+            None
+        };
+        let previous = if !after.is_empty() || more && !before.is_empty() {
+            rows.first().map(|row| &row["key"])
+        } else {
+            None
         };
         Ok(
-            json!({"items":rows,"next":next,"context":self.context,"offline":offline,"preview":preview,"publishedAt":index.head["publishedAt"],"sequence":index.floor["sequence"]}),
+            json!({"checked":checked,"items":rows,"next":next,"previous":previous,"context":self.context,"offline":offline,"preview":preview,"publishedAt":index.head["publishedAt"],"sequence":index.floor["sequence"]}),
         )
     }
     fn market_asset(&self, source: &Origin, v: &Value) -> Result<Value> {
@@ -323,28 +445,14 @@ impl Host {
         let path = string(file, "path");
         let hash = string(file, "sha256");
         limit(path)?;
-        let slot = format!(
-            "market-asset/{}",
-            u8::from_str_radix(&hash[..2], 16).map_err(|_| PROOF)? % 64
-        );
-        let settings = ApplicationSettings::open(&self.options.settings)?;
-        let cached = settings.change(&slot, 2 << 20, |raw| {
-            Ok((
-                serde_json::from_slice::<String>(raw)
-                    .ok()
-                    .and_then(|s| STANDARD.decode(s).ok())
-                    .filter(|b| digest(b) == hash),
-                None,
-            ))
-        })?;
-        let bytes = if let Some(bytes) = cached {
+        let size = number(file, "size") as usize;
+        let settings = &self.options.settings;
+        let bytes = if let Some(bytes) = self.market.assets.read(settings, hash, size) {
             bytes
         } else {
             let bytes = source.get(self, path)?;
-            require(digest(&bytes) == hash && file["size"] == bytes.len(), PROOF)?;
-            settings.change(&slot, 2 << 20, |_| {
-                Ok(((), Some(encode(&STANDARD.encode(&bytes))?)))
-            })?;
+            require(bytes.len() == size && digest(&bytes) == hash, PROOF)?;
+            self.market.assets.save(settings, hash, &bytes);
             bytes
         };
         require(
@@ -378,8 +486,16 @@ impl Host {
         let source = self.market_source()?;
         match op {
             "platform.marketplace.catalog" => {
-                require(shape(v, "kind", "query after sequence refresh"), INVALID)?;
-                let (index, offline) = if v["refresh"] == true || self.catalog_index().is_err() {
+                require(
+                    shape(v, "kind", "query after before sequence refresh"),
+                    INVALID,
+                )?;
+                let checked = v["refresh"] == true
+                    || self
+                        .catalog_index()
+                        .and_then(|index| index.fresh())
+                        .is_err();
+                let (index, offline) = if checked {
                     match self.refresh_catalog(&source) {
                         Ok(current) => (current, false),
                         Err(OFFLINE) => (self.catalog_index().map_err(|_| OFFLINE)?, true),
@@ -388,7 +504,7 @@ impl Host {
                 } else {
                     (self.catalog_index()?, false)
                 };
-                self.market_page(&index, v, offline, source.preview)
+                self.market_page(&index, v, offline, source.preview, checked)
             }
             "platform.marketplace.asset" => self.market_asset(&source, v),
             "platform.marketplace.install" => {

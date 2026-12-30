@@ -95,6 +95,8 @@ export function StreamList<T>(props:{
  rows:readonly T[];identify:(row:T)=>string;render:(row:T,index:number)=>JSX.Element;
  header?:()=>JSX.Element;footer?:()=>JSX.Element;onEnd?:()=>void;onStart?:()=>void;
  onVisible?:(id:string)=>void;bind?:(scroll:(index:number)=>void)=>void;
+ onPosition?:(height:number,viewport:number,top:number)=>void;
+ followThreshold?:number;
  enabled?:boolean;estimatedItemSize?:number;testID?:string;
 }){
  let list:ListRef|undefined,visible:{id:string;offset:number}|undefined;
@@ -126,14 +128,15 @@ export function StreamList<T>(props:{
  }
  props.bind?.(index=>{
   ++revision;cancelAnimationFrame(restore);
-  if(index>=0&&index<props.rows.length)list?.scrollToIndex({index,animated:false});
+  if(index===-1)list?.scrollToEnd({animated:false});
+  else if(index>=0&&index<props.rows.length)list?.scrollToIndex({index,animated:false});
   observe();
  });
  effect(()=>{
   const items=props.rows;
   if(!items.length){first=last="";visible=undefined;initial=position=userMoves=0;return;}
   if(props.enabled===false)return;
-  const target=visible,ticket=++revision;
+  const target=props.followThreshold===undefined?visible:undefined,ticket=++revision;
   cancelAnimationFrame(restore);
   restore=requestAnimationFrame(async()=>{
    if(!alive||ticket!==revision||!list)return;
@@ -149,10 +152,13 @@ export function StreamList<T>(props:{
  });
  cleanup(()=>{alive=false;cancelAnimationFrame(frame);cancelAnimationFrame(restore);});
  return <List class="flex-1" testID={props.testID} each={props.rows} ref={node=>list=node} keyExtractor={props.identify}
+  initialScrollAtEnd={props.followThreshold!==undefined}
+  maintainVisibleContentPosition={props.followThreshold===undefined?undefined:{autoscrollToBottomThreshold:props.followThreshold,animated:false}}
   header={props.header} footer={props.footer} estimatedItemSize={size()}
   onLayout={event=>viewport=event.bounds.size.height}
   onScroll={event=>{
    const y=event.offset.y;
+   props.onPosition?.(event.contentSize.height,viewport||event.size.height,y);
    if(position!==y){
     if(y>position)first="";else last="";
     position=y;userMoves++;

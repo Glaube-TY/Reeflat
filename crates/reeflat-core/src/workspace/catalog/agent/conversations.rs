@@ -1,5 +1,6 @@
 use super::*;
 use drafts::{Attachment, Draft, Reference};
+mod history;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -43,6 +44,12 @@ pub(super) struct Message {
     pub id: String,
     pub role: String,
     pub text: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text_key: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub text_parts: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stop_reason: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub run_id: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -103,6 +110,7 @@ struct Page {
     id: String,
     #[serde(default)]
     before: usize,
+    after: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -110,6 +118,7 @@ struct Fork {
     id: String,
     message_id: String,
     branch_id: String,
+    revision: Option<i64>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -182,22 +191,38 @@ impl Conversation {
         }
         Ok(start)
     }
-    fn page(mut self, s: &Store<'_>, before: usize, markers: bool) -> Result<Value> {
-        let start = self.load(s, before, 28)?;
+    fn page(mut self, s: &Store<'_>, before: usize, after: Option<usize>) -> Result<Value> {
+        let count = self.message_count.max(self.messages.len());
+        let (end, limit) = if let Some(offset) = after {
+            require(before == 0 && offset < count, INVALID)?;
+            let end = count.min(offset.saturating_add(28));
+            (end, end - offset)
+        } else {
+            (if before == 0 { count } else { before }, 28)
+        };
+        let start = self.load(s, end, limit)?;
         self.credential_digest.clear();
         for message in &mut self.messages {
-            message.attachment_contents.clear()
+            message.hide_contents()
         }
         let mut reply = json!(self);
         if start > 0 {
             reply["before"] = json!(start)
         }
-        if before == 0 && markers {
-            let mut rows: Vec<Value> = s.records(&format!("context-marker:{}:", self.id), -1)?;
-            if !rows.is_empty() {
-                rows.reverse();
-                reply["contextMarkers"] = Value::Array(rows);
-            }
+        if end < count {
+            reply["after"] = json!(end)
+        }
+        let prefix = format!("context-marker:{}:", self.id);
+        let mut statement = s.db.prepare("SELECT value_json FROM app_settings WHERE scope=? AND setting_key>=? AND setting_key<? AND json_extract(value_json,'$.value.before') BETWEEN ? AND ? ORDER BY setting_key")?;
+        let markers = statement
+            .query_map(
+                params![s.scope, prefix, format!("{prefix}\x7f"), start, end],
+                |row| row.get(0),
+            )?
+            .map(|row| decode::<Value>(row?))
+            .collect::<Result<Vec<_>>>()?;
+        if !markers.is_empty() {
+            reply["contextMarkers"] = Value::Array(markers)
         }
         Ok(reply)
     }
@@ -217,42 +242,6 @@ impl Store<'_> {
             BAD,
         )?;
         Ok(session)
-    }
-    pub(super) fn sessions(&self) -> Result<Vec<Conversation>> {
-        let mut rows: Vec<Conversation> = self.records("session:", 128)?;
-        for row in &mut rows {
-            row.normalize()
-        }
-        Ok(rows)
-    }
-    fn search(&self, query: &str) -> Result<Value> {
-        let query = query.trim().to_lowercase();
-        require(
-            !query.is_empty() && query.len() <= 256 && !query.contains('\0'),
-            INVALID,
-        )?;
-        let mut stmt=self.db.prepare("SELECT DISTINCT substr(setting_key,9,36) FROM app_settings WHERE scope=? AND setting_key>='message:' AND setting_key<? AND instr(lower(json_extract(value_json,'$.value.text')),lower(?))>0")?;
-        let found = stmt
-            .query_map(params![self.scope, "message:\x7f", query], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
-        let mut rows = Vec::new();
-        for row in self.sessions()? {
-            if row.external != Some(true)
-                && (found.contains(&row.id)
-                    || row.title.to_lowercase().contains(&query)
-                    || row.message_count == 0
-                        && self
-                            .session(&row.id)?
-                            .messages
-                            .iter()
-                            .any(|m| m.text.to_lowercase().contains(&query)))
-            {
-                rows.push(row.summary());
-            }
-        }
-        Ok(Value::Array(rows))
     }
     fn group(&self, key: &str) -> Result<Option<Group>> {
         require(is_id(key), INVALID)?;
@@ -288,7 +277,6 @@ impl Store<'_> {
             )?;
             return Ok(json!(row));
         }
-        require(self.records::<Group>("group:", 128)?.len() < 128, INVALID)?;
         let created_at = timestamp()?;
         let group = Group {
             id: key.clone(),
@@ -346,40 +334,83 @@ impl Store<'_> {
                     previous.fork_source == f.id && previous.fork_message == f.message_id,
                     CONFLICT,
                 )?;
-                return previous.page(self, 0, false);
+                return previous.page(self, 0, None);
             }
             Err(MISSING) => (),
             Err(e) => return Err(e),
         }
-        let mut original = self.session(&f.id)?;
+        let original = self.session(&f.id)?;
         require(original.external != Some(true), DENIED)?;
         require(!active(&original.run_id), BUSY)?;
-        require(self.sessions()?.len() < 128, INVALID)?;
-        original.load(self, 0, usize::MAX)?;
-        let history = &mut original.messages;
-        let target = history
-            .iter()
-            .position(|m| m.id == f.message_id)
-            .ok_or(MISSING)?;
-        let index = history[..=target]
-            .iter()
-            .rposition(|m| m.role == "user")
-            .ok_or(INVALID)?;
-        let prompt = history.remove(index);
+        require(
+            f.revision
+                .is_none_or(|revision| revision == original.revision),
+            CONFLICT,
+        )?;
+        let prefix = format!("message:{}:", f.id);
+        let index = if original.message_count > 0 {
+            self.shelf()?;
+            if self.db.execute(
+                "INSERT OR IGNORE INTO agent_loaded VALUES(?,?)",
+                params![self.scope, f.id],
+            )? != 0
+            {
+                self.db.execute("INSERT OR REPLACE INTO agent_position SELECT scope,setting_key,?2,json_extract(value_json,'$.value.id'),json_extract(value_json,'$.value.role') FROM app_settings WHERE scope=?1 AND setting_key>=?3 AND setting_key<?4",params![self.scope,f.id,prefix,format!("{prefix}\x7f")])?;
+            }
+            let target: String = self
+                .db
+                .query_row(
+                    "SELECT setting_key FROM agent_position WHERE scope=? AND sid=? AND mid=?",
+                    params![self.scope, f.id, f.message_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(MISSING)?;
+            let prompt:String=self.db.query_row("SELECT setting_key FROM agent_position WHERE scope=? AND sid=? AND role='user' AND setting_key<=? ORDER BY setting_key DESC LIMIT 1",params![self.scope,f.id,target],|r|r.get(0)).optional()?.ok_or(INVALID)?;
+            let position: usize = prompt
+                .strip_prefix(&prefix)
+                .ok_or(BAD)?
+                .parse()
+                .map_err(|_| BAD)?;
+            require(position < original.message_count, BAD)?;
+            position
+        } else {
+            let target = original
+                .messages
+                .iter()
+                .position(|m| m.id == f.message_id)
+                .ok_or(MISSING)?;
+            original.messages[..=target]
+                .iter()
+                .rposition(|m| m.role == "user")
+                .ok_or(INVALID)?
+        };
+        let mut history = original.messages.into_iter();
+        let mut read = |position: usize| -> Result<Message> {
+            if original.message_count > 0 {
+                self.read(&format!("{prefix}{position:016}"))?.ok_or(BAD)
+            } else {
+                history.next().ok_or(BAD)
+            }
+        };
         let mut branch = Conversation::new(f.branch_id)?;
+        for position in 0..index {
+            let mut message = read(position)?;
+            message.id = id()?;
+            message.run_id.clear();
+            message.version = 0;
+            self.save(&format!("message:{}:{position:016}", branch.id), &message)?;
+        }
+        let mut prompt = read(index)?;
+        self.restore_text(&mut prompt)?;
         branch.title = references::title(&prompt.text, 84);
         branch.selection = original.selection;
         branch.fork_source = f.id;
         branch.fork_message = f.message_id;
-        for (position, message) in history[..index].iter_mut().enumerate() {
-            message.id = id()?;
-            message.run_id.clear();
-            message.version = 0;
-            self.save(&format!("message:{}:{position:016}", branch.id), message)?;
-        }
         branch.message_count = index;
         self.save(&format!("session:{}", branch.id), &branch)?;
         let draft = Draft {
+            session_id: branch.id.clone(),
             revision: 1,
             text: prompt.text,
             references: prompt.context,
@@ -388,8 +419,8 @@ impl Store<'_> {
             attachment_contents: prompt.attachment_contents,
             ..Default::default()
         };
-        self.save(&format!("draft:{}", branch.id), &draft)?;
-        branch.page(self, 0, false)
+        self.save_draft(&draft)?;
+        branch.page(self, 0, None)
     }
 
     pub(super) fn remove_prefix(&self, prefix: &str) -> Result<()> {
@@ -424,21 +455,22 @@ impl Store<'_> {
         for prefix in ["session", "draft", "draft-upload", "context-state"] {
             self.remove(&format!("{prefix}:{key}"))?
         }
-        for prefix in ["context-marker", "message", "reply-version"] {
+        for prefix in [
+            "draft-body",
+            "input-part",
+            "context-marker",
+            "message",
+            "reply-version",
+        ] {
             self.remove_prefix(&format!("{prefix}:{key}:"))?
         }
+        self.remove_unused_parts()?;
         Ok(Value::Bool(true))
     }
     pub(super) fn conversation(&self, op: &str, input: Value) -> Result<Value> {
         match op {
-            "sessions.list" if input == json!({}) => Ok(Value::Array(
-                self.sessions()?
-                    .into_iter()
-                    .map(Conversation::summary)
-                    .collect(),
-            )),
+            "sessions.list" | "groups.list" | "sessions.search" => self.browse(op, input),
             "sessions.create" if input == json!({}) => {
-                require(self.sessions()?.len() < 128, INVALID)?;
                 let session = Conversation::new(id()?)?;
                 self.save(&format!("session:{}", session.id), &session)?;
                 Ok(json!(session))
@@ -447,9 +479,8 @@ impl Store<'_> {
                 let page: Page = parse(input)?;
                 let session = self.session(&page.id)?;
                 require(session.external != Some(true), DENIED)?;
-                session.page(self, page.before, true)
+                session.page(self, page.before, page.after)
             }
-            "sessions.search" if shape(&input, "query", "") => self.search(string(&input, "query")),
             "sessions.change" => self.edit_session(parse(input)?),
             "sessions.delete" if shape(&input, "id", "") => {
                 self.delete_session(string(&input, "id"))
@@ -467,13 +498,8 @@ impl Store<'_> {
                         v.session_id, v.message_id, v.version
                     ))?
                     .ok_or(MISSING)?;
-                version.attachment_contents.clear();
+                version.hide_contents();
                 Ok(json!(version))
-            }
-            "groups.list" if input == json!({}) => {
-                let mut groups: Vec<Group> = self.records("group:", 128)?;
-                groups.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
-                Ok(json!(groups))
             }
             "groups.create" => self.create_group(parse(input)?),
             "groups.update" => {
@@ -491,9 +517,19 @@ impl Store<'_> {
             "groups.delete" => {
                 let rev: Revision = parse(input)?;
                 self.group_revision(&rev.id, rev.revision)?;
-                for summary in self.sessions()? {
-                    if summary.group_id == rev.id {
-                        let mut row = self.session(&summary.id)?;
+                self.shelf()?;
+                loop {
+                    let mut members = self
+                        .db
+                        .prepare("SELECT id FROM agent_shelf WHERE scope=? AND gid=? LIMIT 32")?;
+                    let keys = members
+                        .query_map(params![self.scope, rev.id], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if keys.is_empty() {
+                        break;
+                    }
+                    for key in keys {
+                        let mut row = self.session(&key)?;
                         row.group_id.clear();
                         row.change(self)?;
                     }

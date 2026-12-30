@@ -25,6 +25,7 @@ export const sidebarLimit=(available:number)=>Math.min(480,available-589);
 type Activation={deliveryId:string;expiresAt:number;route:NoticeRoute};
 function validNotice(route:NoticeRoute){
  const text=(value:unknown)=>typeof value==="string"&&value.length>0;
+ if(route?.center===true&&route.jobId===undefined)return !route.moduleKey&&!route.viewKey&&!route.detail;
  if(!text(route?.jobId))return false;
  return route.center===true?!route.moduleKey&&!route.viewKey&&!route.detail:
   route.center===undefined&&text(route.moduleKey)&&text(route.viewKey)&&text(route.detail?.operationKey)&&text(route.detail?.entityId);

@@ -20,12 +20,16 @@ export function ExternalAgentSettings(p:{scope:SettingsScope;origin:string}){
   const sessions=signal<SessionSummary[]>([]),name=signal(""),mode=signal(0),issued=signal<Credential|undefined>(undefined),busy=signal(false),error=signal("");
   const labels=["settings.agentRequestApproval","settings.agentAssistedApproval","settings.agentFullAccess"].map(key=>t(key));
   const origin=p.origin.replace(/\/$/,"");
+  const previous=signal<string>(),next=signal<string>();
   let generation=0,first:ViewRef;
-  async function refresh(){
+  async function refresh(cursor?:string){
    const current=++generation;
    try{
-    const rows=await assistant.request<SessionSummary[]>("sessions.list");
-    if(generation===current)sessions.set(activeCredentials(rows,Date.now()/1000));
+    const page=await assistant.request<{items:SessionSummary[];previousCursor?:string;nextCursor?:string}|SessionSummary[]>("sessions.list",{window:true,external:true,cursor});
+    if(generation!==current)return;
+    sessions.set(activeCredentials(Array.isArray(page)?page:page.items,Date.now()/1000));
+    previous.set(Array.isArray(page)?undefined:page.previousCursor);
+    next.set(Array.isArray(page)?undefined:page.nextCursor);
    }catch{if(generation===current)error.set(t("settings.cannotReadAgentCredentials"));}
   }
   async function update(id?:string){
@@ -67,6 +71,7 @@ export function ExternalAgentSettings(p:{scope:SettingsScope;origin:string}){
     </View>
     <View style={{alignSelf:"flex-start"}}><Button alignStart variant="text" height={controlHeight(scope)} color={theme().danger} label={t("workbench.revokeAccess")} disabled={busy()} press={()=>update(row.id)}/></View>
    </Row>)}
+   {(!!previous()||!!next())&&<View class="flex-row justify-between"><Button variant="text" height={controlHeight(scope)} label={scope.locale()==="zh"?"上一页":"Previous"} disabled={busy()||!previous()} press={()=>refresh(previous())}/><Button variant="text" height={controlHeight(scope)} label={scope.locale()==="zh"?"下一页":"Next"} disabled={busy()||!next()} press={()=>refresh(next())}/></View>}
    {!!error()&&<Label danger text={error()}/>}
   </>,()=>!busy(),trigger,()=>first?.focus());
  }

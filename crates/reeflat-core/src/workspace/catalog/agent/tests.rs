@@ -1,6 +1,7 @@
 use super::*;
 mod execution;
 mod external;
+mod history;
 mod sessions;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -260,13 +261,38 @@ fn limits_scopes_and_credential_redaction() -> Result<()> {
     for i in 1..16 {
         save(json!({"name":format!("entry{i}"),"baseUrl":"http://[::1]","timeoutSeconds":600}))?;
     }
-    assert_eq!(
-        save(json!({"name":"overflow","baseUrl":base})),
-        Err(INVALID)
+    let saved = save(json!({"name":"additional","baseUrl":base}))?;
+    let catalog = (0..514)
+        .map(|i| json!({"id":format!("catalog-{i:04}")}))
+        .collect::<Vec<_>>();
+    h.providers.access(&h, &Context::default(), |s| {
+        let mut row = s.model(string(&saved, "id"))?;
+        let (choices, windows) = row.model.catalog(json!({"data":catalog}), "")?;
+        assert_eq!(choices.len(), 514);
+        assert_eq!(windows.len(), 514);
+        assert_eq!(choices.last().unwrap().id, "catalog-0513");
+        row.model.models = choices;
+        s.save(&format!("model:{}", row.model.id), &row)
+    })?;
+    let updated = save(
+        json!({"name":"additional","id":saved["id"],"revision":saved["revision"],"baseUrl":base,"choice":{"id":"last-choice","selected":true}}),
+    )?;
+    assert_eq!(array(&updated, "models").len(), 515);
+    let all = call(&h, "models.list", json!({}))?;
+    let profiles = all.as_array().ok_or(BAD)?;
+    assert_eq!(profiles.len(), 17);
+    let persisted = profiles
+        .iter()
+        .find(|p| p["id"] == saved["id"])
+        .ok_or(BAD)?;
+    assert!(
+        array(persisted, "models")
+            .iter()
+            .any(|m| m["id"] == "last-choice")
     );
-    assert_eq!(
-        array(&json!({"items":call(&h,"models.list",json!({}))?}), "items").len(),
-        16
+    println!(
+        "F2_AI_PROVIDERS {}",
+        json!({"providers":profiles.len(),"remote":catalog.len(),"selected":array(persisted,"models").len()})
     );
     h.close();
     assert!(

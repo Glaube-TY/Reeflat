@@ -69,8 +69,7 @@ impl Store<'_> {
                 && title.trim() == title
                 && !title.is_empty()
                 && title.len() <= 120
-                && !title.contains(['\0', '\r', '\n'])
-                && self.sessions()?.len() < 128,
+                && !title.contains(['\0', '\r', '\n']),
             INVALID,
         )?;
         execution::rank(mode)?;
@@ -355,9 +354,12 @@ impl Providers {
                     p["automatic"] = json!(true);
                     approval::stage(h, &mut p, None)?
                 }
+                if !automatic {
+                    p["expiresAt"] = json!(now() + 180);
+                }
                 self.access(h, ctx, |s| {
                     s.current_external(sid)?;
-                    require(s.records::<Value>("confirmation:", 128)?.len() < 128, BUSY)?;
+                    s.reserve_pending()?;
                     p["owner"] = json!(s.scope);
                     p["fingerprint"] = json!(approval::fingerprint(&p));
                     s.save(&format!("confirmation:{key}"), &p)
@@ -376,8 +378,7 @@ impl Providers {
             )?;
             let a = &plan["actions"][0];
             let message = format!("{}\n{}", string(a, "title"), string(a, "preview"));
-            plan["approvalPrompt"] =
-                json!({"message":message,"requestState":signed_state(h,&plan,now()+180)})
+            plan["approvalPrompt"] = json!({"message":message,"requestState":signed_state(h,&plan,plan["expiresAt"].as_i64().unwrap_or_else(||now()+180))})
         }
         Ok(approval::public(plan))
     }

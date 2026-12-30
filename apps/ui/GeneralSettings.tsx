@@ -30,12 +30,13 @@ function ProxySettings(props:Page){
 }
 function ReminderPermissions(props:Page){
  const t=message(props.scope);
- const status=signal<{granted:boolean;exactAlarmState:string}|undefined>(undefined);
+ const status=signal<{granted:boolean;exactAlarmState:string;backgroundPlanExpired?:boolean}|undefined>(undefined);
  effect(()=>{
-  if(lifecycle()==="active")void native<{granted:boolean;exactAlarmState:string}>("notification.permission").then(status.set).catch(()=>status.set(undefined));
+  if(lifecycle()==="active")void native<{granted:boolean;exactAlarmState:string;backgroundPlanExpired?:boolean}>("notification.permission").then(status.set).catch(()=>status.set(undefined));
  });
  return <View style={{gap:8,padding:12}}>
  <Label small text={t(status()?.granted?"workbench.notificationGranted":"workbench.notificationChannelDisabled")}/>
+ {status()?.backgroundPlanExpired&&<Label small text={t("workbench.notificationAlarmPlanExpired")}/>}
  <Button variant="text" label={t("workbench.notificationSystemSettings")} press={()=>native("notification.settings")}/>
  <Label small text={t(status()?.exactAlarmState==="granted"?"workbench.notificationExactAlarmGranted":"workbench.notificationExactAlarmDenied")}/>
  {status()?.exactAlarmState==="denied"&&<Button variant="text" label={t("workbench.notificationExactAlarmSettings")} press={()=>native("alarm.settings")}/>}

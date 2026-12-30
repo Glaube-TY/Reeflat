@@ -249,6 +249,40 @@ fn compact_anchors_and_history_budget() -> Result<()> {
 fn controlled_task_approval_and_delegation() -> Result<()> {
     with_services(|h, _, _, _| {
         let (listener, sid, _) = setup(h)?;
+        h.providers.access(h, &Context::default(),|s|{
+            let tx=s.db.unchecked_transaction()?;
+            for i in 0..132 {
+                let key=id()?;
+                let status=match i {130=>"cancelled",131=>"pending",_=>"completed"};
+                let mut row=json!({"id":key,"sessionId":sid,"runId":id()?,"version":1,"owner":s.scope,"installationId":"","status":status,"actions":[{"id":id()?,"arguments":{},"status":"skipped"}]});
+                if i==131 {row["expiresAt"]=json!(now()-1);}
+                row["fingerprint"]=json!(approval::fingerprint(&row));
+                s.save(&format!("confirmation:{key}"),&row)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        assert_eq!(call(h, "confirmations.list", json!({}))?, json!([]));
+        let mut request = json!({"sessionId":sid,"history":true});
+        let mut audit = BTreeSet::new();
+        let mut completed = 0;
+        let mut expired = 0;
+        loop {
+            let page = call(h, "confirmations.list", request.clone())?;
+            let items = array(&page, "items");
+            assert!(items.len() <= 24);
+            for plan in items {
+                assert!(audit.insert(string(plan, "id").to_owned()));
+                assert!(plan["actions"][0].get("arguments").is_none());
+                completed += i32::from(plan["status"] == "completed");
+                expired += i32::from(plan["status"] == "expired");
+            }
+            if page["nextCursor"].is_null() {
+                break;
+            }
+            request["cursor"] = page["nextCursor"].clone();
+        }
+        assert_eq!((audit.len(), completed, expired), (132, 130, 1));
         let run = call(h, "run.start", json!({"sessionId":sid,"input":"organize"}))?;
         let (stream, req) = accept(&listener);
         assert!(
@@ -297,6 +331,17 @@ fn controlled_task_approval_and_delegation() -> Result<()> {
         )?;
         assert_eq!(restored["status"], "partial", "{restored}");
         assert!(reply["messages"].to_string().contains("created"));
+        let receipts = call(
+            h,
+            "confirmations.list",
+            json!({"sessionId":sid,"runIds":[run["runId"]]}),
+        )?;
+        assert_eq!(receipts.as_array().ok_or(BAD)?.len(), 1);
+        assert_eq!(receipts[0]["id"], restored["id"]);
+        println!(
+            "F2_AI_APPROVAL {}",
+            json!({"completedBefore":completed,"expiredBefore":expired,"audit":audit.len(),"realAction":restored["actions"][0]["status"],"recheck":restored["status"]})
+        );
         assert_eq!(wait(h, &run)?["state"], "completed");
         Ok(())
     })
@@ -388,8 +433,14 @@ fn overlapping_task_batch_keeps_receipt_and_history() -> Result<()> {
         );
         let (socket, req) = accept(&listener);
         assert!(req["messages"].to_string().contains("partial"));
-        proposal(socket, "tasks_query", json!({"collection":"unfinished"}));
+        let preamble = "Checking the list. ".repeat(1024);
+        stream_reply(
+            socket,
+            json!({"content":preamble,"tool_calls":[{"index":0,"id":"call1","type":"function","function":{"name":"tasks_query","arguments":json!({"collection":"unfinished"}).to_string()}}]}),
+        );
         let final_request = answer(&listener);
+        let messages = array(&final_request, "messages");
+        assert_eq!(messages[messages.len() - 2]["content"], preamble);
         assert!(
             !final_request["messages"]
                 .as_array()
@@ -768,4 +819,179 @@ fn automatic_and_staging_permissions() -> Result<()> {
         assert_eq!(reply["nextOffset"], 4);
         Ok(())
     })
+}
+
+#[test]
+fn agent_stream_proof() -> Result<()> {
+    let (_dir, h) = fixture("windows")?;
+    let (listener, sid, selection) = setup(&h)?;
+    let prompt = format!("  {} \n", "海".repeat(4030));
+    let saved = call(
+        &h,
+        "draft.save",
+        json!({"sessionId":sid,"text":prompt,"references":[],"revision":0}),
+    )?;
+    assert_eq!(saved["text"], prompt);
+    let mut revision = number(&saved, "revision");
+    let bytes = format!("{}NOT_SHARED", "附件".repeat(7000)).into_bytes();
+    let mut files = Vec::new();
+    for i in 0..5 {
+        let file = json!({"id":id()?,"mime":"text/plain","name":format!("file{i}.txt"),"size":bytes.len()});
+        let mut receipt = Value::Null;
+        for (index, chunk) in bytes.chunks(19307).enumerate() {
+            receipt = call(
+                &h,
+                "draft.attach",
+                json!({"sessionId":sid,"revision":revision,"offset":index*19307,"attachment":file,"contentBase64":B64.encode(chunk)}),
+            )?;
+        }
+        revision += 1;
+        assert_eq!(receipt["draft"]["revision"], revision);
+        files.push(file);
+    }
+    let preview = call(&h, "context.read", json!({"id":sid,"selection":selection}))?;
+    let ranges = array(&preview, "sendRanges");
+    assert_eq!(ranges.len(), 5);
+    assert!(ranges.iter().all(|v| number(v, "sent") > 8000
+        && number(v, "sent") < bytes.len() as i64
+        && v["reason"] == "privacy"));
+    let run = call(
+        &h,
+        "run.start",
+        json!({"sessionId":sid,"input":"","profile":"light","useDraft":true,"draftRevision":revision,"draftSessionId":sid}),
+    )?;
+    let (mut stream, request) = accept(&listener);
+    assert!(!request.to_string().contains("NOT_SHARED"));
+    assert_eq!(request["messages"][1]["content"][0]["text"], prompt);
+    assert_eq!(array(&request["messages"][1], "content").len(), 6);
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    )?;
+    let body = "分段回复".repeat(1792);
+    frame(&mut stream, json!({"content":body}), Value::Null);
+    let start = Instant::now();
+    while events(&h, &run, 0)?["snapshot"]["textParts"] != 1 {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.providers.access(&h, &Context::default(), |store| {
+        let snapshot: Value = store
+            .read(&format!("run:{}", string(&run, "runId")))?
+            .ok_or(BAD)?;
+        assert_eq!(snapshot["state"], "running");
+        assert_eq!(snapshot["textParts"], 1);
+        let key = string(&snapshot, "textKey");
+        let first: String = store
+            .read(&format!("agent-part:{key}:0000000000000000"))?
+            .ok_or(BAD)?;
+        assert_eq!(format!("{first}{}", string(&snapshot, "text")), body);
+        Ok(())
+    })?;
+    for _ in 1..50 {
+        frame(&mut stream, json!({"content":body}), Value::Null)
+    }
+    frame(&mut stream, json!({"content":"END"}), json!("stop"));
+    drop(stream);
+    let complete = wait(&h, &run)?;
+    assert_eq!(complete["stopReason"], "stop");
+    assert_eq!(complete["sendRanges"], preview["sendRanges"]);
+    let page = call(&h, "sessions.read", json!({"id":sid}))?;
+    let reply = &page["messages"][1];
+    let tail = string(reply, "text");
+    assert!(tail.ends_with("END") && tail.len() <= super::super::stream::PART);
+    assert!(reply.get("textKey").is_none());
+    let first = call(
+        &h,
+        "sessions.part",
+        json!({"id":sid,"messageId":reply["id"],"position":1,"part":0}),
+    )?;
+    assert!(string(&first, "text").starts_with("分段回复"));
+    let full = format!("{}END", body.repeat(50));
+    h.providers.access(&h, &Context::default(), |s| {
+        let user: Message = s
+            .read(&format!("message:{sid}:0000000000000000"))?
+            .ok_or(BAD)?;
+        assert_eq!(user.text, prompt);
+        assert_eq!(user.attachments.len(), files.len());
+        for file in &user.attachment_contents {
+            assert_eq!(s.file_bytes(file, bytes.len())?, bytes)
+        }
+        let mut answer: Message = s
+            .read(&format!("message:{sid}:0000000000000001"))?
+            .ok_or(BAD)?;
+        s.restore_text(&mut answer)?;
+        assert_eq!(answer.text, full);
+        Ok(())
+    })?;
+    let export = call(&h, "sessions.export", json!({"id":sid,"zh":true}))?;
+    let ticket = string(&export, "ticket");
+    let mut markdown = Vec::new();
+    h.take_attachment(ticket)?.copy_verified(&mut markdown)?;
+    assert!(h.take_attachment(ticket).is_err() && markdown.len() > 1 << 20);
+    let document = std::str::from_utf8(&markdown).map_err(|_| BAD)?;
+    assert!(document.contains(&prompt) && document.ends_with(&format!("{full}\n")));
+    let mut reasons = vec!["stop"];
+    for (signal, expected) in [(json!("length"), "limit"), (Value::Null, "disconnect")] {
+        let fresh = call(&h, "sessions.create", json!({}))?;
+        let run = call(
+            &h,
+            "run.start",
+            json!({"sessionId":fresh["id"],"input":"question","profile":"light"}),
+        )?;
+        let (mut socket, _) = accept(&listener);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )?;
+        frame(&mut socket, json!({"content":"kept"}), signal);
+        drop(socket);
+        let snapshot = wait(&h, &run)?;
+        assert_eq!(snapshot["stopReason"], expected);
+        assert_eq!(snapshot["text"], "kept");
+        assert_eq!(
+            call(&h, "sessions.read", json!({"id":fresh["id"]}))?["messages"][1]["text"],
+            "kept"
+        );
+        reasons.push(expected);
+    }
+    let fresh = call(&h, "sessions.create", json!({}))?;
+    let mut pixels = std::io::Cursor::new(Vec::new());
+    image::GrayImage::new(2050, 2050)
+        .write_to(&mut pixels, image::ImageFormat::Png)
+        .map_err(|_| BAD)?;
+    let image = pixels.into_inner();
+    let file = json!({"id":id()?,"mime":"image/png","name":"image.png","size":image.len()});
+    for (index, chunk) in image.chunks(49152).enumerate() {
+        call(
+            &h,
+            "draft.attach",
+            json!({"sessionId":fresh["id"],"revision":0,"offset":index*49152,"attachment":file,"contentBase64":B64.encode(chunk)}),
+        )?;
+    }
+    let privacy = call(
+        &h,
+        "context.read",
+        json!({"id":fresh["id"],"selection":selection}),
+    )?;
+    assert_eq!(privacy["sendRanges"][0]["reason"], "pixels");
+    let denied = call(
+        &h,
+        "run.start",
+        json!({"sessionId":fresh["id"],"input":"","useDraft":true,"profile":"light","draftRevision":1,"draftSessionId":fresh["id"]}),
+    )?;
+    assert_eq!(wait(&h, &denied)?["stopReason"], "denied");
+    assert!(listener.accept().is_err());
+    reasons.push("denied");
+    call(&h, "sessions.delete", json!({"id":fresh["id"]}))?;
+    call(&h, "sessions.delete", json!({"id":sid}))?;
+    h.providers.access(&h, &Context::default(), |s| {
+        assert!(s.records::<String>("agent-part:", 1)?.is_empty());
+        Ok(())
+    })?;
+    println!(
+        "AGENT_STREAM {}",
+        json!({"inputChars":prompt.chars().count(),"inputBytes":prompt.len(),"attachments":files.len(),"attachmentBytes":bytes.len()*files.len(),"sentRanges":ranges,"replyBytes":full.len(),"parts":reply["textParts"],"tailBytes":tail.len(),"persistedBeforeStop":true,"stopReasons":reasons,"markdownBytes":markdown.len(),"verified":true})
+    );
+    Ok(())
 }

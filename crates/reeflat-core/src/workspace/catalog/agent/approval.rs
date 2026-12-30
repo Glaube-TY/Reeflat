@@ -62,7 +62,7 @@ fn identity(a: &Value) -> String {
 pub(super) fn previous(h: &Host, run: &Run, items: &[Value]) -> Result<Option<Value>> {
     let plans = h
         .providers
-        .access(h, &Context::default(), |s| s.plans(&run.sid))?;
+        .access(h, &Context::default(), |s| s.run_plans(&run.sid, &run.key))?;
     let mut matched = vec![];
     for item in items {
         let key = identity(item);
@@ -189,20 +189,97 @@ fn validate(s: &Store<'_>, p: &Value, key: &str) -> Result<()> {
     Ok(())
 }
 impl Store<'_> {
-    pub(super) fn plans(&self, sid: &str) -> Result<Vec<Value>> {
-        require(sid.is_empty() || is_id(sid), INVALID)?;
-        let mut plans = self.records::<Value>("confirmation:", 128)?;
-        plans.retain(|p| {
-            if sid.is_empty() {
-                unresolved(p)
-            } else {
-                p["sessionId"] == sid
-            }
-        });
-        for p in &plans {
-            validate(self, p, string(p, "id"))?
+    fn audit_index(&self) -> Result<()> {
+        self.shelf()?;
+        let mut due = self
+            .db
+            .prepare("SELECT setting_key FROM agent_shelf WHERE scope=? AND deadline<=?")?;
+        let names = due
+            .query_map(params![self.scope, now()], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for name in names {
+            let mut plan = self.confirmation(name.strip_prefix("confirmation:").ok_or(BAD)?)?;
+            require(plan["status"] == "pending", BAD)?;
+            plan["status"] = json!("expired");
+            self.save(&name, &plan)?;
         }
-        Ok(plans)
+        Ok(())
+    }
+    pub(super) fn reserve_pending(&self) -> Result<()> {
+        self.audit_index()?;
+        let count = self.db.query_row(
+            "SELECT count(*) FROM agent_shelf WHERE scope=? AND active=1",
+            [&self.scope],
+            |r| r.get::<_, i64>(0),
+        )?;
+        require(count < 128, BUSY)
+    }
+    fn decisions(
+        &self,
+        sid: &str,
+        selection: &str,
+        run: &str,
+        cursor: &str,
+        limit: i64,
+    ) -> Result<Vec<Value>> {
+        require(sid.is_empty() || is_id(sid), INVALID)?;
+        require(cursor.is_empty() || is_id(cursor), INVALID)?;
+        self.audit_index()?;
+        let before = if cursor.is_empty() {
+            "confirmation;".into()
+        } else {
+            format!("confirmation:{cursor}")
+        };
+        let filter = if sid.is_empty() { "" } else { "AND sid=?3" };
+        let sql = format!(
+            "SELECT id FROM agent_shelf WHERE scope=?1 AND setting_key>='confirmation:' AND setting_key<?2 {filter} AND {selection} ORDER BY setting_key DESC LIMIT ?5"
+        );
+        let mut stmt = self.db.prepare(&sql)?;
+        stmt.query_map(params![self.scope, before, sid, run, limit], |row| {
+            row.get::<_, String>(0)
+        })?
+        .map(|key| self.confirmation(&key?))
+        .collect()
+    }
+    pub(super) fn plans(&self, sid: &str) -> Result<Vec<Value>> {
+        self.decisions(sid, "active=1", "", "", -1)
+    }
+    pub(super) fn run_plans(&self, sid: &str, run: &str) -> Result<Vec<Value>> {
+        require(is_id(sid) && is_id(run), INVALID)?;
+        self.decisions(sid, "rid=?4", run, "", -1)
+    }
+    fn confirmation_page(&self, input: &Value) -> Result<Value> {
+        let sid = string(input, "sessionId");
+        if let Some(runs) = input.get("runIds") {
+            require(
+                is_id(sid) && input.get("history").is_none() && input.get("cursor").is_none(),
+                INVALID,
+            )?;
+            let ids: BTreeSet<String> = parse(runs.clone())?;
+            require(ids.iter().all(|id| is_id(id)), INVALID)?;
+            let rows = self.decisions(
+                sid,
+                "active=0 AND rid IN (SELECT value FROM json_each(?4))",
+                &serde_json::to_string(&ids)?,
+                "",
+                -1,
+            )?;
+            return Ok(Value::Array(rows.into_iter().map(public).collect()));
+        }
+        if input["history"] == true {
+            let mut rows = self.decisions(sid, "active=0", "", string(input, "cursor"), 25)?;
+            let more = rows.len() > 24;
+            rows.truncate(24);
+            let next = more.then(|| string(rows.last().unwrap(), "id").to_owned());
+            return Ok(
+                json!({"items":rows.into_iter().map(public).collect::<Vec<_>>(),"nextCursor":next}),
+            );
+        }
+        let mut rows = self.plans(sid)?;
+        if !sid.is_empty() {
+            rows.extend(self.decisions(sid, "active=0", "", "", 24)?);
+        }
+        Ok(Value::Array(rows.into_iter().map(public).collect()))
     }
     pub(super) fn confirmation(&self, key: &str) -> Result<Value> {
         require(is_id(key), INVALID)?;
@@ -449,10 +526,7 @@ impl Providers {
             stage(h, &mut p, None)?
         }
         self.access(h, ctx, |s| {
-            require(
-                s.records::<Value>("confirmation:", 128)?.len() < 128,
-                INVALID,
-            )?;
+            s.reserve_pending()?;
             require(s.session(&run.sid)?.run_id == run.key, CONFLICT)?;
             p["owner"] = json!(s.scope);
             p["fingerprint"] = json!(fingerprint(&p));
@@ -544,14 +618,7 @@ impl Providers {
         input: &Value,
     ) -> Result<Value> {
         if op == "confirmations.list" {
-            return self.access(h, ctx, |s| {
-                Ok(Value::Array(
-                    s.plans(string(input, "sessionId"))?
-                        .into_iter()
-                        .map(public)
-                        .collect(),
-                ))
-            });
+            return self.access(h, ctx, |s| s.confirmation_page(input));
         }
         let key = string(input, "confirmationId");
         let check = op == "confirmations.check";

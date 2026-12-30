@@ -109,7 +109,12 @@ impl Host {
                             }
                             host.archives.expire();
                             let _ = host.notification_tick();
-                            next = Instant::now() + Duration::from_secs(1);
+                            next = Instant::now()
+                                + if host.notification_pending() {
+                                    Duration::from_millis(100)
+                                } else {
+                                    Duration::from_secs(1)
+                                };
                         }
                         if host.tick() {
                             continue;
@@ -560,6 +565,7 @@ impl Host {
                 let mut response = json!({"subscriptionId":id,"sequence":s.sequence,"kind":if changed{"changed"}else{"idle"},"value":if changed{s.value.clone()}else{Value::Null}});
                 drop(h);
                 if shell {
+                    response["notificationRevision"] = json!(self.notification_revision());
                     response["themeRevision"] =
                         json!(self.theme_revision.load(Ordering::Acquire).to_string());
                     response["themeSafe"] = json!(self.options.force_safe || !self.permitted());

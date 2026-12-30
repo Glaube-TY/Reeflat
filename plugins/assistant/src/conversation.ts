@@ -3,11 +3,13 @@ import {allocate} from "../../../apps/ui/workbench";
 import {editorProtection} from "../../../apps/ui/view-host";
 import {assistant,assistantRead} from "../../../apps/ui/assistant";
 import {selectAvailableModel} from "./ModelPicker";
-import type {ApprovalMode,ChatAttachment,Confirmation,ContextMarker,ConversationGroup,Message,Model,ModelSelection,Reference,RunEvents,Session,SessionSummary,Settings,Snapshot} from "./types";
+import type {ApprovalMode,ChatAttachment,Confirmation,ContextMarker,ConversationGroup,Message,Model,ModelSelection,Reference,RunEvents,SendRange,Session,SessionSummary,Settings,Snapshot} from "./types";
 
+export type HistoryItem=SessionSummary|(ConversationGroup&{count?:number});
+export type HistoryPage={items:HistoryItem[];nextCursor?:string;previousCursor?:string;archivedCount?:number};
 export type Draft={sessionId:string;revision:number;text:string;references:Reference[];selection?:ModelSelection;attachments?:ChatAttachment[]};
 export const compactCommand="/compact";
-type ContextUsage={usedTokens:number;inputWindow:number;contextWindow:number;canCompact:boolean;percent:number;revision:number;systemTokens:number;toolTokens:number;historyTokens:number;recentTokens:number;summaryTokens:number;calibrated?:boolean;markers?:ContextMarker[]};
+type ContextUsage={sendRanges?:SendRange[];usedTokens:number;inputWindow:number;contextWindow:number;canCompact:boolean;percent:number;revision:number;systemTokens:number;toolTokens:number;historyTokens:number;recentTokens:number;summaryTokens:number;calibrated?:boolean;markers?:ContextMarker[]};
 type CompactText={text:string;remaining:string};
 type Compaction={id:string;selection:ModelSelection;requestId:string;expectedRevision:number;command?:CompactText&{draftRevision:number}};
 const rejectedCompaction=(reason:unknown)=>["conflict","forbidden","not_found","invalid_argument","agent_context_limit","agent_model_unavailable"].includes(code(reason));
@@ -24,6 +26,36 @@ const sameDraft=(a:Draft,b:Draft)=>draftIdentity(a)===draftIdentity(b);
 const empty=(sessionId=""):Draft=>({sessionId,revision:0,text:"",references:[]});
 const code=(error:unknown)=>error instanceof Error?error.message:"unknown";
 const request=assistant.request;
+type DraftHeader=Draft&{inputBytes?:number};
+async function restoreInput(value:DraftHeader,known?:string){
+ const {inputBytes,...row}=value;
+ if(!inputBytes)return row;
+ if(known!==undefined&&new TextEncoder().encode(known).length===inputBytes)return {...row,text:known};
+ const pieces:string[]=[];
+ for(let offset=0;offset<inputBytes;){
+  const part=await request<{text:string;next:number}>("draft.read",{id:row.sessionId,revision:row.revision,offset});
+  if(part.next<=offset||part.next>inputBytes||new TextEncoder().encode(part.text).length!==part.next-offset)throw Error("conflict");
+  pieces.push(part.text);
+  offset=part.next;
+ }
+ return {...row,text:pieces.join("")};
+}
+const readDraft=(id:string)=>request<DraftHeader>("draft.read",{id}).then(value=>restoreInput(value));
+async function saveDraft(value:Draft,current:()=>boolean){
+ const {sessionId,revision,text}=value;
+ if(text.length<=16384)return restoreInput(await request<DraftHeader>("draft.save",value),text);
+ const upload=await allocate();
+ let part=0;
+ for(let offset=0;offset<text.length;){
+  if(!current())throw Error("workspace_changed");
+  let end=Math.min(offset+16384,text.length);
+  if(end<text.length&&/[\uD800-\uDBFF]/.test(text[end-1]))end--;
+  await request<boolean>("draft.save",{sessionId,revision,upload,part,text:text.slice(offset,end)});
+  offset=end;part++;
+ }
+ if(!current())throw Error("workspace_changed");
+ return restoreInput(await request<DraftHeader>("draft.save",{...value,text:"",inputUpload:{id:upload,parts:part}}),text);
+}
 const rejectedHistoryWrite=new Set(["conflict","invalid_argument","forbidden","not_found","plugin_busy"]);
 export async function verifyHistoryMutation<Result>(write:()=>Promise<Result>,read:()=>Promise<Result|undefined>,checkOnly=false){
  if(!checkOnly)try{return await write();}catch(error){if(rejectedHistoryWrite.has(code(error)))throw error;}
@@ -31,27 +63,41 @@ export async function verifyHistoryMutation<Result>(write:()=>Promise<Result>,re
  if(outcome!==undefined)return outcome;
  throw Error("plugin_outcome_unknown");
 }
-const attachmentsLimit=128*1024;
 const extensions:Readonly<Record<string,string>>={
  png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",gif:"image/gif",md:"text/markdown",markdown:"text/markdown",txt:"text/plain",csv:"text/plain",json:"text/plain",log:"text/plain",
 };
 
-type Picked={name:string;size:number;bytes:()=>Promise<Uint8Array>};
+type Picked={name:string;size:number;bytes:(start:number,end:number)=>Promise<Uint8Array>};
 export function attachmentCandidate(file:Picked){
  const name=file.name.trim(),extension=name.split(".").at(-1)?.toLowerCase()??"";
  const mime=Object.hasOwn(extensions,extension)?extensions[extension]:undefined;
- if(!mime||!name||name==="."||name===".."||/[\\/:]/.test(name)||/\p{Cc}/u.test(name)||new TextEncoder().encode(name).byteLength>120||!Number.isSafeInteger(file.size)||file.size<1||file.size>(mime.startsWith("image/")?attachmentsLimit:32768))return;
+ if(!mime||!name||name==="."||name===".."||/[\\/:]/.test(name)||/\p{Cc}/u.test(name)||new TextEncoder().encode(name).byteLength>120||!Number.isSafeInteger(file.size)||file.size<1)return;
  return {name,mime,size:file.size};
 }
 export function permitsAttachments(current:ChatAttachment[],candidate:readonly {size:number}[]){
- return current.length+candidate.length<=3&&[...current,...candidate].reduce((size,row)=>size+row.size,0)<=attachmentsLimit;
+ return [...current,...candidate].every(row=>Number.isSafeInteger(row.size)&&row.size>0);
 }
 const attachmentIn=(value:Draft,file:ChatAttachment)=>value.attachments?.some(row=>row.id===file.id&&row.size===file.size&&row.name===file.name&&row.mime===file.mime);
 function attachmentConfirmed(value:Draft|undefined,expected:PendingAttachment){
  return value?.sessionId===expected.initial.sessionId&&value.revision===expected.initial.revision+1&&attachmentIn(value,expected.file)&&sameDraft(value,{...expected.initial,attachments:[...expected.initial.attachments??[],expected.file]});
 }
+const messageCapacity=84;
+export function messageWindow(current:Session,page:Session,previous:boolean,pinned:readonly string[]=[]):Session{
+ const [head,tail]=previous?[page,current]:[current,page];
+ const first=head.before??0,last=(tail.before??0)+tail.messages.length;
+ if(head.id!==tail.id||head.revision!==tail.revision||first+head.messages.length!==(tail.before??0))throw Error("conflict");
+ const joined=[...head.messages,...tail.messages];
+ if(new Set(joined.map(row=>row.id)).size!==joined.length)throw Error("conflict");
+ const removed=Math.max(0,joined.length-messageCapacity);
+ const messages=previous?joined.slice(0,messageCapacity):joined.slice(removed);
+ if(pinned.some(id=>current.messages.some(row=>row.id===id)&&!messages.some(row=>row.id===id)))return current;
+ const before=first+(previous?0:removed),end=before+messages.length;
+ const markers=new Map([...head.contextMarkers??[],...tail.contextMarkers??[]].filter(row=>row.before>=before&&row.before<=end).map(row=>[row.id,row]));
+ return {...current,messages,before:before||undefined,after:end<last?end:tail.after,contextMarkers:[...markers.values()]};
+}
 export function mergePage(previous:Session|undefined,fresh:Session,snapshot?:Snapshot){
  if(previous?.id!==fresh.id||!fresh.before)return fresh;
+ if(previous.after&&previous.revision===fresh.revision)return {...previous,runId:fresh.runId};
  const first=fresh.messages[0]?.id,start=previous.messages.findIndex(row=>row.id===first);
  if(start<=0)return fresh;
  const earlier=previous.messages.slice(0,start);
@@ -59,10 +105,13 @@ export function mergePage(previous:Session|undefined,fresh:Session,snapshot?:Sna
   const position=earlier.findIndex(row=>row.role==="assistant"&&(snapshot.regenerateMessageId?row.id===snapshot.regenerateMessageId:row.runId===snapshot.runId));
   if(position>=0&&(!snapshot.regenerateMessageId||snapshot.replyVersion)){
    const prior=earlier[position];
-   earlier[position]={...prior,text:snapshot.text,runId:snapshot.runId,references:snapshot.references,steps:snapshot.steps,durationMs:snapshot.durationMs,modelLabel:snapshot.modelLabel,version:snapshot.replyVersion??prior.version};
+   earlier[position]={...prior,text:snapshot.text,textParts:snapshot.textParts,stopReason:snapshot.stopReason,runId:snapshot.runId,references:snapshot.references,steps:snapshot.steps,durationMs:snapshot.durationMs,modelLabel:snapshot.modelLabel,version:snapshot.replyVersion??prior.version};
   }
  }
- return {...fresh,before:previous.before,messages:[...earlier,...fresh.messages]};
+ const joined=[...earlier,...fresh.messages],cut=Math.max(0,joined.length-messageCapacity);
+ const before=(previous.before??0)+cut;
+ const markers=new Map([...previous.contextMarkers??[],...fresh.contextMarkers??[]].filter(row=>row.before>=before).map(row=>[row.id,row]));
+ return {...fresh,before:before||undefined,messages:joined.slice(cut),contextMarkers:[...markers.values()]};
 }
 
 export function conversation(view:{visible:()=>boolean;identity:()=>string;writable:()=>boolean;hasHandoff?:()=>boolean;updated?:()=>void}){
@@ -99,7 +148,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
  }
  function replaceSummary(row:SessionSummary){
   if(!local(row))return;
-  sessions.set([row,...sessions().filter(item=>item.id!==row.id)]);
+  sessions.set([row,...sessions().filter(item=>item.id!==row.id).slice(0,23)]);
  }
  let configured=-1,attempt=0;
  const domain=()=>scope.split("/")[0]!;
@@ -107,6 +156,34 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   const initialScope=scope;
   const [rows,folders]=await Promise.all([shared?assistantRead<SessionSummary[]>(domain(),"sessions.list"):request<SessionSummary[]>("sessions.list"),shared?assistantRead<ConversationGroup[]>(domain(),"groups.list"):request<ConversationGroup[]>("groups.list")]);
   if(alive&&scope===initialScope){sessions.set(rows.filter(local));groups.set(folders);}
+ }
+ async function historyPage(query:string,archived:boolean,folded:string[],cursor?:string,around?:string):Promise<HistoryPage>{
+  const page=await request<HistoryPage|SessionSummary[]>(query?"sessions.search":"sessions.list",{window:true,grouped:true,archived,folded,cursor,around,...(query?{query}:{})});
+  if(Array.isArray(page))return {items:page.filter(row=>local(row)&&!!row.archived===archived),archivedCount:page.filter(row=>row.archived).length};
+  return page;
+ }
+ async function groupPage(cursor?:string){
+  const page=await request<{items:ConversationGroup[];nextCursor?:string;previousCursor?:string}|ConversationGroup[]>("groups.list",{window:true,cursor});
+  return Array.isArray(page)?{items:page}:page;
+ }
+ const pastApprovals=signal<Confirmation[]>([]);
+ let lastWindow="",auditVersion=0;
+ effect(()=>{
+  const session=selected(),sessionId=session?.id;
+  const runIds=[...new Set(session?.messages.flatMap(row=>row.runId?[row.runId]:[]))];
+  const signature=view.visible()&&sessionId&&runIds.length?JSON.stringify([view.identity(),sessionId,runIds]):"";
+  if(lastWindow===signature)return;
+  lastWindow=signature;
+  const version=++auditVersion;
+  pastApprovals.set([]);
+  if(!signature||!sessionId)return;
+  void request<Confirmation[]>("confirmations.list",{sessionId,runIds}).then(rows=>{
+   if(alive&&version===auditVersion)pastApprovals.set(approvalRows(rows,sessionId).filter(row=>!awaitingApproval(row)&&runIds.includes(row.runId)));
+  },error=>{if(alive&&version===auditVersion){lastWindow="";report(error);}});
+ });
+ function visibleApprovals(){
+  const recent=plans(),known=new Set(recent.map(row=>row.id));
+  return [...recent,...pastApprovals().filter(row=>!known.has(row.id))];
  }
  function adoptApprovals(rows:Confirmation[],sessionId:string){
   const current=approvalRows(rows,sessionId);
@@ -171,7 +248,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   pollEpoch++;clearTimeout(pollTimer);meterEpoch++;clearTimeout(meterTimer);runCursor=0;loading.set(true);problem.set("");reading.set(undefined);contextIssue.set("");
   try{
    const [value,session,confirmations]=await Promise.all([
-    request<Draft>("draft.read",{id}),
+    readDraft(id),
     id?request<Session>("sessions.read",{id}):Promise.resolve(undefined),
     request<Confirmation[]>("confirmations.list",id?{sessionId:id}:{}),
    ]);
@@ -192,10 +269,12 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   scope=view.identity();currentScope=scope;initialized=true;
   const ticket=++attempt,owner=scope;
   try{
-   const [, ,blank,waiting]=await Promise.all([configure(),list(true),request<Draft>("draft.read",{id:""}),assistantRead<Confirmation[]>(domain(),"confirmations.list")]);
+   const [, ,blank,waiting]=await Promise.all([configure(),list(true),readDraft(""),assistantRead<Confirmation[]>(domain(),"confirmations.list")]);
    if(disposed()||ticket!==attempt||view.identity()!==owner)return;
    if(!view.visible()){initialized=false;return;}
-   const choosePending=!view.hasHandoff?.()?waiting.find(row=>row.status==="pending"&&local(row)&&sessions().some(session=>session.id===row.sessionId&&!session.archived))?.sessionId:undefined;
+   const pending=view.hasHandoff?.()?undefined:waiting.find(row=>row.status==="pending"&&local(row));
+   const choosePending=pending&&(sessions().some(session=>session.id===pending.sessionId&&!session.archived)||(await request<SessionSummary[]>("sessions.list",{id:pending.sessionId})).some(item=>item.id===pending.sessionId&&!item.archived))?pending.sessionId:undefined;
+   if(disposed()||ticket!==attempt||view.identity()!==owner)return;
    const latest=!blank.text&&!blank.references.length&&!blank.attachments?.length?sessions().filter(row=>!row.archived).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))[0]?.id:undefined;
    const chosen=choosePending??latest;
    if(chosen)await restore(chosen);
@@ -222,7 +301,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
    while(!sameDraft(draft(),persisted)&&matches(token)&&view.writable()){
     const sent=draft();
     try{
-     const saved=await request<Draft>("draft.save",{...sent,revision:persisted.revision});
+     const saved=await saveDraft({...sent,revision:persisted.revision},()=>matches(token)&&view.writable());
      if(!matches(token)||saved.sessionId!==sent.sessionId)return;
      const latest=draft();
      persisted=saved;draft.set(latest===sent?saved:{...latest,revision:saved.revision});
@@ -241,7 +320,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   const token=epoch,value=draft(),upload=pendingAttachment;
   if(!view.writable())return;
   try{
-   const current=await request<Draft>("draft.read",{id:value.sessionId});
+   const current=await readDraft(value.sessionId);
    if(!matches(token)||!view.writable()||current.sessionId!==value.sessionId)return;
    if(upload){
     pendingAttachment=undefined;
@@ -272,26 +351,29 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
    if(!permitsAttachments(first.attachments??[],valid))throw Error("attachment_limit");
    for(let index=0;index<items.length;index++){
     if(!matches(token)||!view.visible()||!view.writable())return;
-    const payload=await items[index].bytes(),label=valid[index],attachment={...label,id:await allocate()};
+    const label=valid[index],attachment={...label,id:await allocate()};
     if(!matches(token)||!view.visible()||!view.writable())return;
-    if(payload.byteLength!==label.size||!permitsAttachments(draft().attachments??[],[label]))throw Error("invalid_attachment");
     const initial=draft(),expected={initial,file:attachment};
     let result:Draft|undefined,finalSent=false;
     try{
-     for(let offset=0;offset<payload.byteLength;){
+     for(let offset=0;offset<label.size;){
       if(!matches(token)||!view.visible()||!view.writable())return;
-      const chunk=payload.subarray(offset,offset+8192),next=offset+chunk.length;
-      finalSent=next===payload.length;
+      const next=Math.min(offset+49152,label.size),chunk=await items[index].bytes(offset,next);
+      if(chunk.length!==next-offset)throw Error("invalid_attachment");
+      if(!matches(token)||!view.visible()||!view.writable())return;
+      finalSent=next===label.size;
       if(finalSent)pendingAttachment=expected;
-      const progress=await request<{nextOffset:number;draft?:Draft}>("draft.attach",{sessionId:initial.sessionId,revision:initial.revision,attachment,offset,contentBase64:btoa(String.fromCharCode(...chunk))});
+      let binary="";
+      for(let at=0;at<chunk.length;at+=4096)binary+=String.fromCharCode(...chunk.subarray(at,at+4096));
+      const progress=await request<{nextOffset:number;draft?:DraftHeader}>("draft.attach",{sessionId:initial.sessionId,revision:initial.revision,attachment,offset,contentBase64:btoa(binary)});
       if(!matches(token))return;
-      if(progress.nextOffset!==next||progress.draft&&next!==payload.length)throw Error("plugin_outcome_unknown");
-      result=progress.draft;offset=next;
+      if(progress.nextOffset!==next||progress.draft&&!finalSent)throw Error("plugin_outcome_unknown");
+      result=progress.draft?await restoreInput(progress.draft,initial.text):undefined;offset=next;
      }
      if(!attachmentConfirmed(result,expected))throw Error("plugin_outcome_unknown");
     }catch(error){
      if(!matches(token))return;
-     result=view.visible()&&view.writable()?await request<Draft>("draft.read",{id:initial.sessionId}).catch(()=>undefined):undefined;
+     result=view.visible()&&view.writable()?await readDraft(initial.sessionId).catch(()=>undefined):undefined;
      if(!matches(token))return;
      if(!attachmentConfirmed(result,expected)){
       if(!finalSent||result?.revision===initial.revision&&sameDraft(result,initial)){
@@ -320,7 +402,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   if(sent.draft)adopt({...empty(sent.draft.sessionId),revision:sent.draft.revision+1});
   runCursor=snapshot.sequence;run.set(snapshot);
   const [fresh,freshDraft]=await Promise.all([request<Session>("sessions.read",{id:sent.session.id}).catch(()=>undefined),
-   sent.draft?request<Draft>("draft.read",{id:sent.session.id}).catch(()=>undefined):Promise.resolve(undefined)]);
+   sent.draft?readDraft(sent.session.id).catch(()=>undefined):Promise.resolve(undefined)]);
   if(!matches(token))return false;
   if(fresh?.id===sent.session.id&&local(fresh)){selected.set(mergePage(selected(),fresh,snapshot));replaceSummary(fresh);}
   if(freshDraft?.sessionId===sent.session.id)adopt(freshDraft);
@@ -341,7 +423,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   const token=epoch,selection=choice(),saved="draft" in turn?turn.draft:undefined,resumeRunId="resumeRunId" in turn?turn.resumeRunId:undefined;
   const sent={requestId:await allocate(),session,draft:saved,resume:resumeRunId};
   if(!matches(token)||!view.writable()||(!resumeRunId&&!selection))return;
-  const input=saved?{input:saved.text,context:saved.references,attachments:saved.attachments??[],draftSessionId:saved.sessionId,draftRevision:saved.revision}:turn;
+  const input=saved?{...(saved.text.length>16384||(saved.attachments?.length??0)>96?{input:"",useDraft:true}:{input:saved.text,context:saved.references,attachments:saved.attachments??[]}),draftSessionId:saved.sessionId,draftRevision:saved.revision}:turn;
   try{
    const snapshot=await request<Snapshot>("run.start",{...input,...(resumeRunId?{}:{selection,offsetMinutes:-new Date().getTimezoneOffset()}),sessionId:session.id,expectedApproval:session.approvalMode,requestId:sent.requestId});
    if(!await confirmSend(sent,snapshot,token)&&matches(token))await readSend(sent,token);
@@ -362,7 +444,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   }
  }
  function send(){
-  if(!canRespond()||!choice()||draft().text.trim()===compactCommand||(!draft().text.trim()&&!draft().attachments?.length&&!draft().references.length)||draft().text.length>2500)return;
+  if(!canRespond()||!choice()||draft().text.trim()===compactCommand||(!draft().text.trim()&&!draft().attachments?.length&&!draft().references.length))return;
   return act(async()=>{sending.set(true);try{const value=await flush();if(value)await dispatch(selected()??await request<Session>("sessions.create"),{draft:value});}finally{if(alive)sending.set(false);}});
  }
  async function changeApproval(mode:ApprovalMode){
@@ -426,19 +508,19 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
    }finally{approvalSync=false;poll();}
   });
  }
- async function earlier(anchor:()=>Promise<void>){
-  const session=selected();
-  if(!session?.before)return;
-  await act(async()=>{
-   const token=epoch;
-   const page=await request<Session>("sessions.read",{id:session.id,before:session.before}).catch(()=>{throw Error("cannot_read_earlier");});
-   const current=()=>{const latest=selected();return matches(token)&&view.visible()&&latest?.id===page.id&&page.id===session.id&&latest.before===session.before&&latest.revision===page.revision?latest:undefined;};
-   if(!current())return;
-   await anchor();
-   const latest=current();if(!latest)return;
-   const loaded=new Set(latest.messages.map(row=>row.id));
-   selected.set({...latest,before:page.before,messages:[...page.messages.filter(row=>!loaded.has(row.id)),...latest.messages]});
-  });
+ let paging=false;
+ async function messages(direction:"previous"|"next"|"latest",pinned:()=>readonly string[]){
+  const session=selected(),token=epoch;
+  if(!session||paging||!view.visible())return;
+  if(direction==="previous"&&!session.before||direction==="next"&&!session.after)return;
+  paging=true;
+  try{
+   const cursor=direction==="previous"?{before:session.before}:direction==="next"?{after:session.after}:{};
+   const page=await request<Session>("sessions.read",{id:session.id,...cursor});
+   if(!matches(token)||!view.visible()||selected()!==session||page.id!==session.id||!local(page))return;
+   selected.set(direction==="latest"?page:messageWindow(session,page,direction==="previous",pinned()));
+  }catch{if(matches(token))problem.set("cannot_read_earlier");}
+  finally{paging=false;}
  }
  async function fork(messageId:string){
   const session=selected(),token=epoch;
@@ -452,7 +534,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
     branchId=await allocate();
     if(!stillSource()||!matches(token))return;
     pendingForks.set(key,branchId);
-    try{await request<Session>("sessions.fork",{id:session.id,messageId,branchId});}
+    try{await request<Session>("sessions.fork",{id:session.id,messageId,branchId,revision:session.revision});}
     catch(error){
      if(rejectedHistoryWrite.has(code(error))){pendingForks.delete(key);if(stillSource())problem.set("cannot_open_branch");return;}
     }
@@ -503,7 +585,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   await historyMutation(async token=>{
    await verifyHistoryMutation(
     ()=>request<boolean>("sessions.delete",{id:row.id}),
-    async()=>!(await request<SessionSummary[]>("sessions.list")).some(item=>item.id===row.id)?true:undefined);
+    async()=>!(await request<SessionSummary[]>("sessions.list",{id:row.id,archived:!!row.archived})).some(item=>item.id===row.id)?true:undefined);
    currentHistory(token);
    sessions.set(sessions().filter(item=>item.id!==row.id));
   });
@@ -518,7 +600,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
    const group=await verifyHistoryMutation(
     ()=>request<ConversationGroup|true>(`groups.${action}`,change),
     async()=>{
-     const saved=(await request<ConversationGroup[]>("groups.list")).find(item=>item.id===id);
+     const saved=(await request<ConversationGroup[]>("groups.list",{id})).find(item=>item.id===id);
      if(action==="delete")return saved?undefined:true;
      if(!saved||saved.name!==name||saved.revision!==(action==="create"?0:(revision??0)+1))return;
      if(session){
@@ -535,21 +617,24 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
    if(assigned&&assigned.id===session?.id)adoptSessionSummary(assigned);
    if(action==="delete")await list().catch(()=>{});
    currentHistory(token);
-   if(action==="delete"){const current=sessions().find(item=>item.id===selected()?.id);if(current)adoptSessionSummary(current);}
+   if(action==="delete"&&selected()?.groupId===id){const current=await request<Session>("sessions.read",{id:selected()!.id});currentHistory(token);adoptSessionSummary(current);}
    view.updated?.();
   });
  }
- async function exportMessages(row:SessionSummary){
+ async function exportMessages(row:SessionSummary,zh:boolean){
   const token=epoch;
   if(!local(row)||loading()||busy()||!matches(token)||!view.visible())throw Error("forbidden");
-  const pages:Message[][]=[];
-  let before:number|undefined,revision:number|undefined;
-  do{
-   const page:Session=await request<Session>("sessions.read",{id:row.id,...(before===undefined?{}:{before})});
-   if(!matches(token)||!view.visible()||page.id!==row.id||!local(page)||revision!==undefined&&page.revision!==revision||page.before!==undefined&&(!Number.isSafeInteger(page.before)||page.before<0||before!==undefined&&page.before>=before))throw Error("invalid_argument");
-   revision=page.revision;pages.push(page.messages);before=page.before||undefined;
-  }while(before!==undefined);
-  return pages.reverse().flat();
+  const grant=await request<{ticket:string}>("sessions.export",{id:row.id,zh});
+  if(!matches(token)||!view.visible())throw Error("workspace_changed");
+  return grant;
+ }
+ async function readPart(message:Message,part:number){
+  const session=selected(),token=epoch;
+  const offset=session?.messages.findIndex(row=>row.id===message.id)??-1;
+  if(!session||offset<0||!matches(token)||!view.visible())throw Error("forbidden");
+  const result=await request<{text:string}>("sessions.part",{id:session.id,messageId:message.id,position:(session.before??0)+offset,version:message.version??1,part});
+  if(!matches(token)||!view.visible()||selected()?.id!==session.id)throw Error("workspace_changed");
+  return result.text;
  }
  const canCompact=()=>!!selected()&&!!choice()&&canRespond()&&!pendingCompaction()&&contextIssue()!=="contextReadFailed"&&!!usage()?.canCompact&&usage()?.revision===selected()?.revision;
  function rememberCompaction(id:string,attempt?:Compaction){
@@ -634,7 +719,11 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
   if(!view.visible()||!selection||!configuration()?.enabled){reading.set(undefined);return;}
   if(reading()?.scope!==readingScope&&contextIssue()==="contextReadFailed")contextIssue.set("");
   const current=()=>!disposed()&&token===meterEpoch&&view.visible()&&readingScope===meterScope();
-  meterTimer=setTimeout(()=>void request<ContextUsage>("context.read",{...(session?{id:session.id}:{}),selection,text:value.text,references:value.references,attachments:value.attachments??[]}).then(result=>{
+  meterTimer=setTimeout(()=>void (async()=>{
+   const large=value.text.length>16384||(value.attachments?.length??0)>96;
+   if(large&&(!await flush()||!current()))throw Error("conflict");
+   return request<ContextUsage>("context.read",{...(session?{id:session.id}:{}),selection,...(large?{}:{text:value.text,references:value.references,attachments:value.attachments??[]})});
+  })().then(result=>{
    if(!current()||(session&&result.revision!==session.revision))return;
    reading.set({scope:readingScope,value:result});if(contextIssue()==="contextReadFailed")contextIssue.set("");
   },()=>{if(current()&&!pendingCompaction()&&!contextIssue())contextIssue.set("contextReadFailed");}),immediate?0:300);
@@ -648,7 +737,7 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
  effect(()=>{view.visible();view.writable();configuration()?.enabled;untracked(()=>{pollEpoch++;poll();});});
  effect(()=>{draft();selected();configuration();models();view.visible();untracked(meter);});
  cleanup(()=>{alive=false;epoch++;pollEpoch++;clearTimeout(timer);clearTimeout(pollTimer);clearTimeout(meterTimer);protection(false);});
- return {configuration,models,sessions,groups,selected,run,plans,draft,usage,problem,conflict,unconfirmed,loading,busy,failed,locked,choice,canRespond,canChangeApproval,canDecide,approvalChecks,canFork,canStop,resumable,stopping,active:()=>active(run()),update,canLeave:()=>!disposed()&&!busy()&&!unconfirmed()&&!failed()&&!conflict()&&!dirty(),leave,choose,begin,configure,list,check,drop,reference,send,changeApproval,decision,earlier,fork,changeSession,removeSession,folder,exportMessages,compact,sending,canCompact,pendingCompaction,contextIssue,checkCompaction,refreshContext:()=>meter(true),
+ return {configuration,models,sessions,groups,selected,run,plans:visibleApprovals,draft,usage,problem,conflict,unconfirmed,loading,busy,failed,locked,choice,canRespond,canChangeApproval,canDecide,approvalChecks,canFork,canStop,resumable,stopping,active:()=>active(run()),update,canLeave:()=>!disposed()&&!busy()&&!unconfirmed()&&!failed()&&!conflict()&&!dirty(),leave,choose,begin,configure,list,check,drop,reference,send,changeApproval,decision,messages,readPart,fork,changeSession,removeSession,folder,exportMessages,compact,sending,canCompact,pendingCompaction,contextIssue,checkCompaction,refreshContext:()=>meter(true),
   retry:()=>{initialized=false;return initialize();},checkSend:()=>{const sent=unconfirmed();return sent&&act(()=>readSend(sent,epoch));},regenerate:(messageId:string,position:number)=>{const session=selected();return session&&canRespond()&&!hasUnresolved(session.messages.find(row=>row.id===messageId)?.runId)&&act(()=>dispatch(session,{regenerate:{messageId,position}}));},
   resume:()=>{const session=selected(),snapshot=run();return session&&snapshot&&resumable()&&canRespond()&&act(()=>dispatch(session,{resumeRunId:snapshot.runId}));},
   cancel:()=>{
@@ -671,6 +760,6 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
    const reply=await request<Message>("sessions.reply-version",{sessionId:id,messageId:message.id,version});
    if(matches(token)&&selected()?.id===id&&reply.role==="assistant"&&reply.id===message.id&&(reply.version??1)===version)return reply;
   },
-  search:(query:string)=>request<SessionSummary[]>("sessions.search",{query}).then(rows=>rows.filter(local)),
+  historyPage,groupPage,
  };
 }

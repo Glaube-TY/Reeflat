@@ -20,7 +20,7 @@ export function shareSurface(expected:Surface,actual:Surface){
  return sameSurface(expected,actual)&&actual.trustedBuiltin&&actual.readOnly===expected.readOnly;
 }
 const changes=signal(0),configuration=signal(0);
-type ConversationOperation="sessions.create"|"sessions.read"|"sessions.reply-version"|"sessions.search"|"sessions.change"|"sessions.fork"|"sessions.delete"|"sessions.approval"|"groups.list"|"groups.create"|"groups.update"|"groups.delete"|"references.search"|"draft.read"|"draft.save"|"draft.attach"|"run.start"|"run.events"|"run.cancel"|"context.read"|"context.compact"|"confirmations.list"|"confirmations.decide"|"confirmations.check";
+type ConversationOperation="sessions.create"|"sessions.read"|"sessions.export"|"sessions.part"|"sessions.reply-version"|"sessions.search"|"sessions.change"|"sessions.fork"|"sessions.delete"|"sessions.approval"|"groups.list"|"groups.create"|"groups.update"|"groups.delete"|"references.search"|"draft.read"|"draft.save"|"draft.attach"|"run.start"|"run.events"|"run.cancel"|"context.read"|"context.compact"|"confirmations.list"|"confirmations.decide"|"confirmations.check";
 const directory=new Map<string,Promise<unknown>>();
 let directoryScope="";
 export function assistantRead<T>(scope:string,operation:"settings.read"|"models.list"|"sessions.list"|"groups.list"|"confirmations.list"){

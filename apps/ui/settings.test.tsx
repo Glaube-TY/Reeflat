@@ -116,7 +116,7 @@ test("共享主题写回与本机偏好隔离",async()=>{
  expect(await store.read("windows","reeflat.appearanceMode")).toBe("light");
 });
 
-async function settingsApp(width=1280,initial="",recoverPreferences=false,postUpdate?:{outcome:string;targetVersion:string},language:"en"|"zh"="zh",updater?:{snapshot:()=>object;install?:()=>object}){
+async function settingsApp(width=1280,initial="",recoverPreferences=false,postUpdate?:{outcome:string;targetVersion:string},language:"en"|"zh"="zh",updater?:{snapshot:()=>object;install?:()=>object},market?:(operation:string,input:Record<string,string>&{refresh:boolean})=>Promise<unknown>){
  const writes:unknown[]=[],device:unknown[]=[];
  let versionReads=0;
  const sample={entityId:"sample",title:"海岸",amount:12,revision:1,deletedAt:0};
@@ -139,7 +139,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  const session={id:"credential",title:"review",approvalMode:"request",external:true,expiresAt:4102444800};
  const review=()=>({role:stage==="retired"?"client":"hub",stage,decisionId:"decision",canManage:stage!=="retired",members:stage==="sealed"?[{deviceId:"peer",platform:"Windows",state:"waiting"}]:[],pending:0,unknown:0,drafts:1,conflicts:0,imports:stage==="done"?[{id:"archive",deviceId:"peer",count:3}]:[]});
  const preferences={id:"pref",revision:4,globalThemeKey:"kestrel-web",workspaceSidebarVisible:true,panelHeadersVisible:true};
- const app=await open("./App.tsx",{width,height:800,fontScale:initial==="market-large"?1.25:1,platform:"windows",host:{params:width<=600?{action:"settings"}:{},handlers:{
+ const app=await open("./App.tsx",{width,height:800,clock:market?{}:undefined,fontScale:initial==="market-large"?1.25:1,platform:"windows",host:{params:width<=600?{action:"settings"}:{},handlers:{
   ready:()=>JSON.stringify({desktop:true,safe:false,theme:"kestrel-web",language,mode:initial==="sync-strong-dark"?"dark":"light",spaceName:"Example",spacePath:"D:\\Example\\"+"long path ".repeat(30)}),
   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
   "window.preferences":()=>JSON.stringify({minimizeToTray:false,startupBehavior:"restore-last"}),
@@ -160,6 +160,7 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
   "appearance.preference":(input:unknown)=>{device.push(input);return "";},
   command:(packet:unknown)=>{
    const {operationId,input}=JSON.parse(String(packet));
+   if(market&&operationId.startsWith("platform.marketplace."))return market(operationId,input).then(result=>JSON.stringify({ok:true,result}));
    if(initial==="config-pages"||initial==="grant-pages"){
     const ok=(result:unknown)=>JSON.stringify({ok:true,result});
     const settings=initial==="config-pages";
@@ -261,8 +262,8 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
     "platform.agent.settings.read":{context:"ctx",state:1,enabled:true},
     "platform.agent.models.list":[{id:"p",name:"Model",revision:1,modelId:"main",keyMask:"••••",baseUrl:"https://example.invalid",timeoutSeconds:45,models:[{id:"main",efforts:["low"]}]}],
     "platform.agent.models.refresh":{models:[{id:"extra"}]},
-    "platform.agent.memory.list":[{id:"m",revision:1,text:"Saved",enabled:true}],
-    "platform.agent.sessions.list":issued?[session]:[],
+    "platform.agent.memory.list":input?.id==="m"?{id:"m",revision:1,text:"蓝".repeat(410),enabled:true}:input?.cursor==="m"?{items:[{id:"n",revision:1,text:"另一页",enabled:true}],total:2}:{items:[{id:"m",revision:1,text:"蓝…蓝",enabled:true,hasOriginal:true}],total:2,nextCursor:"m"},
+    "platform.agent.sessions.list":{items:issued?[session]:[]},
     "platform.agent.external.issue":{session,token:"sample"},
     "platform.local-api.read":{enabled:initial==="agent",port:1024,state:"current"},
     "platform.local-api.remote-address.read":"",
@@ -715,6 +716,14 @@ test("助理管理供应商、配置模型、偏好与更换接口的关闭保�
   await app.press("id:settings-tab-agent");
   await app.waitFor("id:管理偏好");await app.press("id:管理偏好");
   await app.waitFor("id:新增偏好");await app.waitFor("text:跨设备同步");
+  await app.waitFor("text:原文保存在本机。助理和跨设备同步只使用摘要。");
+  expect(app.value("id:偏好")).toBe("蓝…蓝");
+  await app.press("label:查看原文");
+  await app.waitUntil(()=>app.value("id:偏好")==="蓝".repeat(410));
+  await app.press("label:下一页偏好");
+  await app.waitUntil(()=>app.value("id:偏好")==="另一页");
+  await app.press("label:上一页偏好");
+  await app.waitUntil(()=>app.value("id:偏好")==="蓝…蓝");
   await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("id:assistant-memory"));
   await app.press("id:管理供应商");await app.waitFor("id:选择模型");await app.press("id:选择模型");
   await app.waitFor("text:extra");await app.press("id:模型设置");await app.waitFor("id:上下文上限");
@@ -895,6 +904,81 @@ test("集市匿名详情、搜索、信任后安装与更新",async()=>{
   expect(writes.length).toBe(3);
   expect(writes[2]).toEqual({context:"ctx",key:"sample-plugin",sha256:"a".repeat(64),expectedRevision:0});
  }finally{app.dispose();}
+});
+test("集市静默检查时可搜索并看详情，换代后保留查询和详情且旧版不可装",async()=>{
+ let sequence=1,complete:()=>void=()=>{};
+ const held=new Promise<void>(resolve=>complete=resolve),queries:string[]=[];
+ const {app,writes}=await settingsApp(1280,"market-change",false,undefined,"zh",undefined,async(operation,input)=>{
+  if(operation==="platform.marketplace.asset")return {text:"# 本地详情"};
+  if(input.refresh){await held;sequence++;}
+  queries.push(input.query!);
+  return {context:"ctx",sequence,publishedAt:"2026-01-02T00:00:00.000Z",offline:false,checked:input.refresh,items:[
+   {key:"coast",repository:"sample/coast",health:"healthy",sha256:"b"+sequence,version:"1.0."+sequence,expectedRevision:null,metadata:{name:{zh:"航海日志",en:"Sail"},description:{zh:"日志",en:"Log"},author:"Sail",minAppVersion:"0.0.1",readme:{default:"README.md"},requiredFeatures:[]}}
+  ]};
+ });
+ try{
+  await app.press("id:settings-tab-extensions");await app.press("text:集市");
+  await app.waitFor("text:航海日志");await app.type("id:搜索集市","航海");
+  await app.waitUntil(()=>queries.includes("航海"));
+  await app.press("text:航海日志");await app.waitFor("id:market-detail");
+  complete();await app.waitFor("id:目录已更新");
+  expect(app.shows("id:market-detail")).toBe(true);
+  await app.keyboard.press("escape");await app.waitFor("text:Sail · 1.0.2");
+  expect(queries.at(-1)).toBe("航海");
+  expect(writes.length).toBe(0);
+ }finally{complete();app.dispose();}
+});
+test("集市先读本地，滚动百项时只挂载相邻卡片，打开详情才取说明和预览",async()=>{
+ const entries=Array.from({length:124},(_,i)=>"coast-"+i);
+ const icons:string[]=[],details:string[]=[],requests:boolean[]=[];
+ let active=0,concurrent=0,mounted=0,sequence=1;
+ let confirm:()=>void=()=>{};
+ const verified=new Promise<void>(resolve=>confirm=resolve);
+ const {app}=await settingsApp(1280,"long-market",false,undefined,"zh",undefined,async(operation,input)=>{
+  if(operation==="platform.marketplace.catalog"){
+   requests.push(input.refresh);
+   if(input.refresh)await verified;
+   const start=input.before?entries.indexOf(input.before)-12:input.after?entries.indexOf(input.after)+1:0;
+   const keys=entries.slice(start,start+12);
+
+   const items=keys.map(key=>({key,repository:"sample/"+key,health:"healthy",sha256:key,iconSha256:key,version:"1.0.0",expectedRevision:null,metadata:{name:{zh:key,en:key},description:{zh:"说明",en:"Info"},author:"Sample",minAppVersion:"0.0.1",readme:{default:"README.md"},appIcon:"icon.png",preview:"preview.png",requiredFeatures:[]}}));
+   return {context:"ctx",sequence,publishedAt:"2026-01-02T00:00:00.000Z",offline:false,checked:input.refresh,items,next:start+12<entries.length?keys[11]:null,previous:start?keys[0]:null};
+  }
+  if(input.name==="icon.png"){
+   icons.push(input.key);concurrent=Math.max(concurrent,++active);
+   await new Promise(resolve=>setTimeout(resolve,8));active--;
+  }else details.push(input.name);
+  return input.name==="README.md"?{text:"# 集市"}:{image:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="};
+ });
+ try{
+  await app.press("id:settings-tab-extensions");await app.press("text:集市");
+  await app.waitFor("id:market-card-coast-0");
+  expect(requests.slice(0,2)).toEqual([false,true]);
+  confirm();
+  const card=(key:string)=>app.layout("id:market-card-"+key);
+  for(let i=0;i<23;i++){
+   await app.clock!.runFor(80);
+   mounted=Math.max(mounted,app.count("text:说明"));
+   if(card("coast-123"))break;
+   await app.scroll("id:market-list",1460);
+  }
+  expect(!!card("coast-123")).toBe(true);
+  expect(mounted>0&&mounted<48).toBe(true);
+  expect(concurrent>1&&concurrent<=4).toBe(true);
+  expect(details).toEqual([]);
+  for(let i=0;i<23&&!card("coast-0");i++){
+   await app.scroll("id:market-list",-1460);await app.clock!.runFor(80);
+  }
+  await app.waitFor("id:market-card-coast-0");
+  await app.press("text:coast-0");await app.waitFor("id:market-detail");
+  await app.waitUntil(()=>details.length===2);
+  expect(new Set(icons).size).toBe(icons.length);
+  expect(details.sort()).toEqual(["README.md","preview.png"]);
+  await app.keyboard.press("escape");
+  sequence++;await app.press("id:刷新");
+  await app.waitUntil(()=>requests.filter(Boolean).length===2);
+  console.log("MARKET_UI "+JSON.stringify({items:entries.length,mounted,concurrent,icons:icons.length,duplicates:0,detailsBeforeOpen:0,details,refreshes:requests.filter(Boolean).length,pages:requests.length}));
+ }finally{confirm();app.dispose();}
 });
 test("扩展与集市按内容槽排列，拉宽设置导航后恢复单列",async()=>{
  const {app,writes}=await settingsApp(1280,"market-grid");

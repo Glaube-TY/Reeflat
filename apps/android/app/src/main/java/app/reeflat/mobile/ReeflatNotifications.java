@@ -22,8 +22,7 @@ final class ReeflatNotifications {
     private boolean enabled;
     private boolean preview;
     private boolean paused;
-    private long burstStarted;
-    private int burstCount;
+    private final ReminderWindow burst = new ReminderWindow();
 
     ReeflatNotifications(Context context, Runnable changeListener) {
         this.context = context.getApplicationContext();
@@ -105,19 +104,14 @@ final class ReeflatNotifications {
             JSONObject payload = new JSONObject(encoded);
             if (payload.getLong("version") != version || payload.getBoolean("preview") != preview) return "paused";
             if (!permission().equals("granted")) return "permission-denied";
+            if (!alarmsForeground() || !burst.reserve(SystemClock.elapsedRealtime())) return "deferred";
             if (!claimAlarms(payload.getJSONArray("jobs").toString())) return "paused";
             String token = payload.getString("token");
             int count = payload.getInt("count");
             if (!token.matches("[A-Za-z0-9_-]{32}") || count < 1 || count > 12) return "failed";
 
             String title = preview ? payload.getJSONObject("title").getString(chinese(context) ? "zh" : "en") : "Reeflat";
-            long now = SystemClock.elapsedRealtime();
-            if (now - burstStarted >= 15000) {
-                burstStarted = now;
-                burstCount = 0;
-            }
-            if (burstCount >= 6) return "paused";
-            burstCount++;
+
             return post(context, token, count, title);
         } catch (SecurityException error) {
             return "permission-denied";

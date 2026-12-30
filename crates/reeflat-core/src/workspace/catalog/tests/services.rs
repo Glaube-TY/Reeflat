@@ -140,7 +140,7 @@ fn desktop_view(host: &Host, api: &Broker, key: &str) -> Result<Value> {
         json!({"mount":"desktop","key":key,"workspaceId":workspace,"panelId":panel,"viewKey":"main","dialogs":true}),
     ))
 }
-fn with_platform(
+pub(in crate::workspace::catalog) fn with_platform(
     platform: Option<Arc<dyn Platform>>,
     test: impl FnOnce(&Arc<Host>, &Broker, Value, Value) -> Result<()>,
 ) -> Result<()> {
@@ -1158,6 +1158,17 @@ fn recurring_notifications_and_calendar() -> Result<()> {
                 json!({"ownerKind":owner,"ownerId":owner_id,"reminderId":reminder,"requestId":id()?,"action":"create","expectedRevision":0,"values":{"anchorKind":"start","offsetSecondsBefore":60,"enabled":true}}),
             )?;
             let plan = source(op, json!({}));
+            let at =
+                wire::parse_utc_time(string(&plan["items"][0], "fireAt")).map_err(|_| BAD)? / 1000;
+            let included = source(op, json!({"fromMs":at,"untilMs":at+1}));
+            let excluded = source(op, json!({"fromMs":at-1,"untilMs":at}));
+            assert_eq!(included["items"], plan["items"]);
+            assert_eq!(excluded["items"], json!([]));
+            assert!(excluded["nextCursor"].is_null());
+            println!(
+                "NOTIFICATION_SOURCE {}",
+                json!({"source":op,"included":array(&included,"items").len(),"excluded":array(&excluded,"items").len()})
+            );
             assert_eq!(plan["items"][0]["id"], reminder);
             assert_eq!(plan["items"][0]["target"]["entityId"], *target);
         }
@@ -1227,6 +1238,32 @@ fn recurring_notifications_and_calendar() -> Result<()> {
             json!({"seriesId":kind,"expectedRevision":2,"nextTaskId":resumed,"nextPhaseId":id()?,"requestId":id()?}),
         )?;
         assert_eq!(targets("series-notifications"), [json!(resumed)]);
+        for offset in [120, 30, 180, 20, 150, 90] {
+            invoke(
+                "write-reminder",
+                json!({"ownerKind":"task","ownerId":task,"reminderId":id()?,"requestId":id()?,"action":"create","expectedRevision":0,"values":{"anchorKind":"start","offsetSecondsBefore":offset,"enabled":true}}),
+            )?;
+        }
+        let first = source("ordinary-notifications", json!({}));
+        assert_eq!(array(&first, "items").len(), 5);
+        let excluded = source("ordinary-notifications", json!({"fromMs":0,"untilMs":1}));
+        assert!(array(&excluded, "items").is_empty());
+        let second = source(
+            "ordinary-notifications",
+            json!({"cursor":first["nextCursor"]}),
+        );
+        assert!(second["nextCursor"].is_null());
+        let sorted = array(&first, "items")
+            .iter()
+            .chain(array(&second, "items"))
+            .map(|item| (string(item, "fireAt"), string(item, "id")))
+            .collect::<Vec<_>>();
+        assert_eq!(sorted.len(), 8);
+        assert!(sorted.windows(2).all(|pair| pair[0] < pair[1]));
+        println!(
+            "NOTIFICATION_TIMELINE {}",
+            json!({"ordered":sorted.len(),"pages":2,"interleavedEmptyWindow":true})
+        );
         Ok(())
     })
 }

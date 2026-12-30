@@ -188,17 +188,20 @@ pub(super) fn query(
     let backward = page.as_ref().is_some_and(|(_, _, back)| *back);
     let reminders = range["reminders"] == true;
     let (mut keys, count, counts) = if reminders {
+        let from = string(&range, "from");
+        let until = range["until"].as_str().unwrap_or("\u{10FFFF}");
         let mut stmt = db.prepare_cached(
             "SELECT reminder_key,id FROM file_value_rows WHERE module=? AND group_key=?
-             AND (reminder_key,id)>(?,?) ORDER BY reminder_key,id LIMIT ?",
+             AND (reminder_key,id)>(?,?) AND reminder_key<? ORDER BY reminder_key,id LIMIT ?",
         )?;
         let keys = stmt
             .query_map(
                 params![
                     module,
                     group,
-                    after.map_or("", |k| &k.0),
-                    after.map_or("\u{10FFFF}", |k| &k.2),
+                    after.map_or(from, |k| &k.0),
+                    after.map_or(if from.is_empty() { "\u{10FFFF}" } else { "" }, |k| &k.2),
+                    until,
                     PAGE + 1
                 ],
                 |r| Ok((r.get(0)?, String::new(), r.get(1)?)),

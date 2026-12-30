@@ -1,7 +1,7 @@
 import {translate} from "./language";
 import {touch} from "./FormControls";
 import {acceptSyncNotice,type SyncNotice} from "./workbench";
-import type {NoticeRoute} from "./notification-feed";
+import {noticeRevision,type NoticeRoute} from "./notification-feed";
 import {assistant} from "./assistant";
 import {invalidatePages,pollViews,retirementChannel,controlMonitor,pendingChanges,type DomainChange,type Controls} from "./view-host";
 import { effect,lifecycle,cleanup, host, mount, signal, Text, View } from "nsh";
@@ -52,7 +52,7 @@ function StartupScreen() {
   }
   let checkedAt=0;
   const monitor=controlMonitor();
-  type Events={controlVersion?:string;themeRevision?:string;themeSafe?:boolean;syncRevision?:string;syncNotice?:SyncNotice;subscriptionId:string;sequence:number;kind:string;value?:DomainChange[];controls?:Controls[];accessGeneration?:number};
+  type Events={notificationRevision?:string;controlVersion?:string;themeRevision?:string;themeSafe?:boolean;syncRevision?:string;syncNotice?:SyncNotice;subscriptionId:string;sequence:number;kind:string;value?:DomainChange[];controls?:Controls[];accessGeneration?:number};
   async function updates(){
     if(checking||!context||!active)return;
     checking=true;
@@ -64,6 +64,7 @@ function StartupScreen() {
         const controls:ReturnType<typeof monitor>|undefined=inspect&&subscription?monitor():undefined;
         const result:Events=subscription?await command("platform.events.next",{subscriptionId:subscription,afterSequence,waitMs:0,...(controls?{surfaceIds:controls.ids}:{})}):await command("platform.events.subscribe",{operationId:"platform.events.entities",input:{}});
         subscription=result.subscriptionId;
+        if(active&&result.notificationRevision)noticeRevision.set(result.notificationRevision);
         if(active&&result.themeRevision&&typeof result.themeSafe==="boolean"&&(result.themeRevision!==themeRevision||result.themeSafe!==safe())){
           themeRevision=result.themeRevision;
           safe.set(result.themeSafe);

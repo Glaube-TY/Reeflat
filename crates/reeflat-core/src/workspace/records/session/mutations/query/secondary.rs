@@ -1,5 +1,6 @@
 use super::*;
 mod search;
+mod timing;
 mod window;
 use rusqlite::{params_from_iter, types::Value as Sql};
 

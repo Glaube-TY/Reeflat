@@ -1,6 +1,8 @@
-import {Canvas,Overlay,Path2D,Scroll,Text,View,Picker,Clipboard,cleanup,computed,effect,keyboardFrame,keymap,platform,signal,untracked,windowSize,type InputRef,type ScrollRef,type ViewRef} from "nsh";
+import {Canvas,Overlay,Path2D,Scroll,Text,View,Picker,Clipboard,cleanup,computed,effect,keyboardFrame,keymap,platform,signal,untracked,windowSize,type InputRef,type ViewRef} from "nsh";
 import {Tooltip} from "nsh/base";
 import {Input} from "../../../apps/ui/FormControls";
+import {StreamList as HistoryRows,streamWindow as historyWindow} from "../../../apps/ui/StreamList";
+import type {HistoryItem,HistoryPage} from "./conversation";
 import {readFile,stat} from "fs/promises";
 import {translate} from "../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
@@ -9,14 +11,15 @@ import {layerOpen,layers,presentLayer} from "../../../apps/ui/LayerHost";
 import {agentDialog,AgentInput} from "../../../apps/ui/AgentControls";
 import type {Content} from "../../../apps/ui/SettingsControls";
 import {allocate} from "../../../apps/ui/workbench";
-import {saveAttachment} from "../../../apps/ui/view-resources";
+import {exportAttachment,formatCapacity} from "../../../apps/ui/view-resources";
+import {StreamList} from "../../../apps/ui/StreamList";
 import type {Point} from "../../../apps/ui/layers";
 import {SidebarSeparator} from "../../../apps/ui/SharedControls";
 import {Preview} from "../../../apps/ui/markdown/preview";
 import {assistant,type AssistantNavigation} from "../../../apps/ui/assistant";
 import {ModelPicker} from "./ModelPicker";
 import {awaitingApproval,compactCommand,conversation} from "./conversation";
-import type {Action,ChatAttachment,Confirmation,ContextMarker,ConversationGroup,ExecutionStep,Message,Reference,SessionSummary} from "./types";
+import type {Action,ChatAttachment,Confirmation,ContextMarker,ConversationGroup,ExecutionStep,Message,Reference,SendRange,SessionSummary} from "./types";
 
 const modes=["request","assisted","full-access"] as const;
 const approvalTitles=["requestApproval","assistedApproval","fullAccess"] as const;
@@ -41,7 +44,12 @@ const referenceIcon={notes:"reeflat-notes",tasks:"reeflat-tasks",journal:"reefla
 const errorLabels:Record<string,string>={invalid_attachment:"invalidAttachment",cannot_attach:"cannotAttachFile",attachment_unconfirmed:"conversationDraftUnconfirmed",attachment_limit:"attachmentLimit",agent_context_limit:"contextLimitExceeded",agent_reference_unavailable:"referenceUnavailable",agent_approval_pending:"resumeApprovalPending",approval_change_unconfirmed:"approvalChangeUnconfirmed",send_unconfirmed:"sendUnconfirmedYourInputIsKept",conflict:"conversationDraftChanged",agent_model_unavailable:"modelUnavailable",reference_limit:"referenceLimit",conversation_not_started:"conversationWasNotSent",resume_not_started:"resumeNotStarted",resume_unconfirmed:"resumeUnconfirmed",regeneration_not_started:"couldNotRegenerateReply",regeneration_unconfirmed:"regenerationUnconfirmed",workspace_changed:"cannotOpenAssistant",cannot_stop:"cannotStopGeneration",cannot_open_branch:"cannotOpenBranch",cannot_read_earlier:"cannotReadEarlierMessages"};
 const runErrorLabels:Record<string,string>={agent_context_limit:"contextLimitExceeded",agent_model_unavailable:"modelUnavailable",agent_loop_detected:"toolLoopDetected",model_first_response_timeout:"firstModelResponseTimedOut",model_stream_idle:"modelStreamWentIdle",model_request_timeout:"modelRequestTimedOut",model_stream_interrupted:"modelStreamDisconnected",model_invalid_response:"modelResponseInvalid",model_output_incomplete:"modelOutputIncomplete",model_rate_limited:"modelRateLimited",model_provider_failed:"modelProviderFailed",model_authorization_failed:"modelAuthorizationFailed",model_connection_failed:"modelConnectionFailed",agent_storage_failed:"conversationStorageFailed"};
 const labels=(zh:boolean,key:string,values?:readonly (string|number)[])=>translate(zh,"assistant."+key,values);
-const regularFile=(file:File):{name:string;size:number;bytes:()=>Promise<Uint8Array>}=>({name:file.name,size:file.size,bytes:async()=>new Uint8Array(await file.arrayBuffer())});
+const regularFile=(file:File)=>({name:file.name,size:file.size,bytes:async(start:number,end:number):Promise<Uint8Array>=>new Uint8Array(await file.slice(start,end).arrayBuffer())});
+export function sendDisclosure(row:SendRange,zh:boolean){
+ const quantity=formatCapacity(row.sent)+" / "+formatCapacity(row.size);
+ const reason=row.reason==="context"?(zh?"上下文不足":"context budget"):row.reason==="pixels"?(zh?"超过图片像素预算":"pixel budget"):row.reason==="privacy"?(zh?"仅发送授权预览":"preview only"):"";
+ return row.name+" · "+(row.sent===row.size?(zh?"完整发送 ":"full "):row.sent?(zh?"发送开头 ":"prefix "):(zh?"不发送 ":"omitted "))+quantity+(reason?" · "+reason:"");
+}
 type InputRange={start:number;end:number};
 type InputMarker={text:string;offset:number;symbol:"@"|"/"};
 export function enteredMarker(previous:string,text:string,range?:InputRange):InputMarker|undefined{
@@ -67,7 +75,11 @@ async function nativeFile(uri:string){
   const path=decodeURIComponent(value.pathname.slice(1)).replaceAll("/","\\"),name=path.split("\\").at(-1)!;
   const status=await stat(path);
   if(!status.isFile())throw Error();
-  return {name,size:status.size,bytes:async()=>{try{return await readFile(path);}catch{throw Error("invalid_attachment");}}};
+  let source:Promise<Uint8Array>|undefined;
+  return {name,size:status.size,bytes:async(start:number,end:number)=>{try{
+   const content=await (source??=readFile(path));
+   return content.subarray(start,end);
+  }catch{throw Error("invalid_attachment");}}};
  }catch{throw Error("invalid_attachment");}
 }
 
@@ -272,9 +284,36 @@ function Reply(p:{message:Message;state:Controller;zh:boolean;height:number;over
   finally{if(alive)reading.set(false);}
  }
  async function copyReply(){
-  try{await Clipboard.writeText(message().text);if(alive)copy.set(t("copied"));}
+  try{
+   const current=message(),pieces:string[]=[];
+   for(let index=0;index<(current.textParts??0);index++){
+    if(!alive||!sameReply(current,message()))return;
+    pieces.push(await p.state.readPart(current,index));
+   }
+   if(!alive||!sameReply(current,message()))return;
+   await Clipboard.writeText([...pieces,current.text].join(""));if(alive)copy.set(t("copied"));
+  }
   catch{if(alive)copy.set(t("couldNotCopy"));}
  }
+  const section=signal<{source:Message;part:number;text:string}>();
+  const currentPart=()=>{const row=section();return row&&sameReply(row.source,message())?row:undefined;};
+  const body=()=>currentPart()?.text??message().text;
+  const part=()=>currentPart()?.part??message().textParts??0;
+  async function showPart(index:number){
+   const source=message();
+   if(index===source.textParts){section.set(undefined);return;}
+   reading.set(true);
+   try{
+    const text=await p.state.readPart(source,index);
+    if(alive&&sameReply(source,message()))section.set({source,part:index,text});
+   }catch{if(alive)versionProblem.set(t("cannotReadReplyVersion"));}
+   finally{if(alive)reading.set(false);}
+  }
+  const navigation=()=>!!message().textParts&&<View class="flex-row items-center" style={{gap:8}}>
+   <Button variant="icon" height={p.height} width={p.height} label={p.zh?"上一段":"Previous section"} icon="reeflat-chevron-left" disabled={reading()||part()===0} press={()=>showPart(part()-1)}/>
+   <Text style={{fontSize:12,color:theme()["text-secondary"]}}>{(part()+1)+" / "+((message().textParts??0)+1)}</Text>
+   <Button variant="icon" height={p.height} width={p.height} label={p.zh?"下一段":"Next section"} icon="reeflat-chevron-right" disabled={reading()||part()===message().textParts} press={()=>showPart(part()+1)}/>
+  </View>;
  if(p.message.role==="user")return <View testID={"assistant-user-turn-"+p.message.id} class="flex-row items-center" onMouseEnter={()=>hovered.set(true)} onMouseLeave={()=>hovered.set(false)}
   style={{position:"relative",alignSelf:"flex-end",maxWidth:"96%",minWidth:0,gap:4}}>
   <View class="items-center justify-center" style={p.overlayBranch?{position:"absolute",right:"100%",top:0,bottom:0,width:p.height,opacity:branchVisible()?1:0,pointerEvents:branchVisible()?"auto":"none"}:{}}>
@@ -284,14 +323,17 @@ function Reply(p:{message:Message;state:Controller;zh:boolean;height:number;over
    </View>
   </View>
   <View style={{flexShrink:1,minWidth:0,gap:4,paddingVertical:8,paddingHorizontal:12,borderRadius:10,backgroundColor:theme()["surface-soft"]}}>
-   <Text style={{fontSize:14,lineHeight:20,color:theme().text}}>{message().text}</Text>
+   {navigation()}
+   <Text style={{fontSize:14,lineHeight:20,color:theme().text}}>{body()}</Text>
    {!!message().context?.length&&<ReferenceButtons rows={message().context!} open={p.open} height={p.height}/>}
    {!!message().attachments?.length&&<SentAttachments files={message().attachments!} label={t("attachments")}/>}
   </View>
  </View>;
  return <View style={{minWidth:0,gap:4}}>
   <Execution rows={message().steps} duration={message().durationMs} references={message().references} zh={p.zh} open={p.open} height={p.height}/>
-  {!!message().text&&<Preview source={message().text}/>}
+  {navigation()}
+  {!!body()&&<Preview source={body()}/>}
+  {!!message().stopReason&&message().stopReason!=="stop"&&<Text style={{fontSize:12,color:theme()["text-secondary"]}}>{stopLabel(message().stopReason!,p.zh)}</Text>}
   {!!message().context?.length&&<ReferenceButtons rows={message().context!} open={p.open} height={p.height}/>}
   {!!message().references?.length&&<ReferenceButtons rows={message().references!} open={p.open} height={p.height}/>}
   {!!message().attachments?.length&&<Text style={{fontSize:12,color:theme()["text-muted"]}}>{message().attachments!.map(file=>file.name).join(" · ")}</Text>}
@@ -349,33 +391,44 @@ export function conversationExportName(title:string,fallback:string){
 export function limitHistoryName(value:string,limit:80|120){
  return value.length>limit?value.slice(0,limit).replace(/[\uD800-\uDBFF]$/,""):value;
 }
-export function nativeConversationBytes(markdown:string){
- const bytes=new TextEncoder().encode(markdown);
- return bytes.byteLength<=1024*1024?bytes:undefined;
+export function stopLabel(reason:string,zh:boolean){
+ switch(reason){
+  case "limit":return zh?"模型达到服务限额":"Model limit reached";
+  case "disconnect":return zh?"连接中断，已保留收到的内容":"Connection lost. Received text was kept.";
+  case "denied":return zh?"本机拒绝处理":"Rejected locally";
+  case "cancelled":return zh?"已停止生成":"Generation cancelled";
+  case "provider":return zh?"模型服务未完成请求":"The provider did not complete the request.";
+  default:return zh?"模型已完成":"Model finished";
+ }
 }
 function historyModel(state:Controller,visible:()=>boolean){
- const archive=signal(false),queries=signal(["",""]),folded=signal(new Set<string>()),offsets=[0,0];
- const result=signal<{term:string;ids:Set<string>;failed:boolean}|undefined>(undefined);
- let ticket=0;
- const index=()=>archive()?1:0,query=()=>queries()[index()],matched=()=>{const found=result();return found?.term===query().trim()?found:undefined;};
- const search=(text:string)=>queries.set(index()?[queries()[0],text]:[text,queries()[1]]);
- const sessions=()=>state.sessions().filter(row=>!!row.archived===archive());
- const rows=()=>{const term=query().trim(),ids=matched()?.ids;return sessions().filter(row=>!term||ids?.has(row.id)).sort((left,right)=>Number(!!right.pinned)-Number(!!left.pinned)||right.updatedAt.localeCompare(left.updatedAt));};
+ const archive=signal(false),queries=signal(["",""]),folded=signal(new Set<string>()),waiting=signal(false);
+ const pages=historyWindow<HistoryItem,HistoryPage>(item=>item.id),anchors=["",""];
+ const query=()=>queries()[archive()?1:0]!,search=(text:string)=>queries.set(archive()?[queries()[0]!,text]:[text,queries()[1]!]);
+ let previous="";
  effect(()=>{
-  const term=query().trim(),current=++ticket;
-  state.sessions();
-  if(!visible()||!term)return;
-  const delay=setTimeout(()=>void state.search(term).then(found=>{if(ticket===current)result.set({term,ids:new Set(found.map(row=>row.id)),failed:false});},()=>{if(ticket===current)result.set({term,ids:new Set(),failed:true});}),220);
-  cleanup(()=>{ticket++;clearTimeout(delay);});
+  const archived=archive(),term=query().trim(),hidden=archived||term?[]:[...folded()];
+  state.sessions();state.groups();
+  if(!visible()){pages.cancel();return;}
+  const key=JSON.stringify([archived,term]),same=previous===key;
+  previous=key;
+  const reader=({cursor,around}:{cursor?:string;around?:string})=>state.historyPage(term,archived,hidden,cursor,around);
+  const load=()=>{waiting.set(false);void(same?pages.refresh(reader):pages.start(reader,term?undefined:anchors[archived?1:0]));};
+  if(!same&&term){
+   waiting.set(true);
+   const delay=setTimeout(load,220);
+   cleanup(()=>clearTimeout(delay));
+  }else untracked(load);
+  cleanup(pages.cancel);
  });
- return {archive,query,search,folded,offsets,rows,sessions,failed:()=>!!matched()?.failed,loading:()=>!!query().trim()&&!matched()};
+ return {archive,query,search,folded,pages,mark:(id:string)=>{pages.mark(id);if(!query().trim())anchors[archive()?1:0]=id;},failed:()=>!!pages.error(),loading:()=>waiting()||pages.busy()&&!pages.rows().length};
 }
 function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:boolean;height:number;touch:boolean;active:()=>boolean;writable:()=>boolean;close:()=>void;scope:Parameters<typeof ModelPicker>[0]["scope"];start:()=>unknown;bind:(node:ViewRef)=>void;collapse?:()=>unknown;register:(guard:(escape?:boolean)=>Promise<boolean>,ready:()=>boolean)=>void;popup?:boolean}){
  const {state,model}=p,t=(key:string,parts?:readonly(string|number)[])=>labels(p.zh,key,parts);
  const edit=signal<NameEdit|undefined>(undefined),nameText=signal(""),failure=signal<"rejected"|"conflict"|"unknown"|undefined>(undefined),saving=signal(false),notice=signal(""),exporting=signal(false);
  function editName(next:NameEdit,text:string){nameText.set(text);failure.set(undefined);edit.set(next);}
  const anchors=new Map<string,ViewRef>();
- const archive=model.archive,rows=model.rows;
+ const archive=model.archive;
  const titleOf=(row:SessionSummary)=>row.title||t("newConversation");
  let alive=true,searchField:InputRef,categoryBack:ViewRef,categoryEntry:ViewRef,createEntry:ViewRef;
  let composing=false,blurred=false,releaseEscape:(()=>void)|undefined;
@@ -461,24 +514,18 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
   if(exporting()||locked())return;
   exporting.set(true);notice.set("");
   try{
-   const title=titleOf(row),messages=await state.exportMessages(row);
-   const file=conversationExportName(title,t("newConversation")),markdown=conversationMarkdown(title,messages,p.zh);
+   const file=conversationExportName(titleOf(row),t("newConversation"));
+   const save=()=>exportAttachment(file.slice(0,-3).slice(0,92)+".md",state.exportMessages(row,p.zh));
    if(!alive||!p.active())return;
-   if(platform.os==="web"){
-    const web=globalThis as typeof globalThis&{document:{createElement(tag:"a"):{href:string;download:string;click:()=>void}}};
-    const url=URL.createObjectURL(new Blob([markdown],{type:"text/markdown;charset=utf-8"})),link=web.document.createElement("a");
-    link.href=url;link.download=file;
-    try{link.click();}finally{setTimeout(()=>URL.revokeObjectURL(url),60000);}
-   }else{
-    const bytes=nativeConversationBytes(markdown);
-    if(!bytes){fail("conversationExportTooLarge");return;}
+   if(platform.os==="web")await save();
+   else{
     const savingFile=signal(false),saveProblem=signal(false);let saveButton:ViewRef;
     const key="assistant-save-markdown";
     agentDialog(key,file,380,()=><>
      {saveProblem()&&<Text role="alert" style={{color:theme().danger}}>{t("cannotExportConversation")}</Text>}
      <Button label={t("saveConversationMarkdown")} variant="primary" disabled={savingFile()} bind={node=>saveButton=node} press={async()=>{
       savingFile.set(true);saveProblem.set(false);let saved=false;
-      try{saved=await saveAttachment(file.slice(0,-3).slice(0,92)+".md",bytes)===true;}catch{saveProblem.set(true);}
+      try{saved=!!await save();}catch{saveProblem.set(true);}
       finally{savingFile.set(false);}
       if(saved&&layers.top()?.key===key)await layers.dismiss("programmatic");
      }}/>
@@ -486,6 +533,18 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
    }
   }catch{if(alive)fail("cannotExportConversation");}
   finally{if(alive)exporting.set(false);}
+ }
+ async function browseGroups(row:SessionSummary,origin:ViewRef,point:Point,cursor?:string){
+  try{
+   const page=await state.groupPage(cursor);
+   if(!alive||!p.active()||mutateBlocked())return;
+   const groupId=row.groupId??"";
+   contextMenu("button",point,[
+    ...(page.previousCursor?[{label:t("previousGroups"),icon:"reeflat-chevron-left",press:()=>browseGroups(row,origin,point,page.previousCursor)}]:[]),
+    ...page.items.map(group=>({label:group.name,checked:group.id===groupId,press:()=>groupId!==group.id&&change(row,{groupId:group.id})})),
+    ...(page.nextCursor?[{label:t("nextGroups"),icon:"reeflat-chevron-right",press:()=>browseGroups(row,origin,point,page.nextCursor)}]:[]),
+   ],[],p.zh?"zh":"en",origin,undefined,p.touch);
+  }catch{fail("cannotUpdateConversation");}
  }
  function rowMenu(row:SessionSummary,origin:ViewRef,point:Point){
   const disabled=mutateBlocked()||row.id===state.selected()?.id&&state.active();
@@ -495,6 +554,7 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
    {label:t(row.pinned?"unpinConversation":"pinConversation"),icon:"reeflat-bookmark",disabled,press:()=>change(row,{pinned:!row.pinned})},
    {label:t("moveToGroup"),icon:"reeflat-move",disabled,children:[
     ...state.groups().map(group=>({label:group.name,checked:group.id===groupId,press:()=>groupId!==group.id&&change(row,{groupId:group.id})})),
+    ...(state.groups().length>=24?[{label:t("allGroups"),press:()=>browseGroups(row,origin,point)}]:[]),
     {label:t("ungrouped"),checked:!groupId,press:()=>!!groupId&&change(row,{groupId:""})},
     {label:t("createGroupAndMove"),icon:"reeflat-add",divider:true,press:()=>create(row)}]},
    {label:t(row.archived?"restoreConversation":"archiveConversation"),icon:row.archived?"reeflat-undo":"reeflat-folder-open",disabled,press:()=>change(row,{archived:!row.archived})},
@@ -539,45 +599,34 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
    editing={()=>{const current=edit();return current?.kind==="conversation"&&current.row.id===item.id;}} press={async()=>{if(await saveName()&&await state.choose(item.id))p.close();}}
    menu={(origin,point)=>rowMenu(item,origin,point)} content={()=> <>{item.pinned&&<View role="image" accessibilityLabel={t("pinnedConversation")}><Icon name="reeflat-bookmark" size={14} color={theme().accent}/></View>}<Text style={{flex:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:selected()?theme().accent:theme().text}}>{titleOf(item)}</Text></>}/>;
  }
- function group(item:ConversationGroup){
-  const expanded=()=>!model.folded().has(item.id),items=()=>rows().filter(session=>session.groupId===item.id);
+ function group(item:ConversationGroup&{count?:number}){
+  const expanded=()=>!model.folded().has(item.id);
   const editing=()=>{const current=edit();return current?.kind==="group"&&current.row.id===item.id;};
   return <View style={{gap:2}}>
    <Entry id={item.id} name={item.name} actions={t("groupActionsNamed",[item.name])} expanded={expanded()} editing={editing}
     press={async()=>{if(await saveName())setFold(item.id,expanded());}} menu={(origin,point)=>groupMenu(item,origin,point)}
-    content={()=><><Icon name={expanded()?"reeflat-chevron-down":"reeflat-chevron-right"} size={14}/><Text style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:theme()["text-secondary"]}}>{item.name}</Text><Text style={{fontSize:12,color:theme()["text-muted"]}}>{model.sessions().filter(session=>session.groupId===item.id).length}</Text></>}/>
-   {expanded()&&items().map(row)}
+    content={()=><><Icon name={expanded()?"reeflat-chevron-down":"reeflat-chevron-right"} size={14}/><Text style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:theme()["text-secondary"]}}>{item.name}</Text><Text style={{fontSize:12,color:theme()["text-muted"]}}>{item.count??0}</Text></>}/>
   </View>;
  }
- const recent=()=>rows().filter(item=>!item.groupId||!state.groups().some(group=>group.id===item.groupId));
- const archivedCount=()=>state.sessions().filter(item=>item.archived).length;
+ const pages=model.pages,archivedCount=()=>pages.page()?.archivedCount??0;
  function historyList(archived:boolean){
-  const key=archived?1:0;let scroll:ScrollRef,restore=true;
-  function settle(){
-   if(!p.active()||model.loading()||!restore||!scroll)return;
-   requestAnimationFrame(()=>{if(p.active()&&archive()===archived&&restore&&!model.loading()){scroll.scrollTo({y:model.offsets[key],animated:false});restore=false;}});
-  }
-  effect(()=>{const active=p.active(),loading=model.loading();if(!active)restore=true;else if(!loading)settle();});
-  return <Scroll class="flex-1" accessibilityLabel={t("conversations")} testID="assistant-history-list" ref={node=>{scroll=node;settle();}}
-   onScroll={event=>{if(!restore&&p.active()&&archive()===archived)model.offsets[key]=event.offset.y;}}>
-   <View style={{gap:archived?2:14}} onLayout={settle}>
-    {model.loading()?<Text role="status" style={{paddingHorizontal:8,fontSize:12,color:theme()["text-muted"]}}>{t("searchingReferences")}</Text>:archived?rows().map(row):<>
-     <View style={{gap:4}}>
-      <View class="flex-row items-center justify-between" style={{paddingHorizontal:10,gap:4}}>
-       <Text style={{fontSize:12,color:theme()["text-muted"]}}>{t("conversationGroups")}</Text>
-       <Button variant="text" icon="reeflat-add" size={13} height={p.height} fontSize={12} label={t("newGroupAction")} disabled={mutateBlocked()} bind={node=>createEntry=node} press={()=>create()}/>
-      </View>
-      {edit()?.kind==="create"&&<InlineName/>}
-      <View style={{gap:14}}>{state.groups().filter(item=>!model.query().trim()||rows().some(session=>session.groupId===item.id)||edit()?.kind==="group"&&(edit()?.row as ConversationGroup|undefined)?.id===item.id).map(group)}</View>
-     </View>
-     {!!recent().length&&<View style={{gap:2}}>
-      {!!state.groups().length&&<Text style={{paddingHorizontal:10,fontSize:12,color:theme()["text-muted"]}}>{t("recentConversations")}</Text>}
-      {recent().map(row)}
-     </View>}
-    </>}
-    {!model.loading()&&!rows().length&&(archived||!state.groups().length||model.query().trim())&&<Text role={model.failed()?"alert":undefined} style={{paddingHorizontal:8,fontSize:12,color:theme()["text-muted"]}}>{t(model.failed()?"searchConversationsFailed":model.query().trim()?"noMatchingConversations":archived?"noArchivedConversations":"noConversations")}</Text>}
-   </View>
-  </Scroll>;
+  return <View style={{flex:1,minHeight:0,gap:4}}>
+   {!archived&&<View class="flex-row items-center justify-between" style={{paddingHorizontal:10,gap:4}}>
+    <Text style={{fontSize:12,color:theme()["text-muted"]}}>{t("conversationGroups")}</Text>
+    <Button variant="text" icon="reeflat-add" size={13} height={p.height} fontSize={12} label={t("newGroupAction")} disabled={mutateBlocked()} bind={node=>createEntry=node} press={()=>create()}/>
+   </View>}
+   {!archived&&edit()?.kind==="create"&&<InlineName/>}
+   {model.loading()?<Text role="status" style={{paddingHorizontal:8,fontSize:12,color:theme()["text-muted"]}}>{t("searchingReferences")}</Text>:<>
+    {!pages.rows().length&&!model.failed()&&<Text style={{paddingHorizontal:8,fontSize:12,color:theme()["text-muted"]}}>{t(model.query().trim()?"noMatchingConversations":archived?"noArchivedConversations":"noConversations")}</Text>}
+    <HistoryRows rows={pages.rows()} enabled={p.active()&&!edit()} testID="assistant-history-list" identify={item=>item.id} estimatedItemSize={p.height+2}
+     onVisible={model.mark} onStart={()=>void pages.previous()} onEnd={()=>void pages.next()}
+     render={(item,index)=><View style={{paddingBottom:2}}>
+      {!archived&&!model.query().trim()&&index>0&&"title" in item&&!item.groupId&&("name" in pages.rows()[index-1]!||(pages.rows()[index-1] as SessionSummary).groupId)&&<Text style={{paddingHorizontal:10,paddingVertical:6,fontSize:12,color:theme()["text-muted"]}}>{t("recentConversations")}</Text>}
+      {"name" in item?group(item):row(item)}
+     </View>}/>
+    {model.failed()&&<Button variant="text" label={t("retryReferenceSearch")} press={()=>pages.refresh()}/>}
+   </>}
+  </View>;
  }
  return <View style={{flex:1,gap:16,padding:p.popup?10:12,minHeight:0}}>
   <View style={{gap:8}}>
@@ -634,8 +683,9 @@ export function AssistantChat(p:ChatProps){
  const markerLayer="assistant-composer-menu";
  let range:InputRange|undefined,lastRange:InputRange|undefined,pastingText=false,ownsMarkerLayer=false;
  const source=signal<typeof sources[number]>("notes"),page=signal<{cursor?:string;indexCursor?:string}>({}),showLatest=signal(false);
- let searchEpoch=0,lastHandoff=0,nearEnd=true,input:InputRef,approval:ViewRef,meterButton:ViewRef,scroll:ScrollRef,searchTimer:ReturnType<typeof setTimeout>;
- let feedTop=0,feedSpace=0,firstFeedRow:{id:string;node:ViewRef}|undefined,olderAnchor:{id:string;node:ViewRef;top:number}|undefined;
+ let searchEpoch=0,lastHandoff=0,nearEnd=true,input:InputRef,approval:ViewRef,meterButton:ViewRef,scrollFeed:((index:number)=>void)|undefined,searchTimer:ReturnType<typeof setTimeout>;
+ let touchedMessage="",following=0,feedSession="";
+ const selectionKeys=signal<string[]>([]);
  cleanup(()=>clearTimeout(searchTimer));
  p.guard?.(async()=>await allowHistoryLeave()&&await state.leave(),()=>!history()&&!composing()&&historyReady()&&state.canLeave());
  const focus=(offset?:number)=>requestAnimationFrame(()=>{input?.focus();if(offset!==undefined)input?.setSelection(offset,offset);});
@@ -704,7 +754,6 @@ export function AssistantChat(p:ChatProps){
  function change(text:string){
   const previous=state.draft().text,pasted=pastingText;
   pastingText=false;
-  if(text.length>2500)return;
   state.update({text});
   closeMarker();
   if(composing()||state.locked()||pasted)return;
@@ -722,7 +771,6 @@ export function AssistantChat(p:ChatProps){
   if(!selected){closeMarker();return false;}
   const current=state.draft().text,remaining=removeMarker(current,selected.token);
   const next=prompt?(remaining.trim()?remaining+"\n\n"+prompt:prompt):remaining;
-  if(next.length>2500){error.set(t("promptTooLong"));return false;}
   state.update({text:next});closeMarker();focus(prompt?next.length:selected.token?.offset);return true;
  }
  function reference(item:Reference){
@@ -743,7 +791,6 @@ export function AssistantChat(p:ChatProps){
   if(!files.length&&!uris.length)return;
   error.set("");
   return state.drop(async()=>{
-   if(files.length+uris.length>3)throw Error("attachment_limit");
    const items=files.map(regularFile);
    for(const uri of uris)items.push(await nativeFile(uri));
    return items;
@@ -770,28 +817,28 @@ export function AssistantChat(p:ChatProps){
   if(!p.visible()||state.loading()||state.locked()||!request||lastHandoff===request.serial)return;
   untracked(()=>{try{if(state.reference(request.item)){lastHandoff=request.serial;p.navigation.consume(request.serial);focus();}}catch{error.set(t("referenceLimit"));}});
  });
- effect(()=>{state.selected();state.run();
-  untracked(()=>{if(nearEnd)requestAnimationFrame(()=>scroll?.scrollTo({y:10000000,animated:false}));else showLatest.set(true);});
- });
- async function loadEarlier(){
-  const session=state.selected(),scope=p.navigation.identity(),first=firstFeedRow;
-  if(!session?.before||!first||first.id!==session.messages[0]?.id||state.busy())return;
-  const current=()=>p.visible()&&p.navigation.identity()===scope&&state.selected()?.id===session.id;
-  await state.earlier(async()=>{
-   const bounds=await first.node.measure();
-   if(bounds&&current())olderAnchor={...first,top:bounds.pagePosition.y};
+ const pinned=()=>[...selectionKeys(),touchedMessage,shownRun()?.regenerateMessageId??""].filter(Boolean);
+ const readPrevious=()=>state.messages("previous",pinned);
+ const readNext=()=>state.messages("next",pinned);
+ const followLatest=()=>{
+  cancelAnimationFrame(following);
+  following=requestAnimationFrame(()=>{
+   if(nearEnd&&!touchedMessage&&!selectionKeys().length&&p.visible()&&!state.selected()?.after)scrollFeed?.(-1);
   });
-  const anchor=olderAnchor;
-  if(!anchor||!current()||state.selected()?.before===session.before){olderAnchor=undefined;return;}
-  requestAnimationFrame(async()=>{
-   const next=await anchor.node.measure();
-   if(olderAnchor!==anchor)return;
-   olderAnchor=undefined;
-   if(!next||!current())return;
-   const delta=next.pagePosition.y-anchor.top;
-   if(Math.abs(delta)>1)scroll?.scrollTo({y:Math.max(0,feedTop+delta),animated:false});
-  });
+ };
+ cleanup(()=>cancelAnimationFrame(following));
+ async function jumpToLatest(){
+  if(state.selected()?.after)await state.messages("latest",pinned);
+  if(state.selected()?.after)return;
+  nearEnd=true;showLatest.set(false);scrollFeed?.(-1);followLatest();
  }
+ effect(()=>{
+  const selected=state.selected(),id=selected?.id??"";
+  untracked(()=>{
+   if(feedSession!==id){feedSession=id;nearEnd=true;showLatest.set(false);touchedMessage="";selectionKeys.set([]);followLatest();}
+   else if(!nearEnd||selected?.after)showLatest.set(true);
+  });
+ });
  if(p.focus){
   let requested=false;
   effect(()=>{
@@ -828,7 +875,7 @@ export function AssistantChat(p:ChatProps){
  const quick=()=>configured()?"whatWouldYouLikeToPlan":"configureAModelToStartChatting";
  const quickText=(prompt:string)=>{const previous=state.draft().text;return previous?previous+"\n\n"+t(prompt):t(prompt);};
  function prefill(next:string){
-  if(composing()||state.locked()||next.length>2500)return;
+  if(composing()||state.locked())return;
   closeMarker();state.update({text:next});focus(next.length);
  }
  const tokenCount=(value:number,short=false)=>contextTokenCount(value,zh(),short);
@@ -999,30 +1046,34 @@ export function AssistantChat(p:ChatProps){
    {!!p.navigation.openPanel&&<Button variant="icon" height={height()} width={height()} label={t("openInAPanel")} icon="reeflat-component" press={async()=>{if(await state.leave())await p.navigation.openPanel?.();}}/>}
    <Button variant="icon" height={height()} width={height()} label={zh()?"助理设置":"Assistant settings"} icon="reeflat-settings" press={async()=>{if(await state.leave())p.navigation.openSettings();}}/>
   </View>
-  <View class="flex-1" style={{minHeight:0}} onLayout={event=>feedSpace=event.bounds.size.height}>
-   <Scroll class="flex-1" testID="assistant-feed" ref={node=>scroll=node} onScroll={event=>{feedTop=event.offset.y;nearEnd=atLatest(event.contentSize.height,feedSpace||event.size.height,feedTop);showLatest.set(!nearEnd);}}>
-    <View style={{alignSelf:"center",width:"100%",maxWidth:720,paddingHorizontal:touch()?12:16,paddingVertical:20,gap:20}}>
+  <View class="flex-1" selectable onSelectionChange={event=>selectionKeys.set(event.text||event.dragging?[event.anchor?.key??"",event.focus?.key??""]:[])} style={{minHeight:0}}>
+   <StreamList testID="assistant-feed" rows={state.selected()?.messages??[]} identify={message=>message.id} bind={move=>scrollFeed=move}
+    followThreshold={selectionKeys().length||state.selected()?.after?0:99}
+    enabled={p.visible()} estimatedItemSize={108} onStart={readPrevious} onEnd={readNext}
+    onPosition={(height,viewport,top)=>{nearEnd=!state.selected()?.after&&atLatest(height,viewport,top);showLatest.set(!nearEnd);}}
+    header={()=><View style={{alignSelf:"center",width:"100%",maxWidth:720,paddingHorizontal:touch()?12:16,paddingTop:10,gap:12}}>
      {state.loading()&&<Text role="status" style={{color:theme()["text-secondary"]}}>{zh()?"正在打开助理":"Opening assistant"}</Text>}
-      {!!state.selected()?.before&&<Button variant="text" height={height()} label={t("loadEarlierMessages")} disabled={state.busy()} press={loadEarlier}/>}
+      {!!state.selected()?.before&&<Button variant="text" height={height()} label={t("loadEarlierMessages")} disabled={state.busy()} press={readPrevious}/>}
      {approvalLayout().earlier.map(review)}
-     {state.selected()?.messages.map((message,index)=><View ref={node=>{
-       if(index===0)firstFeedRow={id:message.id,node};
-       if(olderAnchor?.id===message.id)olderAnchor.node=node;
-      }} style={{gap:3}}>
+    </View>}
+    render={(message,index)=><View onTouchStart={()=>touchedMessage=message.id} onTouchEnd={()=>touchedMessage=""} onTouchCancel={()=>touchedMessage=""}
+      style={{alignSelf:"center",width:"100%",maxWidth:720,paddingHorizontal:touch()?12:16,paddingVertical:10,gap:3}}>
       {state.selected()?.contextMarkers?.filter(row=>row.before===(state.selected()?.before??0)+index).map(row=><ContextMarkerRow marker={row} zh={zh()} height={height()} open={openReference}/>)}
       {(!runAt(message)||message.role==="user"||!shownRun()?.text)&&<Reply message={message} state={state} zh={zh()} height={height()} overlayBranch={!touch()&&paneWidth()>600} open={openReference} branch={()=>void openBranch(message.id)} regenerate={message.role==="assistant"&&configured()&&!archived()&&(!message.runId||!approvalLayout().unresolved.has(message.runId))?()=>void state.regenerate(message.id,(state.selected()?.before??0)+index):undefined}/>}
       {runAt(message)&&progress()}
       {approvalLayout().groups.get(message.id)?.map(review)}
-     </View>)}
+     </View>}
+    footer={()=><View style={{alignSelf:"center",width:"100%",maxWidth:720,paddingHorizontal:touch()?12:16,paddingBottom:12,gap:10}}>
+     {!!state.selected()?.after&&<Button variant="text" height={height()} label={zh()?"更新的消息":"Newer messages"} press={readNext}/>}
      {!!shownRun()&&!state.selected()?.messages.some(runAt)&&progress()}
      {(state.run()?.state==="interrupted"||state.run()?.state==="failed"||!!state.run()?.error||state.resumable())&&<View style={{gap:5}}>
       {(state.run()?.state==="interrupted"||state.run()?.state==="failed"||!!state.run()?.error)&&<Text role="alert" style={{fontSize:12,color:theme().danger}}>{t(state.run()?.state==="interrupted"?"generationWasInterrupted":runErrorLabels[state.run()?.error??""]??"generationIncomplete")}</Text>}
       {state.resumable()&&!state.unconfirmed()&&<Button variant="text" height={height()} label={t("resumeRun")} disabled={!state.canRespond()} press={state.resume}/>}
      </View>}
-    </View>
-   </Scroll>
+     {!!state.run()?.sendRanges?.length&&<View style={{gap:3}}>{state.run()?.sendRanges?.map(row=><Text style={{fontSize:12,color:theme()["text-secondary"]}}>{sendDisclosure(row,zh())}</Text>)}</View>}
+    </View>}/>
    {!empty()&&showLatest()&&<View testID="assistant-jump-slot" style={{alignSelf:"center",flexShrink:0}}>
-    <Button variant="ghost" height={height()} icon="reeflat-chevron-down" size={14} label={t("jumpToLatest")} press={()=>{nearEnd=true;showLatest.set(false);scroll?.scrollTo({y:10000000,animated:false});}}/>
+    <Button variant="ghost" height={height()} icon="reeflat-chevron-down" size={14} label={t("jumpToLatest")} press={jumpToLatest}/>
    </View>}
   </View>
    {empty()&&<Text testID="assistant-welcome" style={{fontSize:parseFloat(theme()[paneWidth()<=600?"type-size-title":"type-size-display"]),fontWeight:600,color:theme().text,textAlign:"center",paddingHorizontal:16,marginBottom:12}}>{t(quick())}</Text>}
@@ -1036,11 +1087,14 @@ export function AssistantChat(p:ChatProps){
     {!!state.draft().attachments?.length&&<View role="group" accessibilityLabel={t("attachments")} class="flex-row" style={{flexWrap:"wrap",gap:4,marginVertical:4,minWidth:0}}>
      {state.draft().attachments!.map(file=><ComposerChip name={file.name} action={t("removeAttachment")} disabled={state.locked()} height={height()} remove={()=>removeComposerChip({attachments:state.draft().attachments!.filter(row=>row.id!==file.id)})}/>)}
     </View>}
+    {!!state.draft().attachments?.length&&<Scroll style={{maxHeight:76}}>
+     {state.usage()?.sendRanges?.length?state.usage()?.sendRanges?.map(row=><Text style={{fontSize:12,color:theme()["text-secondary"]}}>{sendDisclosure(row,zh())}</Text>):<Text style={{fontSize:12,color:theme()["text-secondary"]}}>{zh()?"原件仅存本机，模型按预算读取预览":"Originals stay local. Model previews follow its budget."}</Text>}
+    </Scroll>}
     {!!state.draft().references.length&&<View class="flex-row" style={{flexWrap:"wrap",gap:4,marginVertical:4,minWidth:0}}>
      {state.draft().references.map(item=><ComposerChip name={item.title} action={t("removeReference")} disabled={state.locked()} height={height()} remove={()=>removeComposerChip({references:state.draft().references.filter(row=>row.entityId!==item.entityId||row.pluginKey!==item.pluginKey)})}/>)}
     </View>}
-    <Input variant="joined" multiline submitBehavior="submit" pasteBehavior="report" pasteMaxSize={131072} ref={node=>input=node} testID="assistant-input" accessibilityLabel={zh()?"消息":"Message"}
-     readonly={state.locked()} value={state.draft().text} placeholder={zh()?"尽管问，@ 引用条目，/ 使用指令":"Ask anything, @ for entries, / for commands"} maxLength={2500} onChange={event=>change(event.value)}
+    <Input variant="joined" multiline submitBehavior="submit" pasteBehavior="report" pasteMaxSize={Number.MAX_SAFE_INTEGER} ref={node=>input=node} testID="assistant-input" accessibilityLabel={zh()?"消息":"Message"}
+     readonly={state.locked()} value={state.draft().text} placeholder={zh()?"尽管问，@ 引用条目，/ 使用指令":"Ask anything, @ for entries, / for commands"} onChange={event=>change(event.value)}
      onFocus={()=>focused.set(true)} onBlur={()=>{focused.set(false);lastRange=range??lastRange;range=undefined;pastingText=false;}}
      onSelectionChange={event=>{range={start:event.start,end:event.end};lastRange=range;}}
      onCompositionChange={event=>{composing.set(event.composing);if(event.composing)closeMarker();layers.composition(event.composing);}}
@@ -1049,7 +1103,7 @@ export function AssistantChat(p:ChatProps){
      style={{minHeight:52,maxHeight:144,fontSize:14,paddingHorizontal:8,paddingVertical:6,color:theme().text,placeholderColor:theme()["text-secondary"],borderWidth:0}}/>
     <View class="flex-row items-center" style={{gap:3,flexWrap:narrow()?"wrap":"nowrap"}}>
      <Button variant="icon" width={height()} height={height()} icon="reeflat-add" label={t("addAttachments")} disabled={state.locked()} press={()=>state.drop(async()=>{
-      const files=await Picker.pickFiles({multiple:true,maxSize:131072});
+      const files=await Picker.pickFiles({multiple:true});
       if(files.some(item=>!item.file))throw Error("invalid_attachment");
       return files.map(item=>regularFile(item.file!));
      })}/>
@@ -1063,11 +1117,11 @@ export function AssistantChat(p:ChatProps){
    </View>}
    {empty()&&<>
     <View class="flex-row justify-center" testID="assistant-quick-prompts" style={{alignSelf:"center",width:"95%",maxWidth:720,gap:8,flexWrap:"wrap",paddingBottom:8}}>
-     {quickPrompts.map(([icon,label,prompt])=><View role="button" focusable accessibilityLabel={t(label)} focusVisibleStyle={ring()} disabled={state.locked()||composing()||quickText(prompt).length>2500} onPress={()=>prefill(quickText(prompt))} class="flex-row items-center" style={{height:height(),paddingHorizontal:11,gap:7,borderWidth:1,borderColor:theme()["border-soft"],borderRadius:8,backgroundColor:theme()["surface-soft"]}}><Icon name={icon} size={15} color={theme()["text-secondary"]}/><Text style={{fontSize:14,color:theme()["text-secondary"]}}>{t(label)}</Text></View>)}
+     {quickPrompts.map(([icon,label,prompt])=><View role="button" focusable accessibilityLabel={t(label)} focusVisibleStyle={ring()} disabled={state.locked()||composing()} onPress={()=>prefill(quickText(prompt))} class="flex-row items-center" style={{height:height(),paddingHorizontal:11,gap:7,borderWidth:1,borderColor:theme()["border-soft"],borderRadius:8,backgroundColor:theme()["surface-soft"]}}><Icon name={icon} size={15} color={theme()["text-secondary"]}/><Text style={{fontSize:14,color:theme()["text-secondary"]}}>{t(label)}</Text></View>)}
     </View>
     {keyboardFrame().height===0&&<View class="flex-1"/>}
    </>}
-  {(state.problem()||error())&&<View style={{paddingHorizontal:9,paddingBottom:6,flexDirection:"row",alignItems:"center",flexWrap:"wrap",gap:5}}>
+  {!!(state.problem()||error())&&<View style={{paddingHorizontal:9,paddingBottom:6,flexDirection:"row",alignItems:"center",flexWrap:"wrap",gap:5}}>
    <Text role="alert" style={{fontSize:12,color:theme().danger,flex:1}}>{error()||t(errorLabels[state.problem()]??"cannotOpenAssistant")}</Text>
    {!!state.unconfirmed()&&<Button variant="ghost" height={height()} label={t(state.unconfirmed()?.draft?"checkConversationSend":"checkStatus")} press={state.checkSend}/>}
    {state.failed()&&<Button variant="ghost" height={height()} label={t("checkConversationDraft")} press={()=>state.check()}/>}

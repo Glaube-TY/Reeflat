@@ -874,7 +874,13 @@ registerTask('save-reminder', async input => {
 
 async function notificationPlan(kind, input) {
   const ownerField = kind + 'Id';
-  const page = await listRecords(reminderType(kind), {limit: 5, ...(input.cursor ? {cursor: input.cursor} : {})});
+  const related = {
+    typeKey:'task', owner:ownerField, ...(kind === 'series' ? {match:'seriesId'} : {}),
+    timing:{active:'enabled', offset:'offsetSecondsBefore', choose:'anchorKind',
+      columns:{start:'startAt', due:'dueAt'}, condition:'statusKey', equals:'open',
+      fromMs:input.fromMs ?? 0, untilMs:input.untilMs ?? 253402300800000},
+  };
+  const page = await listRecords(reminderType(kind), {window:true, related, limit:5, cursor:input.cursor});
   const items = [];
   for (const reminder of page.items) {
     if (!reminder.enabled) continue;

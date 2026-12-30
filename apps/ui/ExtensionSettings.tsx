@@ -2,7 +2,7 @@ import {PluginAppIcon} from "./PluginAppIcon";
 import {Marketplace,extensionCard} from "./Marketplace";
 import {touch} from "./FormControls";
 import {openCollections} from "./ExtensionUse";
-import {View,Scroll,signal,windowSize,cleanup,effect,untracked,computed} from "nsh";
+import {View,signal,windowSize,cleanup,effect,untracked,computed} from "nsh";
 import {StreamList,streamWindow,type WindowPage,type WindowRequest} from "./StreamList";
 import {Button,Icon,confirmAction} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
@@ -429,7 +429,7 @@ export function Extensions(props:Page){
    }}/>:<Button disabled={safe()||trust.disabled()} label={trust.value().value==="paused"?(zh()?"恢复运行":"Resume"):t("extension.trust")} press={()=>trusted(()=>{})}/>}
   </View>
 
-  {page()?<Scroll class="flex-1">{kind()?market("theme"):market("plugin")}</Scroll>:
+  {page()?<View class="flex-1">{kind()?market("theme"):market("plugin")}</View>:
    <View testID="extensions-grid" class="flex-1" onLayout={event=>slotWidth.set(event.bounds.size.width)}>
     {typeof card().width==="number"?<Cards columns={2}/>:<Cards columns={1}/>}
    </View>}

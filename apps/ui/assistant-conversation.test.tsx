@@ -1,8 +1,8 @@
 import {test,expect,open} from "nsh/test";
 import {assistantDestination,assistantDrawerAvailable,shareSurface,shareWorkspace} from "./assistant";
 import type {Surface} from "./view-host";
-import {approvalFields,approvalPlacement,atLatest,conversationExportName,conversationMarkdown,enteredMarker,limitHistoryName,nativeConversationBytes,removeMarker} from "../../plugins/assistant/src/AssistantChat";
-import {attachmentCandidate,mergePage,permitsAttachments,verifyHistoryMutation} from "../../plugins/assistant/src/conversation";
+import {approvalFields,approvalPlacement,atLatest,conversationExportName,conversationMarkdown,enteredMarker,limitHistoryName,sendDisclosure,stopLabel,removeMarker} from "../../plugins/assistant/src/AssistantChat";
+import {attachmentCandidate,mergePage,messageWindow,permitsAttachments,verifyHistoryMutation} from "../../plugins/assistant/src/conversation";
 import type {Action,Confirmation,Message,Session,Snapshot} from "../../plugins/assistant/src/types";
 
 test("内置助理抽屉仅在明确正常模式且插件合格时可用",()=>{
@@ -77,10 +77,27 @@ test("会话行名和分组行名遵守不同的旧输入上限，不截断补�
  expect(limitHistoryName(long,120)).toBe("𠮷".repeat(60));
  expect(limitHistoryName("甲"+long,80)).toBe("甲"+"𠮷".repeat(39));
 });
-test("受信原生导出的上限按 UTF-8 字节计算",()=>{
- const exact="界".repeat(349525)+"x";
- expect(nativeConversationBytes(exact)?.byteLength).toBe(1048576);
- expect(nativeConversationBytes(exact+"y")).toBe(undefined);
+test("消息双向翻页保留原锚点、活动行和文本选区，窗口有界",()=>{
+ const page=(start:number,size=28):Session=>({id:"dialog",title:"",revision:1,approvalMode:"request",updatedAt:"",before:start||undefined,after:start+size<140?start+size:undefined,messages:Array.from({length:size},(_,index)=>({id:"row"+(start+index),text:"",role:"user"}))});
+ const tail=page(56,84),anchor=tail.messages[0];
+ const previous=messageWindow(tail,page(28),true);
+ expect(previous.messages[28]).toBe(anchor);
+ expect(previous.messages.length).toBe(84);
+ expect(previous.before).toBe(28);
+ expect(previous.after).toBe(112);
+ expect(messageWindow(tail,page(28),true,["row139"])).toBe(tail);
+ expect(messageWindow(previous,page(112),false,["row28","row63"])).toBe(previous);
+ const recovered=messageWindow(previous,page(112),false);
+ expect(recovered.messages).toEqual(tail.messages);
+ expect(recovered.after).toBe(undefined);
+ expect(()=>messageWindow(tail,page(27),true)).toThrow("conflict");
+});
+test("发送范围标出用户授权预览、像素与上下文预算，四种结束状态互异",()=>{
+ const row={id:"one",name:"example.txt",size:153600,sent:16384} as const;
+ expect(sendDisclosure({...row,reason:"privacy"},true)).toContain("发送开头");
+ expect(sendDisclosure({...row,sent:0,reason:"pixels"},true)).toContain("像素");
+ expect(sendDisclosure({...row,sent:0,reason:"context"},true)).toContain("上下文");
+ expect(new Set(["stop","limit","disconnect","denied"].map(reason=>stopLabel(reason,false))).size).toBe(4);
 });
 test("历史写入不重放未知结果，确认冲突不读回成成功",async()=>{
  let writes=0,reads=0;
@@ -95,13 +112,14 @@ test("历史写入不重放未知结果，确认冲突不读回成成功",async(
  expect(reads).toBe(2);
 });
 
- test("助理附件沿用旧版元数据、件数和总量规则",()=>{
+ test("附件校验元数据，放行四个大文件",()=>{
  const bytes=async()=>new Uint8Array();
- for(const sample of [{name:"future.txt",size:32769},{name:"about.svg",size:1},{name:"sub/file.txt",size:1},{name:"big.png",size:131073},{name:"zero.txt",size:0}])expect(attachmentCandidate({...sample,bytes})).toBe(undefined);
+ expect(attachmentCandidate({name:"big.txt",size:153600,bytes})?.size).toBe(153600);
+ for(const sample of [{name:"about.svg",size:1},{name:"sub/file.txt",size:1},{name:"zero.txt",size:0}])expect(attachmentCandidate({...sample,bytes})).toBe(undefined);
  expect(attachmentCandidate({name:"合成 文本.txt",size:32768,bytes})).toEqual({name:"合成 文本.txt",size:32768,mime:"text/plain"});
  expect(permitsAttachments([],[{size:131072}])).toBe(true);
- expect(permitsAttachments([],[{size:131072},{size:1}])).toBe(false);
- expect(permitsAttachments([],[1,2,3,4].map(size=>({size})))).toBe(false);
+ expect(permitsAttachments([],[{size:131072},{size:1}])).toBe(true);
+ expect(permitsAttachments([],[1,2,3,4].map(size=>({size})))).toBe(true);
 });
 test("四来源引用沿用既有目标操作，不支持任意插件导航",()=>{
  const expected={notes:"open-source-note",tasks:"open-task",journal:"open-source-entry",capsules:"open-source-capsule"};
@@ -123,7 +141,7 @@ test("迟到的来源分享不得跨工作区或复用已失效的视图",()=>{
  expect(shareSurface(view,{...view,trustedBuiltin:false})).toBe(false);
 });
 
-async function fixture(lost=false,attachmentReply?:"missing"|"unconfirmed",enabled=true,compactReply?:"success"|"rejected"|"recover"|"retry",forkFault=false,meterRevision=()=>1,withStop=false,waitingTrace=false,liveTool=false,approvalStub?:"working"|"unknown"){
+async function fixture(lost=false,attachmentReply?:"missing"|"unconfirmed",enabled=true,compactReply?:"success"|"rejected"|"recover"|"retry",forkFault=false,meterRevision=()=>1,withStop=false,waitingTrace=false,liveTool=false,approvalStub?:"working"|"unknown",holdPrevious?:Promise<void>){
  const calls:{name:string;input:Record<string,unknown>}[]=[],workbench={context:"ctx",activeWorkspaceId:"w",workspaces:[{id:"w",name:"Synthetic"}],preferences:{id:"pref",revision:1,globalThemeKey:"",workspaceSidebarVisible:true,panelHeadersVisible:true},panels:[]};
  const reply={id:"reply",role:"assistant",text:"Synthetic newer reply",modelLabel:"Synthetic model",version:2};
  const session={id:"conversation",title:"Synthetic conversation",approvalMode:"request",revision:1,updatedAt:"2026-01-02T00:00:00Z",messages:compactReply||forkFault?[{id:"first",role:"user",text:"Synthetic conversation text"},reply]:[]};
@@ -136,7 +154,7 @@ async function fixture(lost=false,attachmentReply?:"missing"|"unconfirmed",enabl
  const marker=()=>savedMarker?[{id:savedMarker,before:1,coveredTurns:1,tokensBefore:260,tokensAfter:135,summary:"Synthetic persisted compaction"}]:[];
  const context=()=>({revision:1,contextWindow:8192,inputWindow:7168,usedTokens:savedMarker?135:260,systemTokens:40,toolTokens:34,historyTokens:savedMarker?0:140,recentTokens:46,summaryTokens:savedMarker?15:0,percent:4,canCompact:!!compactReply&&!savedMarker,markers:marker()});
  const snapshot=(text="",state="running")=>({runId,sessionId:session.id,state,sequence:0,text,...(liveTool?{steps:[{id:"public",kind:"tool",tool:"notes_read",state:"completed",startedAtMs:1,durationMs:12,count:1,hasCount:true}]}:{})});
- const app=await open("./App.tsx",{width:1100,height:760,platform:"windows",host:{handlers:{
+ const app=await open("./App.tsx",{width:1100,height:760,platform:"windows",clock:holdPrevious?{}:undefined,host:{handlers:{
   ready:()=>JSON.stringify({desktop:true,safe:true,safeMode:false,language:"en",mode:"light",spaceName:"Synthetic"}),
   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
   "window.retire":()=>true,
@@ -154,6 +172,20 @@ async function fixture(lost=false,attachmentReply?:"missing"|"unconfirmed",enabl
     "platform.agent.sessions.reply-version":{...reply,text:"Synthetic original reply",modelLabel:"Synthetic old model",version:1},
    };
    let result=base[name];
+   if(holdPrevious&&name==="platform.agent.sessions.read"){
+    runId="active";
+    const start=input.before!==undefined?input.before-28:input.after??112;
+    const messages=Array.from({length:28},(_,index)=>({id:"history-"+(start+index),role:"user",text:"History "+(start+index)}));
+    result={...session,runId,messages,before:start||undefined,after:start<112?start+28:undefined};
+    if(input.before===112)return holdPrevious.then(()=>JSON.stringify({id,ok:true,result}));
+   }
+   if(name==="platform.agent.sessions.list"&&input.window){
+    const group={id:"group-a",name:"Synthetic group",revision:1,count:1,createdAt:"",updatedAt:""};
+    const member={...session,groupId:group.id};
+    const items=input.archived?[]:input.folded?.includes(group.id)?[group,other]:[group,member,other];
+    result={items,archivedCount:0};
+   }
+   if(name==="platform.agent.sessions.search")result={items:input.query==="other"?[other]:[]};
    if(name==="identity.allocate")result="allocated-"+ ++counter;
    if(name==="platform.agent.sessions.fork"&&forkFault){
     branch={id:input.branchId,forkSource:input.id,forkMessage:input.messageId};
@@ -210,6 +242,43 @@ async function fixture(lost=false,attachmentReply?:"missing"|"unconfirmed",enabl
  }}});
  return {app,calls,exposeCompaction:()=>{mayArrive=true;}};
 }
+test("助理原生消息窗在活动回复期间前插保位，离底不追随，返回尾部继续显示活动流",async()=>{
+ let release!:()=>void;
+ const held=new Promise<void>(resolve=>release=resolve);
+ const {app,calls}=await fixture(false,undefined,true,"success",false,()=>1,false,false,true,undefined,held);
+ const feed="id:assistant-feed",live="id:assistant-live-reply";
+ const samples=()=>Array.from({length:28},(_,index)=>"id:assistant-user-turn-history-"+(112+index)).flatMap(id=>{
+  const frame=app.layout(id);
+  return frame&&!frame.clipped?[{id,y:frame.y}]:[];
+ });
+ const ticks=()=>calls.filter(row=>row.name==="platform.agent.run.events").length;
+ const reads=()=>calls.filter(row=>row.name==="platform.agent.sessions.read");
+ const clock=app.clock!;
+ try{
+  await app.press("label:AI assistant");
+  await clock.runFor(500);
+  expect(app.layout(live)?.clipped).toBe(false);
+  await app.wheel(feed,{x:0,y:-5000});
+  await clock.runFor(240);
+  expect(reads().some(row=>row.input.before===112)).toBe(true);
+  const visible=samples();
+  expect(visible.length>0).toBe(true);
+  const {id:anchor,y:before}=visible[Math.floor(visible.length/2)]!,count=ticks();
+  release();
+  await clock.runFor(800);
+  expect(ticks()>count+1).toBe(true);
+  const after=app.layout(anchor)?.y;
+  expect(typeof after==="number"&&Math.abs(after-before)<=1).toBe(true);
+  expect(app.layout(live)?.clipped).toBe(true);
+  await app.wheel(feed,{x:0,y:-160});
+  await clock.runFor(240);
+  expect(app.layout("id:assistant-user-turn-history-111")?.clipped).toBe(false);
+  await app.press("label:Jump to latest");
+  await clock.runFor(500);
+  expect(app.layout(live)?.clipped).toBe(false);
+  console.log("AGENT_FEED",JSON.stringify({before,after,delta:Math.abs(after!-before),ticks:ticks(),active:true,reads:reads().length,prepended:111,jump:true}));
+ }finally{release();app.dispose();}
+});
 test("真实工作台入口挂载，确认草稿后仅写一次发送，同序号替换",async()=>{
  const {app,calls}=await fixture();
  try{
@@ -344,10 +413,10 @@ test("模型未启用仍可将附件放入草稿；末片回包缺失则查原�
  try{
   await app.press("label:AI assistant");await app.waitFor("id:assistant-input");
   await app.type("id:assistant-input","合成正文");
-  app.onPick(()=>[{name:"sample.txt",type:"text/plain",data:new TextEncoder().encode("v".repeat(9000))}]);
+  app.onPick(()=>[{name:"sample.txt",type:"text/plain",data:new TextEncoder().encode("v".repeat(70112))}]);
   await app.press("label:Add attachments");await app.waitFor("label:Remove attachment sample.txt");
   const writes=calls.filter(row=>row.name==="platform.agent.draft.attach");
-  expect(writes.map(row=>row.input.offset)).toEqual([0,8192]);
+  expect(writes.map(row=>row.input.offset)).toEqual([0,49152]);
   expect(calls.slice(calls.indexOf(writes[1])+1).some(row=>row.name==="platform.agent.draft.read"&&row.input.id==="")).toBe(true);
   expect(app.value("id:assistant-input")).toBe("合成正文");
   expect(calls.filter(row=>row.name==="platform.agent.run.start").length).toBe(0);
@@ -402,6 +471,25 @@ test("/compact 的 Enter 写入原会话压缩操作，成功才清对应命令"
  }finally{app.dispose();}
 });
 
+test("历史窗按组折叠后查询，首屏保留分组外会话",async()=>{
+ const {app,calls}=await fixture(false,undefined,true,"success");
+ try{
+  await app.press("label:AI assistant");
+  await app.waitFor("id:assistant-input");
+  await app.press("label:Switch conversation");
+  await app.waitFor("id:assistant-history-list");
+  await app.waitFor("id:history-row-conversation");
+  await app.press("id:history-row-group-a");
+  await app.waitUntil(()=>calls.some(row=>row.name==="platform.agent.sessions.list"&&row.input.window&&Array.isArray(row.input.folded)&&row.input.folded.includes("group-a")));
+  await app.waitUntil(()=>!app.shows("id:history-row-conversation"));
+  expect(app.shows("id:history-row-conversation-other")).toBe(true);
+  await app.type("id:Search conversations","other");
+  await app.waitUntil(()=>calls.some(row=>row.name==="platform.agent.sessions.search"&&row.input.query==="other"&&row.input.window));
+  await app.waitFor("id:history-row-conversation-other");
+  expect(app.shows("id:history-row-group-a")).toBe(false);
+ }finally{app.dispose();}
+});
+
 test("压缩拒绝保留正文字段、控制切换与键盘分流",async()=>{
  const {app,calls}=await fixture(false,undefined,true,"rejected");
  try{
@@ -415,7 +503,7 @@ test("压缩拒绝保留正文字段、控制切换与键盘分流",async()=>{
   expect(calls.filter(row=>row.name==="platform.agent.run.start").length).toBe(0);
   await app.keyboard.press("escape");
   await app.press("label:Switch conversation");
-  await app.press("label:Synthetic other conversation");
+  await app.waitFor("label:Synthetic other conversation");await app.press("label:Synthetic other conversation");
   await app.waitUntil(()=>app.value("id:assistant-input")==="");
  }finally{app.dispose();}
 });
@@ -474,6 +562,8 @@ test("受管 UI 夹具的工作中或未知回执只核对原计划，不重发�
   const {app,calls}=await fixture(false,undefined,true,undefined,false,()=>1,false,false,false,status);
   try{
    await app.press("label:AI assistant");await app.waitFor("label:Check status");
+   await app.waitUntil(()=>calls.some(row=>row.name==="platform.agent.confirmations.list"&&Array.isArray(row.input.runIds)&&row.input.runIds.includes("synthetic-approval-run")));
+   expect(calls.filter(row=>row.name==="platform.agent.confirmations.list"&&row.input.runIds).length).toBe(1);
    expect(app.shows("label:Confirm tasks")).toBe(false);
    expect(app.shows("label:Regenerate")).toBe(false);
    await app.press("label:Check status");

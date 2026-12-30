@@ -296,6 +296,9 @@ impl ApplicationSettings {
             "CREATE TABLE IF NOT EXISTS application_settings(setting_key TEXT PRIMARY KEY,value_json TEXT NOT NULL)",
         )?))
     }
+    pub(super) fn notification_settings(&self) -> Result<&Connection> {
+        self.0.checked()
+    }
     pub(crate) fn change<T>(
         &self,
         key: &str,

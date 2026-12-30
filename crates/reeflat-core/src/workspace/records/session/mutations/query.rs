@@ -258,6 +258,13 @@ impl Session<'_> {
             snapshot.related_revision,
             query,
         ))?;
+        if operation == "data.list" && v["related"]["timing"].is_object() {
+            require(
+                common.is_empty() && any.is_empty() && (1..=5).contains(&number(v, "limit")),
+                ARG,
+            )?;
+            return self.timed_window(snapshot, v, &scope, row);
+        }
         let message = |entity: &str| format!("{scope}/{entity}");
         let signer = &self.root.cursor_key;
         let mut backward = false;

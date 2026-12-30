@@ -109,11 +109,13 @@ pub(super) fn attach(
         .position(|a| target["attachmentId"] == a.id)
         .ok_or(BAD)?;
     let file = &message.attachments[index];
-    let bytes = B64
-        .decode(message.attachment_contents.get(index).ok_or(BAD)?)
-        .map_err(|_| BAD)?;
+    let reference = message.attachment_contents.get(index).ok_or(BAD)?;
+    let read = |offset| {
+        h.providers
+            .access(h, ctx, |s| s.file_piece(reference, offset))
+    };
     require(
-        message.role == "user" && bytes.len() == file.size && drafts::valid(&message.attachments),
+        message.role == "user" && drafts::valid(&message.attachments),
         BAD,
     )?;
     let entry = t.invoke(h, ctx, "entry", &json!({"entryId":target["entryId"]}), "")?;
@@ -133,15 +135,26 @@ pub(super) fn attach(
         "text/markdown" => "md",
         _ => return Err(BAD),
     };
-    let hash = digest(&bytes);
+    let mut fingerprint = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut position = 0;
+    while position < file.size {
+        let section = read(position)?;
+        require(
+            !section.is_empty() && section.len() <= file.size - position,
+            BAD,
+        )?;
+        fingerprint.update(&section);
+        position += section.len();
+    }
+    let hash = crate::workspace::attachments::hex_digest(fingerprint);
     let mut args = json!({"requestId":upload,"assetId":ids["assetId"],"hash":hash});
     let first = call(
         "asset-begin",
-        &json!({"assetId":ids["assetId"],"metadataId":ids["metadataId"],"requestId":upload,"metadataRequestId":ids["metadataRequestId"],"hash":hash,"name":file.name,"extension":ext,"totalBytes":bytes.len()}),
+        &json!({"assetId":ids["assetId"],"metadataId":ids["metadataId"],"requestId":upload,"metadataRequestId":ids["metadataRequestId"],"hash":hash,"name":file.name,"extension":ext,"totalBytes":file.size}),
     )?;
     let verify = |a: &Value| {
         is_id(string(a, "assetId"))
-            && a["size"] == bytes.len()
+            && a["size"] == file.size
             && a["hash"] == hash
             && matches!(string(a, "extension"), "png" | "gif" | "jpg" | "txt" | "md")
     };
@@ -154,6 +167,8 @@ pub(super) fn attach(
             CONFLICT,
         )?;
         let mut progress = call("asset-state", &args)?;
+        let mut section = Vec::new();
+        let mut base = 0;
         loop {
             let offset = number(&progress, "receivedBytes") as usize;
             let revision = number(&progress, "revision");
@@ -162,19 +177,27 @@ pub(super) fn attach(
                     && progress["requestId"] == upload
                     && progress["status"] == "uploading"
                     && revision >= 0
-                    && progress["totalBytes"] == bytes.len()
-                    && offset <= bytes.len()
-                    && progress["ready"] == (offset == bytes.len()),
+                    && progress["totalBytes"] == file.size
+                    && offset <= file.size
+                    && progress["ready"] == (offset == file.size),
                 UNKNOWN,
             )?;
             args["revision"] = json!(revision);
-            if offset == bytes.len() {
+            if offset == file.size {
                 break;
             }
-            let end = (offset + 8192).min(bytes.len());
+            while offset >= base + section.len() {
+                base += section.len();
+                section = read(base)?;
+                require(
+                    !section.is_empty() && section.len() <= file.size - base,
+                    BAD,
+                )?;
+            }
+            let end = offset.saturating_add(8192).min(base + section.len());
             let mut frame = args.clone();
             frame["offset"] = json!(offset);
-            frame["contentBase64"] = json!(B64.encode(&bytes[offset..end]));
+            frame["contentBase64"] = json!(B64.encode(&section[offset - base..end - base]));
             progress = call("asset-append", &frame)?;
             require(
                 progress["revision"] == revision + 1 && progress["receivedBytes"] == end,

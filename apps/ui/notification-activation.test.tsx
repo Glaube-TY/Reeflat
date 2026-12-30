@@ -5,7 +5,9 @@ import type {NoticeRoute} from "./notification-feed";
 async function workbench(panels:Member[]=[],mobile=false){
  const receipts:string[]=[],selections:string[]=[],opened:string[]=[],events:string[]=[];
  const surfaces=new Map<string,unknown>();
- const notice=(jobId:string)=>({jobId,provider:"calendar",status:"accepted",deliveryState:"accepted",fireAt:jobId==="历史提醒"?new Date(2020,11,28,15,10).getTime():Date.now(),state:"s",
+ const around:string[]=[];
+ let noticeRevision=0,enabled=true;
+ const notice=(jobId:string)=>({jobId,provider:"calendar",status:"accepted",deliveryState:"accepted",fireAt:jobId!=="待处理提醒"?new Date(2020,11,28,15,10).getTime():Date.now(),state:"s",
   payload:{title:{zh:jobId,en:jobId},body:{zh:"",en:""}}});
  let ready=false,activeWorkspaceId="one",changes=0,dismissed=0,allocated=0;
  const app=await open("./App.tsx",{width:mobile?390:1100,height:760,platform:mobile?"android":"windows",host:{handlers:{
@@ -56,10 +58,15 @@ async function workbench(panels:Member[]=[],mobile=false){
     events.push(input.surfaceId+"-"+input.input.id);
     if(input.input.id==="gone")return JSON.stringify({ok:false,id,code:"not_found"});
    }
-   if(operation.startsWith("platform.events."))result={subscriptionId:"stream",sequence:0,kind:operation.endsWith("subscribe")?"snapshot":"idle",value:[]};
+   if(operation.startsWith("platform.events."))result={subscriptionId:"stream",sequence:0,kind:operation.endsWith("subscribe")?"snapshot":"idle",value:[],notificationRevision:noticeRevision?String(noticeRevision):undefined};
    if(operation==="platform.notifications.dismiss"&&++dismissed===1)return JSON.stringify({ok:false,id,code:"unavailable"});
    if(operation==="platform.notifications.list"){
+    if(!enabled)return JSON.stringify({ok:true,id,result:{items:[],nextCursor:null,coverageUntil:Date.now(),unreadCount:0,errors:[]}});
     const history=input.feed==="history";
+    if(input.around){
+     around.push(input.around);
+     return JSON.stringify({ok:true,id,result:{items:[notice(input.around)],feed:input.around==="待处理提醒"?"pending":"history",nextCursor:null,coverageUntil:Date.now(),unreadCount:1,errors:[]}});
+    }
     result={items:input.feed==="upcoming"?[]:[notice(history?input.cursor?"更早提醒":"历史提醒":"待处理提醒")],
      nextCursor:history&&!input.cursor?"next":null,coverageUntil:Date.now(),unreadCount:1,errors:[]};
    }
@@ -67,7 +74,7 @@ async function workbench(panels:Member[]=[],mobile=false){
   }
  }}});
  const send=(deliveryId:string,route:NoticeRoute,expiresAt=Date.now()+15000)=>app.host.send("notification.activate",JSON.stringify({deliveryId,route,expiresAt}));
- return {app,send,ready:()=>ready,receipts,selections,opened,events,changes:()=>changes,dismissed:()=>dismissed};
+ return {app,send,around,enable:(value:boolean)=>{enabled=value;noticeRevision++;},ready:()=>ready,receipts,selections,opened,events,changes:()=>changes,dismissed:()=>dismissed};
 }
 
 test("桌面铃铛侧浮层和移动底部面板的通知操作可达，失败保留原项并可重试",async()=>{
@@ -99,14 +106,33 @@ test("桌面铃铛侧浮层和移动底部面板的通知操作可达，失败�
    await app.waitFor("label:更多通知");
    check("label:更多通知");
    expect(app.shows("text:2020年12月28日")).toBe(true);
+   expect(app.shows("id:notification-stream")).toBe(true);
+   await app.press("label:更多通知");
+   await app.waitFor("text:更早提醒");
+   expect(app.shows("text:历史提醒")).toBe(true);
+   expect(app.count("text:2020年12月28日")).toBe(1);
    await app.press("id:notification-close");
    await app.waitUntil(()=>!app.shows("id:notification-center"));
   }finally{app.dispose();}
  }
 });
 
-test("通知激活按投递号去重，过期或缺少目标拒绝，打开中的中心翻页定位且不标已读",async()=>{
- const {app,send,ready,receipts,dismissed}=await workbench();
+test("通知流随来源停用和恢复就地更新",async()=>{
+ const {app,enable}=await workbench();
+ try{
+  await app.waitFor("label:通知中心");
+  await app.press("label:通知中心");
+  await app.waitFor("text:待处理提醒");
+  enable(false);
+  await app.waitUntil(()=>!app.shows("text:待处理提醒"));
+  expect(app.shows("id:notification-center")).toBe(true);
+  enable(true);
+  await app.waitFor("text:待处理提醒");
+ }finally{app.dispose();}
+});
+
+test("通知激活按投递号去重，过期或缺少目标拒绝，按 around 直达且不标已读",async()=>{
+ const {app,send,around,ready,receipts,dismissed}=await workbench();
  try{
   await app.waitUntil(ready);
   await send("1",{center:true,jobId:"待处理提醒"});
@@ -124,6 +150,11 @@ test("通知激活按投递号去重，过期或缺少目标拒绝，打开中�
   expect(receipts).toEqual(["1-opened","2-opened","3-rejected","4-rejected"]);
   expect(app.shows("text:更早提醒")).toBe(true);
   expect(dismissed()).toBe(0);
+  expect(around).toEqual(["待处理提醒","更早提醒"]);
+  await send("5",{center:true});
+  await app.waitUntil(()=>receipts.length===5);
+  expect(receipts[4]).toBe("5-opened");
+  expect(app.shows("id:notification-center")).toBe(true);
  }finally{app.dispose();}
 });
 

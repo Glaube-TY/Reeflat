@@ -302,10 +302,11 @@ pub(crate) fn reminder(payload: &Value) -> reeflat_core::workspace::Result<Strin
     } else {
         "Reeflat"
     };
+    let count = payload["count"].as_u64().unwrap_or(1);
     let body = if zh {
-        "有 1 条到期提醒"
+        format!("有 {count} 条到期提醒")
     } else {
-        "Due reminders: 1"
+        format!("Due reminders: {count}")
     };
     struct Runtime;
     impl Drop for Runtime {

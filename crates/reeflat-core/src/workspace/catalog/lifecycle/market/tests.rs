@@ -1,4 +1,5 @@
 use super::*;
+mod cache;
 use crate::workspace::catalog::tests::{call, resilience::with_extensions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -280,7 +281,23 @@ fn marketplace_signed_public_catalog() -> Result<()> {
         *host.market.index.lock().unwrap() = None;
         host.load_market()?;
         assert_eq!(host.catalog_index()?.floor, index.floor);
-        println!("Verified and reloaded {}", index.floor);
+        let cached = host.marketplace(
+            &Context::default(),
+            "platform.marketplace.catalog",
+            &json!({"kind":"plugin","refresh":false}),
+        )?;
+        assert_eq!(cached["checked"], false);
+        let confirmed = host.marketplace(
+            &Context::default(),
+            "platform.marketplace.catalog",
+            &json!({"kind":"plugin","refresh":true}),
+        )?;
+        assert_eq!(confirmed["offline"], false);
+        assert_eq!(confirmed["sequence"], page["sequence"]);
+        println!(
+            "MARKET_PUBLIC {}",
+            json!({"floor":index.floor,"etag":index.etag.lock().unwrap().is_some(),"cacheChecked":cached["checked"],"remoteChecked":confirmed["checked"]})
+        );
         Ok(())
     })
 }

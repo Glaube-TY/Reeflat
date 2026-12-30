@@ -524,7 +524,7 @@ impl Session<'_> {
         let mut request =
             json!({"pathPrefix":"settings/agent-memory","fileExtension":"json","limit":20});
         let mut result = Vec::new();
-        for _ in 0..7 {
+        loop {
             let page = self.file_index(&s, "files.list", &request)?;
             for item in page["items"].as_array().ok_or(BAD)? {
                 let key = string(item, "fileId");
@@ -537,9 +537,9 @@ impl Session<'_> {
             if page["nextCursor"].is_null() {
                 return Ok(result);
             }
+            require(request["cursor"] != page["nextCursor"], BAD)?;
             request["cursor"] = page["nextCursor"].clone();
         }
-        Err(LIMIT)
     }
     pub(in crate::workspace) fn memory_setting(
         &self,

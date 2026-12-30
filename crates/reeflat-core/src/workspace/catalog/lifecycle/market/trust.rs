@@ -201,6 +201,7 @@ fn release(keys: &Value, head: &Value, row: &Value, proof: &Value, at: i64) -> R
 pub(super) struct Index {
     pub floor: Value,
     pub head: Value,
+    pub etag: Mutex<Option<String>>,
     pub rows: BTreeMap<String, Value>,
     keys: Value,
     revoked: BTreeSet<String>,
@@ -368,6 +369,12 @@ impl Index {
             floor,
             rows,
             keys: keys.clone(),
+            etag: Mutex::new(
+                doc["etag"]
+                    .as_str()
+                    .filter(|s| valid_tag(s))
+                    .map(str::to_owned),
+            ),
             head: head.clone(),
             expires: date(head, "expiresAt")?,
             revoked,

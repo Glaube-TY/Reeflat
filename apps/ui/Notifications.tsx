@@ -1,11 +1,12 @@
-import {Image,Text,safeAreaInsets,keyboardFrame,View,Scroll,signal,cleanup,windowSize,type ViewRef,type ScrollRef} from "nsh";
+import {Image,Text,safeAreaInsets,keyboardFrame,View,signal,cleanup,windowSize,effect,untracked,type ViewRef} from "nsh";
+import {StreamList} from "./StreamList";
 import {appearanceTokens as tokens,semanticIcons} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {actionFailureText} from "./feedback-copy";
 import {layers,modalActive,presentLayer} from "./LayerHost";
 import {sessionProjection} from "./workbench";
 import {touch} from "./FormControls";
-import {instantFeedback,notificationCenter,type Feed,type Notice,type NoticeInvoke,type NoticeRoute} from "./notification-feed";
+import {instantFeedback,notificationCenter,noticeRevision,type Feed,type Notice,type NoticeInvoke,type NoticeRoute} from "./notification-feed";
 
 const feedbackEpoch=signal(0);
 export const feedback=instantFeedback(()=>feedbackEpoch.set(feedbackEpoch()+1));
@@ -50,6 +51,7 @@ export async function presentNotificationCenter(options:{locale:Language;trigger
  const previous=layers.top();
  if(previous?.key===key){
   if(options.highlight)return locateNotice(previous,options.highlight,options.permitted);
+  if(options.permitted)return;
   await layers.dismiss("programmatic");return;
  }
  const measured=await options.trigger?.measure();
@@ -60,63 +62,66 @@ export async function presentNotificationCenter(options:{locale:Language;trigger
  presentLayer(entry);
  if(options.highlight)await locateNotice(entry,options.highlight,options.permitted);
 }
-export function NotificationCenter(props:{locale:Language;compact?:boolean;navigate:(route:NoticeRoute)=>Promise<void>;invoke?:NoticeInvoke;bind?:(locate:LocateNotice)=>void}){
+type NoticeCell={key:string;feed:Feed;kind:"heading"|"row"|"next"|"previous";notice?:Notice;group?:string};
+export function NotificationCenter(props:{locale:Language;compact?:boolean;highlight?:string;navigate:(route:NoticeRoute)=>Promise<void>;invoke?:NoticeInvoke;bind?:(locate:LocateNotice)=>void}){
  const safe=safeAreaInsets();
  const recent=sessionProjection<ReturnType<typeof notificationCenter>>("notifications","center");
  const center=props.invoke?notificationCenter(props.invoke):recent.peek()??notificationCenter();
  if(!props.invoke)recent.save(center);
- const history=signal(false),epoch=signal(0),fault=signal(false),busy=signal(false);
+ const history=signal(false),fault=signal(false),busy=signal(false);
  const highlighted=signal("");
- let active=true,revision=0,scroll:ScrollRef,heading:ViewRef,target:ViewRef|undefined;
- cleanup(()=>{active=false;revision++;});
+ let active=true,revision=0,scroll:((index:number)=>void)|undefined,target:ViewRef|undefined;
+ cleanup(()=>{active=false;revision++;center.cancel();});
  const t=(key:string,args?:readonly(string|number)[])=>translate(props.locale,"workbench."+key,args);
  const button=(label:string,run:()=>void,disabled=false)=><View class="items-center justify-center" style={{minHeight:targetSize(),minWidth:targetSize(),paddingHorizontal:8,borderRadius:parseFloat(tokens()["button-radius"])}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} focusVisibleStyle={outline()} role="button" focusable={!disabled} disabled={disabled} accessibilityLabel={label} onPress={run}><Text style={{fontSize:14,color:disabled?tokens()["text-muted"]:tokens().accent}}>{label}</Text></View>;
+ const lanes=():Feed[]=>history()?["history"]:["pending","upcoming"];
  async function refresh(past:boolean){
-  if(past!==history())scroll?.scrollTo({y:0,animated:false});
+  const changed=past!==history();
   const order=++revision;fault.set(false);highlighted.set("");history.set(past);
-  try{await Promise.all((past?["history"]:["pending","upcoming"] as Feed[]).map(feed=>center.list(feed as Feed)));}catch{if(active&&revision===order)fault.set(true);}
-  if(active&&revision===order)epoch.set(epoch()+1);
+  try{await Promise.all(lanes().map(feed=>center.list(feed)));}
+  catch{if(active&&revision===order)fault.set(true);}
+  if(changed&&active&&revision===order)scroll?.(0);
  }
  async function locate(jobId:string,permitted?:()=>boolean){
   const order=++revision;
   const check=()=>{if(!active||order!==revision||permitted&&!permitted())throw Error("cancelled");};
-  fault.set(false);highlighted.set("");
+  fault.set(false);target=undefined;
   try{
-   for(const feed of ["pending","history","upcoming"] as const){
-    let page=await center.list(feed);
-    check();
-    while(page){
-     if(page.items.some(item=>item.jobId===jobId)){
-      target=undefined;history.set(feed==="history");highlighted.set(jobId);epoch.set(epoch()+1);
-      await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
-      check();
-      const row=target as ViewRef|undefined;
-      if(!row)throw Error("view_unavailable");
-      const [start,position]=await Promise.all([heading.measure(),row.measure()]);
-      check();
-      if(!start||!position)throw Error("view_unavailable");
-      scroll.scrollTo({y:Math.max(0,position.pagePosition.y-start.pagePosition.y-8),animated:false});
-      row.focus();return;
-     }
-     if(!page.nextCursor)break;
-     const count=page.items.length;
-     page=await center.list(feed,true);
-     check();
-     if(!page||page.items.length<=count)break;
-    }
+   const feed=await center.around(jobId,check);
+   check();history.set(feed==="history");highlighted.set(jobId);
+   if(feed!=="history"){
+    const other=feed==="pending"?"upcoming":"pending";
+    if(!center.current(other))await center.list(other);
    }
-   throw Error("not_found");
+   check();
+   await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+   check();
+   const index=cells().findIndex(cell=>cell.notice?.jobId===jobId);
+   if(index<0)throw Error("not_found");
+   scroll?.(index);
+   await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+   check();
+   const selected=target as ViewRef|undefined;
+   if(!selected)throw Error("view_unavailable");
+   selected.focus();
   }catch(error){if(active&&order===revision&&(!permitted||permitted()))fault.set(true);throw error;}
  }
  props.bind?.(locate);
- void refresh(false);
+ if(!props.highlight)void refresh(false);
+ let prior=noticeRevision();
+ effect(()=>{
+  const current=noticeRevision();
+  if(prior===current)return;
+  prior=current;
+  untracked(()=>{if(active)void refresh(history());});
+ });
  async function act(run:()=>Promise<unknown>){
   if(busy())return;busy.set(true);fault.set(false);
-  try{await run();}catch{if(active)fault.set(true);}finally{if(active){busy.set(false);epoch.set(epoch()+1);}}
+  try{await run();}catch{if(active)fault.set(true);}finally{if(active)busy.set(false);}
  }
  const reveal=(jobId?:string)=>{if(jobId)void locate(jobId).catch(()=>{});else void refresh(false);};
  function row(item:Notice,feed:Feed,first:boolean){
-  const label=delivery[item.deliveryState],source= item.provider==="tasks"?t("notificationSourceTasks"):item.provider==="calendar"?t("calendar"):t("notificationSourceExtension",[item.provider]);
+  const label=delivery[item.deliveryState],source=item.providerLabel?.[props.locale]??t("notificationSourceExtension",[item.provider]);
   const selected=item.jobId===highlighted();
   return <View class="flex-row items-center" style={{borderTopWidth:first?0:1,borderColor:tokens()["border-soft"],backgroundColor:selected?tokens()["accent-soft"]:undefined,paddingVertical:6,paddingHorizontal:4,gap:8}}>
    <View ref={node=>{if(selected)target=node;}} testID={selected?"notification-highlight":undefined} class="flex-1 justify-center" style={{minHeight:targetSize(),gap:3,padding:4,borderRadius:parseFloat(tokens()["button-radius"])}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} role="button" focusable focusVisibleStyle={outline()} accessibilityLabel={item.payload.title[props.locale]} onPress={()=>void act(()=>center.open({jobId:item.jobId},props.navigate,reveal))}>
@@ -124,25 +129,51 @@ export function NotificationCenter(props:{locale:Language;compact?:boolean;navig
    {!!item.conflictCount&&<Text style={{fontSize:13,color:tokens()["text-secondary"]}}>{t("notificationSameTime",[item.conflictCount])}</Text>}{!!label&&<Text style={{fontSize:13,color:tokens()["text-muted"]}}>{t(label)}</Text>}
   </View>{feed==="pending"&&item.status!=="dispatching"&&button(t("markRead"),()=>void act(()=>center.markRead(item)),busy())}</View>;
  }
- function feedView(feed:Feed){
-  epoch();const page=center.current(feed),now=new Date();let prior="";
-  return <View role="group" style={{gap:4,marginTop:16}} accessibilityLabel={t(feedNames[feed])}><Text role="header" style={{fontSize:15,fontWeight:600,color:tokens().text}}>{t(feedNames[feed])}</Text>
-   {page&&feed==="upcoming"&&<Text style={{fontSize:13,color:tokens()["text-muted"]}}>{t("notificationCoverage",[clockLabel(props.locale,page.coverageUntil)])}</Text>}
-   {!page&&!fault()&&<Text style={{fontSize:14,color:tokens()["text-muted"]}}>{t("loadingNotifications")}</Text>}{page&&!page.items.length&&!page.errors.length&&<Text style={{fontSize:14,color:tokens()["text-muted"]}}>{t(feed==="upcoming"?"notificationNoUpcoming":feed==="history"?"notificationNoHistory":"noUnreadNotifications")}</Text>}
-   {page?.items.map(item=>{
-    const date=new Date(item.fireAt);
-    const group=feed==="upcoming"?t(groupAt(now,item.fireAt)):date.toDateString()===now.toDateString()?t("notificationToday"):props.locale==="zh"?date.getFullYear()+"年"+monthDay(date):date.toLocaleDateString(props.locale);
-    const start=group!==prior;
+ function cells(){
+  const result:NoticeCell[]=[];
+  const now=new Date();
+  for(const feed of lanes()){
+   const page=center.current(feed);
+   result.push({key:feed,feed,kind:"heading"});
+   if(page?.hasPrevious)result.push({key:feed+"-back",feed,kind:"previous"});
+   let prior="";
+   for(const notice of page?.items??[]){
+    const date=new Date(notice.fireAt);
+    const group=feed==="upcoming"?t(groupAt(now,notice.fireAt)):date.toDateString()===now.toDateString()?t("notificationToday"):props.locale==="zh"?date.getFullYear()+"年"+monthDay(date):date.toLocaleDateString(props.locale);
+    result.push({key:notice.jobId+(notice.jobId===highlighted()?"-selected":""),feed,kind:"row",notice,group:group===prior?undefined:group});
     prior=group;
-    return <>{start&&<Text style={{fontSize:13,fontWeight:600,marginTop:8,color:tokens()["text-secondary"]}}>{group}</Text>}{row(item,feed,start)}</>;
-   })}
-   {!!page?.errors.length&&!fault()&&retry()}
-   {page?.nextCursor&&button(t("moreNotifications"),()=>void act(()=>center.list(feed,true)),busy())}
+   }
+   if(page?.hasNext)result.push({key:feed+"-next",feed,kind:"next"});
+  }
+  return result;
+ }
+ function renderCell(cell:NoticeCell){
+  const {feed,notice,kind}=cell;
+  const page=center.current(feed);
+  return <View style={{paddingHorizontal:16}}>
+   {kind==="heading"?<View role="group" style={{gap:4,marginTop:16}} accessibilityLabel={t(feedNames[feed])}>
+    <Text role="header" style={{fontSize:15,fontWeight:600,color:tokens().text}}>{t(feedNames[feed])}</Text>
+    {page&&feed==="upcoming"&&<Text style={{fontSize:13,color:tokens()["text-muted"]}}>{t("notificationCoverage",[clockLabel(props.locale,page.coverageUntil)])}</Text>}
+    {!page&&!fault()&&<Text style={{fontSize:14,color:tokens()["text-muted"]}}>{t("loadingNotifications")}</Text>}
+    {page&&!page.items.length&&!page.errors?.length&&<Text style={{fontSize:14,color:tokens()["text-muted"]}}>{t(feed==="upcoming"?"notificationNoUpcoming":feed==="history"?"notificationNoHistory":"noUnreadNotifications")}</Text>}
+    {!!page?.errors?.length&&!fault()&&retry()}
+   </View>:notice?<>{cell.group&&<Text style={{fontSize:13,fontWeight:600,marginTop:8,color:tokens()["text-secondary"]}}>{cell.group}</Text>}{row(notice,feed,!!cell.group)}</>
+   :button(t("moreNotifications"),()=>void act(()=>kind==="previous"?center.feeds[feed].previous():center.list(feed,true)),busy())}
   </View>;
+ }
+ function visible(key:string){
+  for(const feed of lanes()){
+   const lane=center.feeds[feed],items=lane.rows();
+   const index=items.findIndex(item=>item.jobId===key);
+   if(index<0)continue;
+   lane.mark(key);
+   if(lane.more()&&items.length>=8&&index>=items.length-5)void act(()=>center.list(feed,true));
+   else if(lane.back()&&index<=1)void act(()=>lane.previous());
+  }
  }
  const retry=()=><View class="flex-row items-center" style={{gap:8}}><Text class="flex-1" role="alert" style={{fontSize:14,color:tokens().danger}}>{t("notificationStateIsUnconfirmedRefreshToCheck")}</Text>{button(t("retry"),()=>void refresh(history()),busy())}</View>;
  const radius=()=>parseFloat(tokens()[props.compact?"mobile-sheet-radius":"popover-radius"]);
- return <View style={{width:Math.min(props.compact?560:400,windowSize().width-(props.compact?0:16)),maxHeight:windowSize().height*.8,paddingBottom:props.compact?Math.max(8,safe().bottom):8,borderWidth:1,borderColor:tokens()["popover-border"],borderRadius:props.compact?0:radius(),borderTopLeftRadius:radius(),borderTopRightRadius:radius(),backgroundColor:tokens()["popover-bg"]}}>
+ return <View style={{width:Math.min(props.compact?560:400,windowSize().width-(props.compact?0:16)),height:Math.min(windowSize().height*.8,Math.max(240,cells().length*84+80)),paddingBottom:props.compact?Math.max(8,safe().bottom):8,borderWidth:1,borderColor:tokens()["popover-border"],borderRadius:props.compact?0:radius(),borderTopLeftRadius:radius(),borderTopRightRadius:radius(),backgroundColor:tokens()["popover-bg"]}}>
   <View class="flex-row items-center" style={{paddingLeft:16,paddingRight:8,paddingVertical:4,gap:8,borderBottomWidth:1,borderColor:tokens()["border-soft"]}}>
    <Text class="flex-1" role="header" style={{fontSize:17,fontWeight:600,color:tokens().text}}>{t("notifications")}</Text>
    {button(t(history()?"notificationCurrent":"notificationHistory"),()=>void refresh(!history()))}
@@ -150,9 +181,10 @@ export function NotificationCenter(props:{locale:Language;compact?:boolean;navig
     <Image src={semanticIcons()["reeflat-close"]} style={{width:18,height:18,tintColor:tokens().text}}/>
    </View>
   </View>
-  <Scroll ref={node=>scroll=node} style={{flexShrink:1}}><View ref={node=>heading=node} style={{paddingHorizontal:16,paddingBottom:12}}>
-   {fault()&&retry()}
-   {history()?feedView("history"):<>{feedView("pending")}{feedView("upcoming")}</>}
-  </View></Scroll>
+  {fault()&&<View style={{paddingHorizontal:16}}>{retry()}</View>}
+  <StreamList testID="notification-stream" rows={cells()} identify={cell=>cell.key} render={renderCell}
+   estimatedItemSize={84} onVisible={visible} bind={move=>scroll=move}
+   onEnd={()=>{const feed=lanes().at(-1)!;if(center.feeds[feed].rows().length>=8)void act(()=>center.list(feed,true));}}
+   onStart={()=>{const lane=center.feeds[lanes()[0]!];if(lane.back())void act(()=>lane.previous());}}/>
  </View>;
 }

@@ -40,26 +40,16 @@ final class ReeflatAlarmScheduler {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Pattern HASH = Pattern.compile("[a-f0-9]{64}");
     private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9_-]{32}");
-    private static Object resuming;
-    private static Object foreground;
-    private static boolean ready;
+    private static final ReminderWindow activity = new ReminderWindow();
 
-    static synchronized void resume(Object owner) { resuming = owner; }
+    static synchronized void resume(Object owner) { activity.resume(owner); }
 
-    static synchronized void pause(Object owner) {
-        if (resuming == owner) resuming = null;
-        if (foreground == owner) {
-            foreground = null;
-            ready = false;
-        }
-    }
+    static synchronized void pause(Object owner) { activity.pause(owner); }
 
-    static synchronized boolean foreground(Object owner) { return ready && foreground == owner; }
+    static synchronized boolean foreground(Object owner) { return activity.owns(owner); }
 
     static synchronized void finishHandoff(Object owner, boolean restored) {
-        if (foreground != owner) return;
-        ready = restored;
-        if (!restored) foreground = null;
+        activity.ready(owner, restored);
     }
 
     static boolean canScheduleExact(Context context) {
@@ -187,7 +177,7 @@ final class ReeflatAlarmScheduler {
             Set<String> settled = settledJobs(plan, receipts(context, plan));
             for (JSONObject slot : slots(plan).values()) {
                 long at = slot.getLong("fireAt");
-                if (at > now && at <= plan.getLong("freshUntil") && !intersects(slot.getJSONArray("jobs"), settled)) schedule(context, slot);
+                if (ReminderWindow.canRearm(now, at, plan.getLong("freshUntil")) && !intersects(slot.getJSONArray("jobs"), settled)) schedule(context, slot);
             }
         } catch (IOException | JSONException | RuntimeException error) {
             report(error);
@@ -195,7 +185,7 @@ final class ReeflatAlarmScheduler {
     }
 
     static synchronized void fire(Context context, Intent intent) {
-        if (foreground != null || !ACTION.equals(intent.getAction()) || intent.getData() == null) return;
+        if (activity.active() || !ACTION.equals(intent.getAction()) || intent.getData() == null) return;
         try {
             JSONObject plan = read(context, PLAN);
             long now = System.currentTimeMillis();
@@ -269,10 +259,7 @@ final class ReeflatAlarmScheduler {
             if (record.optBoolean("opened") || now - record.getLong("deliveredAt") >= TOKEN_AGE) delivery.remove("token");
             result.put(delivery);
         }
-        if (owner != null && resuming == owner && foreground != owner) {
-            foreground = owner;
-            ready = false;
-        }
+
         return new JSONObject().put("records", result).toString();
     }
 

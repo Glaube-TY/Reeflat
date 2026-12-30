@@ -145,6 +145,7 @@ impl Stores {
             size,
             hash,
             extension,
+            _stage: None,
         })
     }
 }
@@ -153,6 +154,7 @@ pub struct AttachmentReader {
     pub size: u64,
     hash: String,
     extension: String,
+    _stage: Option<Staging>,
 }
 impl Read for AttachmentReader {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -404,6 +406,29 @@ impl AttachmentWriter {
             self.append(&buffer[..n])?
         }
         self.finish()
+    }
+    pub(super) fn markdown_ticket(self) -> Result<Value> {
+        use std::io::Seek;
+        let (source, stage): (Box<dyn Source>, _) = if let Some((mut file, stage)) = self.output {
+            file.rewind()?;
+            (Box::new(file), Some(stage))
+        } else {
+            (Box::new(Cursor::new(self.prefix)), None)
+        };
+        let reader = AttachmentReader {
+            source,
+            size: self.size,
+            hash: hex_digest(self.hash),
+            extension: "md".into(),
+            _stage: stage,
+        };
+        let stores = self.root.inner.lock().unwrap();
+        stores.check()?;
+        require(stores.g.generation == self.generation, CHANGED)?;
+        let ticket = stores
+            .attachments
+            .put(&self.generation, Grant::Download(reader))?;
+        Ok(json!({"ticket":ticket,"size":self.size.to_string()}))
     }
     pub fn finish(self) -> Result<Value> {
         require(

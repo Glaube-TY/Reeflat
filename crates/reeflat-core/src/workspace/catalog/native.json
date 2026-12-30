@@ -92,6 +92,10 @@
           "minimum": 1,
           "maximum": 20
         },
+        "around": {
+          "type": "string",
+          "maxLength": 64
+        },
         "cursor": {
           "type": "string",
           "maxLength": 320

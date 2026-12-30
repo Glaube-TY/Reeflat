@@ -57,13 +57,7 @@ fn memory_device_cas_and_private_boundaries() -> Result<()> {
         "models.save",
         json!({"baseUrl":"http://127.0.0.1:1/v1","name":"Fixture","proxyMode":"direct","modelId":"gpt-6-sol","apiKey":secret}),
     )?;
-    for invalid in [
-        secret + "!",
-        String::new(),
-        " ".into(),
-        "a\0b".into(),
-        "a".repeat(1025),
-    ] {
+    for invalid in [secret + "!", String::new(), " ".into(), "a\0b".into()] {
         assert_eq!(
             call(
                 &h,
@@ -147,7 +141,7 @@ fn memory_device_cas_and_private_boundaries() -> Result<()> {
 }
 
 #[test]
-fn memory_enumeration_bound_and_identity() -> Result<()> {
+fn paged_memory_enumeration_and_identity() -> Result<()> {
     let (_dir, h) = fixture("windows")?;
     let files = h.platform_files()?;
     let mut keys = Vec::new();
@@ -165,7 +159,8 @@ fn memory_enumeration_bound_and_identity() -> Result<()> {
             assert_eq!(files.memory_ids()?, keys)
         }
     }
-    assert_eq!(files.memory_ids(), Err(LARGE));
+    keys.sort();
+    assert_eq!(files.memory_ids()?, keys);
     let (_second, other) = fixture("windows")?;
     let invalid = other.platform_files()?;
     let file = id()?;
@@ -184,13 +179,13 @@ fn conversations_directory_and_results() -> Result<()> {
         .into_iter()
         .filter(|d| d.operation_id.starts_with("platform.agent."))
         .collect::<Vec<_>>();
-    assert_eq!(directory.len(), 38);
+    assert_eq!(directory.len(), 40);
     assert_eq!(
         directory
             .iter()
             .filter(|d| d.domain_operation_key == "read")
             .count(),
-        14
+        16
     );
     println!("Agent descriptors {}", json!(directory));
     for transport in ["http", "mcp", "view"] {
@@ -495,13 +490,13 @@ fn draft_chunks_names_images_and_limits() -> Result<()> {
     let prefix = "a".repeat(7999);
     assert_eq!(
         drafts::attachment_text(format!("{prefix}海").as_bytes())?,
-        prefix
+        format!("{prefix}海")
     );
     assert_eq!(
         drafts::attachment_text(format!("{prefix}ab\0").as_bytes()),
         Err(INVALID)
     );
-    assert_eq!(drafts::attachment_text(&[b'a'; 8001])?.len(), 8000);
+    assert_eq!(drafts::attachment_text(&[b'a'; 8001])?.len(), 8001);
     let (_dir, h) = fixture("windows")?;
     let attach = |file: &Value, revision: i64, offset: usize, bytes: &[u8]| {
         call(
@@ -531,11 +526,7 @@ fn draft_chunks_names_images_and_limits() -> Result<()> {
     for bytes in [0, 1, 127, 255] {
         assert_eq!(attach(&file, 0, 0, &[bytes]), Err(INVALID))
     }
-    for (mime, size) in [
-        ("text/plain", 32769),
-        ("image/gif", 131073),
-        ("application/json", 1),
-    ] {
+    for (mime, size) in [("text/plain", 0), ("application/json", 1)] {
         file["mime"] = json!(mime);
         file["size"] = json!(size);
         assert_eq!(attach(&file, 0, 0, b"x"), Err(INVALID));
@@ -555,14 +546,14 @@ fn draft_chunks_names_images_and_limits() -> Result<()> {
     let mut image = png(4096)?;
     image.resize(131072, 0);
     file["size"] = json!(image.len());
-    assert_eq!(attach(&file, 0, 0, &image[..8193]), Err(INVALID));
+    assert_eq!(attach(&file, 0, 0, &image[..49153]), Err(INVALID));
     for (i, chunk) in image.chunks(8192).enumerate() {
         let progress = attach(&file, 0, i * 8192, chunk)?;
         assert_eq!(progress["nextOffset"], (i + 1) * 8192);
         assert!(progress["draft"].get("attachmentContents").is_none())
     }
     let mut text = json!({"id":id()?,"name":"a.md","mime":"text/markdown","size":32768});
-    assert_eq!(attach(&text, 1, 0, b"a"), Err(INVALID));
+    assert_eq!(attach(&text, 1, 0, b"a"), Ok(json!({"nextOffset":1})));
     let save = |revision, body: &str, refs: Value| {
         call(
             &h,
@@ -570,7 +561,7 @@ fn draft_chunks_names_images_and_limits() -> Result<()> {
             json!({"sessionId":"","text":body,"references":refs,"revision":revision}),
         )
     };
-    assert_eq!(save(1, &"x".repeat(10001), json!([])), Err(INVALID));
+    assert_eq!(save(1, "a\0b", json!([])), Err(INVALID));
     let reference = json!({"pluginKey":"journal","entityId":id()?,"title":"Day"});
     for refs in [
         json!([{"pluginKey":"../journal","entityId":id()?,"title":""}]),
@@ -580,7 +571,7 @@ fn draft_chunks_names_images_and_limits() -> Result<()> {
     ] {
         assert_eq!(save(1, "", refs), Err(INVALID));
     }
-    let body = "x".repeat(10000);
+    let body = "x".repeat(12000);
     let refs = json!([reference]);
     let saved = save(1, &body, refs.clone())?;
     assert_eq!(saved["revision"], 2);
@@ -594,7 +585,7 @@ fn draft_chunks_names_images_and_limits() -> Result<()> {
         }
     }
     text["id"] = json!(id()?);
-    assert_eq!(attach(&text, 5, 0, b"d"), Err(INVALID));
+    assert_eq!(attach(&text, 5, 0, b"d"), Ok(json!({"nextOffset":1})));
     Ok(())
 }
 
@@ -618,7 +609,7 @@ fn session_paging_branch_and_deletion_fences() -> Result<()> {
             };
             s.save(&format!("message:{key}:{index:016}"),&message)?;
         }
-        s.save(&format!("context-marker:{key}:1"),&json!({"id":id()?,"summary":"Summary"}))?;
+        s.save(&format!("context-marker:{key}:1"),&json!({"id":id()?,"before":20,"summary":"Summary"}))?;
         s.save(&format!("run:{run}"),&json!({"sessionId":key}))?;
         s.save(&format!("checkpoint:{run}:1"),&json!({}))?;
         s.save(&format!("reply-version:{key}:{version}:1"),&json!({"id":version,"role":"assistant","text":"Earlier"}))

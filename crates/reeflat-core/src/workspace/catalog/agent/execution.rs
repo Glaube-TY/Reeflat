@@ -56,26 +56,77 @@ fn event(v: &mut Value, kind: &str) {
         events.drain(..events.len() - 64);
     }
 }
+pub(super) fn stop_reason(state: &str, error: &str) -> &'static str {
+    match (state, error) {
+        ("completed", _) => "stop",
+        ("cancelled", _) => "cancelled",
+        ("awaiting-confirmation", _) => "",
+        (_, "model_rate_limited" | "model_output_incomplete") => "limit",
+        (
+            _,
+            "model_stream_interrupted"
+            | "model_stream_idle"
+            | "model_request_timeout"
+            | "model_first_response_timeout"
+            | "model_connection_failed",
+        ) => "disconnect",
+        (_, reason) if reason.starts_with("model_") => "provider",
+        _ => "denied",
+    }
+}
 impl Run {
     fn snapshot(&self) -> Value {
         self.view.lock().unwrap()["snapshot"].clone()
     }
-    fn emit(&self, text: &str) {
+    fn emit(&self, h: &Host, text: &str) -> Result<()> {
         if text.is_empty() || self.ctx.cancelled() {
-            return;
+            return Ok(());
         }
-        let mut v = self.view.lock().unwrap();
-        let mut content = string(&v["snapshot"], "text").to_string();
-        let before = content.len();
-        content.extend(
-            text.chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')),
-        );
-        content.truncate(content.floor_char_boundary(131072.min(content.len())));
-        if content.len() != before {
-            v["snapshot"]["text"] = json!(content);
-            event(&mut v, "delta")
+        let mut clean = text
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+            .collect::<String>();
+        if clean.is_empty() {
+            return Ok(());
         }
+        let mut view = self.view.lock().unwrap();
+        let current = view["snapshot"]["text"].as_str().ok_or(BAD)?;
+        if current.len() + clean.len() <= stream::PART {
+            if let Value::String(content) = &mut view["snapshot"]["text"] {
+                content.push_str(&clean)
+            }
+            event(&mut view, "delta");
+            return Ok(());
+        }
+        clean.insert_str(0, current);
+        let mut snapshot = view["snapshot"].clone();
+        drop(view);
+        if string(&snapshot, "textKey").is_empty() {
+            snapshot["textKey"] = json!(id()?)
+        }
+        h.providers
+            .access(h, &self.ctx, |store| {
+                let tx = store.db.unchecked_transaction()?;
+                let key = string(&snapshot, "textKey");
+                let mut parts = number(&snapshot, "textParts");
+                let mut remaining = clean.as_str();
+                while remaining.len() > stream::PART {
+                    let prefix = clip(remaining, stream::PART);
+                    store.save(&format!("agent-part:{key}:{parts:016}"), &prefix)?;
+                    parts += 1;
+                    remaining = &remaining[prefix.len()..];
+                }
+                snapshot["textParts"] = json!(parts);
+                snapshot["text"] = json!(remaining);
+                store.save(&format!("run:{}", self.key), &snapshot)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .map_err(|_| Error("agent_storage_failed"))?;
+        let mut view = self.view.lock().unwrap();
+        view["snapshot"] = snapshot;
+        event(&mut view, "delta");
+        Ok(())
     }
     fn start_step(&self, name: &str, input: &Value) -> Result<()> {
         let mut v = self.view.lock().unwrap();
@@ -263,6 +314,9 @@ impl Store<'_> {
         let mut m = Message {
             role: "assistant".into(),
             text: string(snap, "text").into(),
+            text_key: string(snap, "textKey").into(),
+            text_parts: number(snap, "textParts") as usize,
+            stop_reason: string(snap, "stopReason").into(),
             run_id: session.run_id.clone(),
             model_label: string(snap, "modelLabel").into(),
             duration_ms: snap["durationMs"].as_i64(),
@@ -394,13 +448,26 @@ impl Providers {
                 if !resume.is_empty() {
                     return self.resume(h, ctx, &req, None);
                 }
-                req["input"] = json!(string(&req, "input").trim());
-                let text = string(&req, "input");
+                if req["useDraft"] == true {
+                    let key = string(&req, "draftSessionId");
+                    require(
+                        (key.is_empty() || key == string(&req, "sessionId"))
+                            && string(&req, "input").is_empty()
+                            && req["regenerate"].is_null(),
+                        INVALID,
+                    )?;
+                    let draft = self.access(h, ctx, |s| s.read_draft(key))?;
+                    require(req["draftRevision"] == draft.revision, CONFLICT)?;
+                    req["input"] = json!(draft.text);
+                    req["context"] = json!(draft.references);
+                    req["attachments"] = json!(draft.attachments);
+                }
+                let text = string(&req, "input").trim();
                 let regen = req["regenerate"].is_object();
                 let refs: Vec<Reference> = parse(json!(array(&req, "context")))?;
                 let files: Vec<Attachment> = parse(json!(array(&req, "attachments")))?;
                 require(
-                    text.len() <= 10000
+                    !text.contains('\0')
                         && tools::valid_refs(&refs)
                         && drafts::valid(&files)
                         && matches!(string(&req, "profile"), "" | "assistant" | "light")
@@ -541,7 +608,7 @@ impl Providers {
                         let draft = s.read_draft(key)?;
                         require(
                             draft.revision == revision
-                                && draft.text.trim() == string(&req, "input")
+                                && draft.text == string(&req, "input")
                                 && draft.references == refs
                                 && draft.attachments == files,
                             CONFLICT,
@@ -554,14 +621,15 @@ impl Providers {
                                 ..Default::default()
                             },
                         )?;
-                        s.remove(&format!("draft-upload:{key}"))?;
+                        s.remove_prefix(&format!("draft-body:{key}:"))?;
+                        s.clear_upload(key)?;
                         contents = draft.attachment_contents
                     }
                     let mut snap = snap;
                     if regen {
                         snap["regenerateMessageId"] = req["regenerate"]["messageId"].clone()
                     } else {
-                        let m = Message {
+                        let mut m = Message {
                             id: id()?,
                             role: "user".into(),
                             run_id: rid.clone(),
@@ -579,8 +647,10 @@ impl Providers {
                                 row.title = clip(&file.name, 84).into()
                             }
                         }
+                        m.split_text(s)?;
                         s.append_message(&mut row, &m)?;
-                        req["userPosition"] = json!(row.message_count - 1)
+                        req["userPosition"] = json!(row.message_count - 1);
+                        req["input"] = json!("");
                     }
                     row.selection = Some(selection);
                     row.run_id = rid.clone();
@@ -678,8 +748,8 @@ impl Providers {
             if rank(&session.approval_mode)? < rank(string(&state, "mode"))? {
                 state["mode"] = json!(session.approval_mode)
             }
-            let plans = s.plans(sid)?;
-            require(!plans.iter().any(approval::unresolved), PENDING)?;
+            require(s.plans(sid)?.is_empty(), PENDING)?;
+            let plans = s.run_plans(sid, rid)?;
             if let Some(p) = decision {
                 require(
                     snap["confirmationId"] == p["id"] && snap["state"] == "awaiting-confirmation",
@@ -715,10 +785,25 @@ impl Providers {
                     }
                 }
             }
-            snap.as_object_mut()
-                .ok_or(BAD)?
-                .retain(|k, _| !matches!(k.as_str(), "error" | "confirmationId" | "resumable"));
+            snap.as_object_mut().ok_or(BAD)?.retain(|k, _| {
+                !matches!(
+                    k.as_str(),
+                    "error"
+                        | "confirmationId"
+                        | "resumable"
+                        | "stopReason"
+                        | "textParts"
+                        | "textKey"
+                )
+            });
             snap["text"] = json!(string(&state, "completedText"));
+            if state["completedParts"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+            {
+                snap["textKey"] = state["completedKey"].clone();
+                snap["textParts"] = state["completedParts"].clone();
+            }
             snap["state"] = json!("running");
             snap["sequence"] = json!(number(&snap, "sequence") + 1);
             s.checkpoint(rid, &state)?;
@@ -787,12 +872,13 @@ impl Run {
                 "execution_failed"
             });
             "failed"
-        } else if string(snap, "text").trim().is_empty() {
+        } else if string(snap, "text").trim().is_empty() && number(snap, "textParts") == 0 {
             snap["error"] = json!("execution_failed");
             "failed"
         } else {
             "completed"
         });
+        snap["stopReason"] = json!(stop_reason(string(snap, "state"), string(snap, "error")));
         snap["durationMs"] = json!((now_ms() - number(snap, "startedAtMs")).max(0));
         snap.as_object_mut().unwrap().remove("tool");
         if let Some(steps) = snap.get_mut("steps").and_then(Value::as_array_mut) {
@@ -816,7 +902,8 @@ impl Run {
         });
         if saved.is_err() {
             snapshot["state"] = json!("interrupted");
-            snapshot["error"] = json!("agent_storage_failed")
+            snapshot["error"] = json!("agent_storage_failed");
+            snapshot["stopReason"] = json!("denied")
         }
         let mut live = h.providers.live.lock().unwrap();
         *self.view.lock().unwrap() = view;
@@ -835,6 +922,40 @@ impl Run {
             tx.commit().map_err(|_| UNKNOWN)
         })
     }
+    fn tool_preamble(
+        &self,
+        h: &Host,
+        prior: &Value,
+        completed: &Value,
+        codec: &codec::Codec,
+        mut remaining: usize,
+    ) -> Result<String> {
+        let mut content = String::new();
+        let first = number(prior, "completedParts");
+        let last = number(completed, "textParts");
+        let key = string(completed, "textKey");
+        for index in first..=last {
+            let piece: String = if index == last {
+                string(completed, "text").to_owned()
+            } else {
+                h.providers.access(h, &self.ctx, |store| {
+                    store
+                        .read(&format!("agent-part:{key}:{index:016}"))?
+                        .ok_or(BAD)
+                })?
+            };
+            let delta = if index == first {
+                piece
+                    .strip_prefix(string(prior, "completedText"))
+                    .ok_or(BAD)?
+            } else {
+                &piece
+            };
+            remaining = remaining.checked_sub(codec.count(delta)).ok_or(WINDOW)?;
+            content.push_str(delta);
+        }
+        Ok(content)
+    }
     fn execute(&self, h: &Arc<Host>, mut state: Value) -> Result<()> {
         let req = state["request"].clone();
         let mut plan = Plan::prepare(h, &self.ctx, &req, true)?;
@@ -847,6 +968,7 @@ impl Run {
                 }
             }
             state["messages"] = json!(plan.messages);
+            state["sendRanges"] = plan.usage["sendRanges"].clone();
         }
         let codec = codec::codec(&plan.selection.model_id);
 
@@ -862,10 +984,13 @@ impl Run {
             let mut pending = String::new();
             {
                 let mut view = self.view.lock().unwrap();
+                view["snapshot"]["sendRanges"] = state["sendRanges"].clone();
                 let progress = &mut view["snapshot"]["modelProgress"];
                 let count = number(progress, "requests") + 1;
                 *progress = json!({"requests":count,"requestedAtMs":now_ms()});
             }
+            let mut written = Ok(());
+            let mut streamed = false;
             let reply = transport::exchange_model(
                 h,
                 &self.ctx,
@@ -877,6 +1002,7 @@ impl Run {
                         json!(now_ms());
                     actual = actual.max(count);
                     if !delta.is_empty() {
+                        streamed = true;
                         pending.push_str(delta);
                         pending = redact(&pending, &plan.secret);
                         let len = (1..=pending.len().min(plan.secret.len().saturating_sub(1)))
@@ -887,22 +1013,31 @@ impl Run {
                             })
                             .unwrap_or(0);
                         let end = pending.len() - len;
-                        self.emit(&pending[..end]);
+                        if written.is_ok() {
+                            written = self.emit(h, &pending[..end]);
+                        }
                         pending.drain(..end);
                     }
                 },
-            )?;
-            self.emit(&pending);
+            );
+            written?;
+            self.emit(h, &pending)?;
+            let reply = reply?;
+            if !streamed {
+                self.emit(h, &redact(string(&reply, "content"), &plan.secret))?
+            }
             if actual > 0 {
                 plan.calibrate(h, &self.ctx, actual, local)?
             }
             let Some(calls) = reply["calls"].as_object().filter(|v| !v.is_empty()) else {
-                if string(&self.snapshot(), "text").is_empty() {
-                    self.emit(&redact(string(&reply, "content"), &plan.secret))
-                }
                 return Ok(());
             };
-            state["completedText"] = self.snapshot()["text"].clone();
+            let completed = self.snapshot();
+            let preamble =
+                self.tool_preamble(h, &state, &completed, codec, plan.window() - local)?;
+            state["completedText"] = completed["text"].clone();
+            state["completedKey"] = completed["textKey"].clone();
+            state["completedParts"] = completed["textParts"].clone();
             let mut actions = vec![];
             let mut call_ids = BTreeSet::new();
             let mut responses = vec![];
@@ -969,7 +1104,7 @@ impl Run {
                 responses.push(json!({"role":"tool","tool_call_id":call_id,"content":redact(&result.to_string(),&plan.secret)}));
             }
             let messages = state["messages"].as_array_mut().ok_or(BAD)?;
-            messages.push(json!({"role":"assistant","content":redact(string(&reply,"content"),&plan.secret),"tool_calls":chat_calls}));
+            messages.push(json!({"role":"assistant","content":preamble,"tool_calls":chat_calls}));
             messages.extend(responses);
             self.persist(h, &state)?;
             if !actions.is_empty() {

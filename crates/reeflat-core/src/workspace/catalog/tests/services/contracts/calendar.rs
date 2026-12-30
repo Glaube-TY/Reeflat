@@ -535,6 +535,19 @@ fn calendar_notifications() -> Result<()> {
             );
             created.insert(event, receipt);
         }
+        let from = wire::parse_utc_time(&instant(32)).map_err(|_| BAD)? / 1000;
+        let window = send(
+            "event-notifications",
+            json!({"fromMs":from,"untilMs":from+120000}),
+        )?;
+        assert_eq!(array(&window, "items").len(), 2);
+        assert_eq!(window["items"][0]["fireAt"], instant(32));
+        assert_eq!(window["items"][1]["fireAt"], instant(33));
+        assert!(window["nextCursor"].is_null());
+        println!(
+            "NOTIFICATION_SOURCE {}",
+            json!({"source":"calendar","candidates":6,"window":array(&window,"items").len()})
+        );
         let first = send("event-notifications", json!({}))?;
         assert_eq!(array(&first, "items").len(), 5);
         let next = send("event-notifications", json!({"cursor":first["nextCursor"]}))?;

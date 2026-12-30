@@ -204,7 +204,6 @@ impl Providers {
             INVALID,
         )?;
         let mut saved = if edit.id.is_empty() {
-            require(store.list()?.len() < 16, INVALID)?;
             let mut new = Saved::default();
             new.model.id = id()?;
             new
@@ -274,7 +273,7 @@ impl Providers {
                 .map(|i| options.remove(i))
                 .unwrap_or_default();
             if choice.selected {
-                require(options.len() < 512 && !contains(&choice.name), INVALID)?;
+                require(!contains(&choice.name), INVALID)?;
                 options.push(Model {
                     id: choice.id,
                     name: title(&choice.name),
@@ -594,9 +593,6 @@ impl Provider {
             };
             option.project(&windows, reasoning);
             options.push(option);
-            if options.len() == 512 {
-                break;
-            }
         }
         options.sort_by(|a, b| a.id.cmp(&b.id));
         Ok((options, windows))

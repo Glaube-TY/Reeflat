@@ -141,7 +141,7 @@ public final class MainActivity extends Activity {
         view.handle("notification.permission", (request, reply) -> {
             try {
                 boolean granted = android.os.Build.VERSION.SDK_INT < 33 || checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED;
-                reply.resolve(new JSONObject(notifications.alarmStatus()).put("granted",granted && getSystemService(android.app.NotificationManager.class).areNotificationsEnabled()).toString());
+                reply.resolve(new JSONObject(notifications.alarmStatus()).put("granted",granted && "granted".equals(notifications.permission())).toString());
             } catch (Exception failure) { reply.reject("capability_unavailable"); }
         });
         for (String channel : new String[]{"notification.settings","alarm.settings","application.link","account.wechat.open"}) {
@@ -379,7 +379,10 @@ public final class MainActivity extends Activity {
             runOnUiThread(()->{
                 if (isDestroyed()) return;
                 notifications.pause(false);
-                if (foreground) ReeflatAlarmScheduler.resume(notifications);
+                if (foreground) {
+                    ReeflatAlarmScheduler.resume(notifications);
+                    ReeflatAlarmScheduler.finishHandoff(notifications, true);
+                }
                 view.loadAssetBundle("nsh");
             });
             return true;
@@ -738,6 +741,7 @@ public final class MainActivity extends Activity {
         var current = lease;
         navigation.retire().thenRun(current::retire);
         view.destroy();
+        ReeflatAlarmScheduler.pause(notifications);
         super.onDestroy();
     }
 }
