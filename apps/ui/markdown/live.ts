@@ -2,12 +2,31 @@ import type {TextStyle} from "nsh";
 import type {EditorBlock,EditorDecoration,EditorRange} from "nsh/base";
 import type {BlockDirectory,BlockSpan} from "./structure";
 import type {DocumentText} from "./session";
+import {replaceSource} from "./source";
+import {imageSpans} from "./image-format";
 import {isRelativeLink,isWebLink,wikiSpans} from "./references";
 
 type Hit={from:number;to:number;task?:number;link?:string;wiki?:boolean};
 type Palette={accent:string;muted:string;stone:string;fontSize:number;lineHeight:number};
 
-export function livePreview(document:DocumentText,catalog:BlockDirectory,visible:EditorRange,active:[number,number],palette:Palette,definitions?:ReadonlyMap<string,string>){
+export function toggleTask(source:string,at:number){
+  if(!/^\[[ xX]\]$/.test(source.slice(at-1,at+2)))return;
+  const body=/[ \t]/.test(source.charAt(at+2))?at+3:at+2;
+  return replaceSource(source,at,at+1,source[at]===" "?"x":" ",body);
+}
+
+function linkDestination(value:string){
+  const match=/^\s*(?:<([^<>]+)>|([^\s<>]+))(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\([^()]*\)))?\s*$/.exec(value);
+  return (match?.[1]??match?.[2])?.replace(/\\([()])/g,"$1");
+}
+
+function thumbnailHeight(source:string){
+  const image=imageSpans(source)[0];
+  if(!image?.height)return 150;
+  return Math.min(150,image.width?Math.ceil(240*image.height/image.width):image.height);
+}
+
+export function livePreview(document:DocumentText,catalog:BlockDirectory,visible:EditorRange,active:[number,number,number?],palette:Palette,definitions?:ReadonlyMap<string,string>){
   const decorations:EditorDecoration[]=[],blocks:EditorBlock[]=[],hits:Hit[]=[];
   const previews=new Map<string,BlockSpan>();
   const {value,lines}=document;
@@ -40,8 +59,9 @@ export function livePreview(document:DocumentText,catalog:BlockDirectory,visible
     if(!left&&row&&document.position(row.from).line===line&&row.source.length<=16384){
       if(table||/^\s*(?:!\[|<img\s)/i.test(part)){
         const id=String(row.id);
-        const height=table?Math.min(440,row.source.split("\n").length*(palette.lineHeight+8)):200;
-        blocks.push({id,line,height,placement:"below"});
+        const rows=table?row.source.split("\n").length-1:0;
+        const height=table?Math.min(440,20+rows*(palette.lineHeight+7)):thumbnailHeight(part)+28;
+        blocks.push({id,line:line+Math.floor(rows/2),height,placement:table?"below":"above"});
         previews.set(id,row);
         if(!editing)hide(0,part.length);
         continue;
@@ -55,17 +75,19 @@ export function livePreview(document:DocumentText,catalog:BlockDirectory,visible
     const task=!left&&/^\s*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?=\s|$)/.exec(part);
     if(task){
       const to=task[0].length;
-      hide(0,to,task[1]===" "?"☐":"☑");
+      if(editing&&(line!==active[0]||(active[2]??0)<to))hide(0,to);
+      else mark(0,to,{label:task[1]===" "?"☐":"☑",labelStyle:{color:palette.accent}});
       hits.push({from:offset,to:offset+to,task:document.original(offset+to-2)});
     }
-    const inline=/\x60[^\x60]+\x60|\[\[[^\]]{1,4096}\]\]|(?<!!)\[[^\]]{1,1024}\](?:\([^)]+\)|\[[^\]]*\])|(\*\*|~~|\*|_)(?=\S)(.+?)\1/g;
+    const inline=/\x60[^\x60]+\x60|\[\[[^\]]{1,4096}\]\]|(?<!!)\[[^\]]{1,1024}\](?:\((?:[^()"\\]|\\.|"(?:[^"\\]|\\.)*"|\([^()]*\))*\)|\[[^\]]*\])|(\*\*|~~|\*|_)(?=\S)(.+?)\1/g;
     for(const match of part.matchAll(inline)){
       const token=match[0],from=match.index,to=from+token.length;
       if(from&&part[from-1]==="\\")continue;
       if(token.startsWith("[")){
         const wiki=wikiSpans(token)[0],close=token.indexOf("]");
         const reference=token.slice(close+2,-1);
-        const url=wiki?.target??(token[close+1]==="("?reference:catalog.references("["+(reference||token.slice(1,close))+"]",definitions).match(/:\s*<?([^>\s]+)/)?.[1]);
+        const target=token[close+1]==="("?reference:catalog.references("["+(reference||token.slice(1,close))+"]",definitions).replace(/^ {0,3}\[[^\]\n]+\]:/,"");
+        const url=wiki?.target??linkDestination(target);
         if(!url||!wiki&&!isWebLink(url)&&!isRelativeLink(url)&&!url.startsWith("#"))continue;
         if(wiki&&!editing)hide(from,to,wiki.label);
         else{

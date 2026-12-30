@@ -1,7 +1,7 @@
 import { fontScale, keymap, List, computed, untracked, Image, View, Text, Scroll, signal, effect, cleanup, type ViewRef, type ListRef } from "nsh";
 import {Editor as Surface,type EditorRef,type TextViewImage} from "nsh/base";
 import {documentText} from "./session";
-import {livePreview} from "./live";
+import {livePreview,toggleTask} from "./live";
 import {Input,Switch} from "../FormControls";
 import type { JSX } from "nsh/jsx-runtime";
 import {appearanceTokens as tokens,semanticIcons} from "../native-appearance";
@@ -389,13 +389,24 @@ function EditorDocument(props:SharedEditorProps){
       const range=await focusEditor?.visibleRange();
       if(!range||!alive||ticket!==plan)return;
       const {anchor,head}=selection(),view=document();
-      const first=hasFocus()?view.position(Math.min(anchor,head)).line:-1;
+      const start=view.position(Math.min(anchor,head));
+      const first=hasFocus()?start.line:-1;
       const last=hasFocus()?view.position(Math.max(anchor,head)).line:-1;
-      const key=[revision,first,last,range.start.line,range.end.line,Math.floor(range.start.column/512)].join("/");
-      if(lastView===key)return;
-      lastView=key;
+      const offset=view.lines[start.line]+start.column;
+      const key=(preview:ReturnType<typeof livePreview>)=>{
+        const inMarker=first>=0&&preview.hits.some(item=>item.task!==undefined&&item.from<=offset&&offset<item.to);
+        return [revision,first,last,inMarker,range.start.line,range.end.line,Math.floor(range.start.column/512)].join("/");
+      };
+      const current=layout();
+      if(current&&lastView===key(current))return;
       const palette={...typography(),accent:tokens().accent,muted:tokens()["text-muted"],stone:tokens()["border-soft"]};
-      layout.set(livePreview(view,directory(),range,[first,last],palette,props.stream?.definitions));
+      const next=livePreview(view,directory(),range,[first,last,start.column],palette,props.stream?.definitions);
+      for(const block of next.blocks){
+        const row=next.previews.get(block.id)!;
+        block.height=scrollHeights.get(row,metric("block"))??block.height;
+      }
+      lastView=key(next);
+      layout.set(next);
     });
   }
   effect(()=>{
@@ -417,11 +428,17 @@ function EditorDocument(props:SharedEditorProps){
       readOnly={props.readOnly||mode()==="preview"||!!review()} accessibilityLabel={props.label} placeholder={props.options?.placeholder}
       lineNumbers={false} folding={false} autoClose={false} autoIndent={false} indentGuides={false} activeLine={false}
       highlighting={false} softWrap scrollBeyondLastLine={false} fontFamily={typography().fontFamily} fontSize={typography().fontSize} lineHeight={typography().lineHeight}
-      styles={{content:{color:tokens()["editor-text"],backgroundColor:tokens()["editor-bg"]},caret:{backgroundColor:tokens().accent}}}
+      styles={{content:{paddingRight:14,color:tokens()["editor-text"],backgroundColor:tokens()["editor-bg"]},caret:{backgroundColor:tokens().accent}}}
       decorations={layout()?.decorations} blocks={layout()?.blocks} renderBlock={block=>{
         const row=layout()?.previews.get(block.id);
         return row?<View style={{height:block.height,alignItems:"flex-start",overflow:"hidden",paddingVertical:4}}>
-          <View style={{maxWidth:"100%",maxHeight:block.height-8,padding:6,borderRadius:8,backgroundColor:tokens()["border-soft"],overflow:"hidden"}}>{preview(row)}</View>
+          <View style={{maxWidth:"100%",flexShrink:0,padding:6,borderRadius:8,backgroundColor:tokens()["border-soft"]}}
+            onLayout={event=>{
+              const measured=Math.min(440,Math.ceil(event.bounds.size.height)+8);
+              if(measured>20&&alive&&layout()?.previews.get(block.id)===row&&scrollHeights.set(row,metric("block"),measured)&&measured!==block.height){
+                lastView="";schedule();
+              }
+            }}>{preview(row)}</View>
         </View>:null;
       }}
       onHover={event=>{const item=hit(event.offset);hover(item?.wiki?item.link:undefined);}} onHoverEnd={()=>hover()}
@@ -429,8 +446,7 @@ function EditorDocument(props:SharedEditorProps){
         const item=hit(event.offset);
         if(!item)return;
         if(item.task!==undefined&&editable()){
-          const at=item.task;
-          if(/^\[[ xX]\]$/.test(source().slice(at-1,at+2)))apply(replaceSource(source(),at,at+1,source()[at]===" "?"x":" "));
+          apply(toggleTask(source(),item.task),true);
         }else if(item.link)props.onLink?.(item.link,item.wiki);
       }}
       onPaste={({files,uris,tooLarge})=>{
@@ -716,7 +732,7 @@ function EditorDocument(props:SharedEditorProps){
         width=size.width;
       }
     }} style={{padding:profile()==="compact"&&!props.embedded?12:0,marginHorizontal:mode()==="split"?Math.max(6,(props.readingInset??0)*2-28):props.readingInset??0,overflow:"hidden"}}>
-      <View class="flex-1" testID="markdown-body" style={{flexDirection:"column",display:mode()==="preview"?"none":"flex",paddingTop:profile()==="input"?0:12,paddingHorizontal:profile()==="full"?14:0}}
+      <View class="flex-1" testID="markdown-body" style={{flexDirection:"column",display:mode()==="preview"?"none":"flex",paddingTop:profile()==="input"?0:12,paddingLeft:profile()==="full"?14:0}}
         {...contact("source")}>{untracked(sourceField)}</View>
       {mode()==="preview"?previewList(false):mode()==="split"&&previewList(true)}
     </View>

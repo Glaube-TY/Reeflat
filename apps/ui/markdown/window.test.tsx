@@ -2,8 +2,43 @@ import {expect,open,test} from "nsh/test";
 import {BlockDirectory,streamedDirectory} from "./structure";
 import {documentHistory} from "./revisions";
 import {documentText} from "./session";
-import {livePreview} from "./live";
+import {livePreview,toggleTask} from "./live";
 import {mapReadingAnchor,RowHeights} from "./scroll";
+
+test("带标题的附件与内联和参考链接只按安全目标命中",()=>{
+  const links=['[HarborGauge.csv](../attachments/2e/g.csv "rf-asset:27")','[海](<https://example.org/sea> "潮 (高)")',"[风](https://example.org/wind '标题')","[章](#notes 'test')","[岸][coast]","[坏](javascript:alert '标题')","[错](a b)"];
+  const raw=links.join(" ")+'\n\n[coast]: <../notes/1.md> "海岸"';
+  const result=livePreview(documentText(raw),new BlockDirectory(raw),{start:{line:0,column:0},end:{line:2,column:0}},[-1,-1],{fontSize:16,lineHeight:26,accent:"blue",muted:"gray",stone:"silver"});
+  expect(result.hits.map(item=>item.link)).toEqual(["../attachments/2e/g.csv","https://example.org/sea","https://example.org/wind","#notes","../notes/1.md"]);
+  for(const [index,hit] of result.hits.entries()){
+    expect(raw.slice(hit.from,hit.to)).toBe(links[index]);
+    expect(result.decorations.some(mark=>mark.label===""&&mark.range.start.column===raw.indexOf("]",hit.from)&&mark.range.end.column===hit.to)).toBe(true);
+  }
+});
+
+test("点击任务后保留勾选框，键盘进入标记可改原文",()=>{
+  const raw="\uFEFF标题\r\n- [ ] 风速";
+  function render(body:string,caret:number){
+    const view=documentText(body);
+    return livePreview(view,new BlockDirectory(body),{start:{line:0,column:0},end:{line:1,column:8}},[1,1,view.position(caret).column],{fontSize:16,lineHeight:26,accent:"blue",muted:"gray",stone:"silver"});
+  }
+  const start=render(raw,raw.length);
+  expect(start.decorations.some(item=>item.label==="☐")).toBe(true);
+  const change=toggleTask(raw,start.hits[0].task!)!;
+  expect(change.source).toBe(raw.replace("[ ]","[x]"));
+  expect(change.selection.head).toBe(raw.indexOf("风速"));
+  const checked=render(change.source,change.selection.head);
+  expect(checked.decorations.some(item=>item.label==="☑")).toBe(true);
+  expect(toggleTask(change.source,checked.hits[0].task!)?.source).toBe(raw);
+  expect(render(change.source,change.source.indexOf("x")).decorations.some(item=>item.label==="☑")).toBe(false);
+});
+
+test("小表格不计分隔行，图片按缩略尺寸预留",()=>{
+  const raw='| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n\n<img src="sea.png" width="240" height="60">';
+  const result=livePreview(documentText(raw),new BlockDirectory(raw),{start:{line:0,column:0},end:{line:5,column:0}},[-1,-1],{fontSize:16,lineHeight:26,accent:"blue",muted:"gray",stone:"silver"});
+  expect(result.blocks[0].height<=125).toBe(true);
+  expect(result.blocks[1].height<=90).toBe(true);
+});
 
 test("原文与显示偏移互逆，未改换行和组合字符逐字保留",()=>{
   const raw="\uFEFF甲\r\n乙\r👩‍💻e\u0301\n丙\r\n";
