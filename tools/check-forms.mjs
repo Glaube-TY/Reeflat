@@ -14,7 +14,7 @@ function compiler(){
 const ts=compiler();
 const fields=new Set(["Input","Select","Switch","Checkbox"]);
 const primitive="apps/ui/FormControls.tsx";
-const fixtures=new Set(["TextTools","Proof","LayerWitness","ViewLeaseWitness"].map(name=>"apps/ui/"+name+".tsx"));
+const fixtures=new Set(["TextTools","LayerWitness","ViewLeaseWitness"].map(name=>"apps/ui/"+name+".tsx"));
 const sourceExtension=/\.[cm]?[jt]sx?$/;
 function production(file){
  return !fixtures.has(file)&&!/\.test\.[cm]?[jt]sx?$/.test(file)&&!file.endsWith(".d.ts");

@@ -330,7 +330,7 @@ test("三个选目录入口直接交给宿主，无效目录留在启动页",asy
   expect(actions).toEqual(["open","create","D:/Recent"]);
  }finally{app.dispose();}
 });
-test("文字工具和编辑模式样例各自挂载，主壳没有样例控件",async()=>{
+test("文字工具独立挂载，不提供编辑模式切换",async()=>{
  const guest=await open("./TextTools.tsx",{host:{handlers:{}}});
  try{
   await guest.waitFor("text:Preview");
@@ -338,12 +338,17 @@ test("文字工具和编辑模式样例各自挂载，主壳没有样例控件",
   expect(guest.shows("id:mode")).toBe(false);
   expect(guest.texts()).toContain("Preview");
  }finally{guest.dispose();}
- const proof=await open("./Proof.tsx",{width:800,height:640,host:{handlers:{ready:true}}});
+});
+
+test("桌面 Markdown 编辑模式按钮保持 32 点宽且不显示预览文字",async()=>{
+ const editor=await open("./MarkdownWitness.tsx",{width:316,height:640,platform:"windows",host:{handlers:{}}});
  try{
-  await proof.waitFor("id:mode");
-  expect(proof.layout("id:mode")?.width).toBe(32);
-  expect(proof.shows("text:Preview")).toBe(false);
- }finally{proof.dispose();}
+  await editor.host.send("document",JSON.stringify({body:"今日笔记"}));
+  await editor.waitFor("label:实时预览");
+  expect(editor.layout("label:实时预览")?.width).toBe(32);
+  expect(editor.shows("text:Preview")).toBe(false);
+  expect(editor.texts().includes("实时预览")).toBe(false);
+ }finally{editor.dispose();}
 });
 
 test("侧栏变宽后八向手柄布局随画布调整，拖移组件只在松手提交",async()=>{

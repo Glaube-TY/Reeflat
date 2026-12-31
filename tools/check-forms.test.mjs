@@ -9,7 +9,7 @@ function inspect(source,form=valid,theme=""){
  return inspectForms(new Map([[primitive,form],[view,source],[helper,theme],["apps/ui/control-colors.ts",""],["apps/ui/LayerWitness.tsx",'import {Input} from "nsh/base"']]));
 }
 const allowed=[
- 'import {RichEditor, TextView, Slider, Progress, Tooltip, type Input} from "nsh/base"',
+ 'import {Editor, TextView, Slider, Progress, Tooltip, type Input} from "nsh/base"',
  'import type {Select as Menu} from "nsh/base"',
  'export type {Switch} from "nsh/base"',
  'export {type Checkbox} from "nsh/base"',

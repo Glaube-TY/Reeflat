@@ -125,7 +125,7 @@ async function acquire(recover=true){
   const cached=sessionStorage.getItem(sessionKey);
   const token=cached||await (pending??=login().finally(()=>{pending=undefined;}));
   const headers={Authorization:"Bearer "+token,"X-Reeflat-View-Mode":viewMode};
-  const lease=await fetch("/api/views/client",{method:"POST",headers,credentials:"omit",redirect:"error",signal:AbortSignal.timeout(30000)});
+  const lease=await fetch("/api/views/client",{method:"POST",headers,credentials:"omit",redirect:"error",cache:"no-store",signal:AbortSignal.timeout(30000)});
   if(lease.status===401){
     if(sessionStorage.getItem(sessionKey)===token)sessionStorage.removeItem(sessionKey);
     if(cached&&recover)return acquire(false);

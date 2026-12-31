@@ -669,10 +669,7 @@ impl Window {
             channel.handle("appearance.preference", move |call| {
                 answer_appearance(&settings, call);
             });
-            let bundle = Bundle::source(include_str!("../../ui/dist/native/bundle.js").into())
-                .with_capabilities_json(Some(include_str!(
-                    "../../ui/dist/native/capabilities.json"
-                )))?;
+            let bundle = embedded_ui()?;
             PRIMARY_SURFACE.store(surface, Ordering::Release);
             view.load(bundle.into());
             self.view = Some(Surface(view));
@@ -1000,8 +997,7 @@ fn pick_space(
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), SELECT, WPARAM(0), LPARAM(0));
         }
     });
-    let bundle = Bundle::source(include_str!("../../ui/dist/native/bundle.js").into())
-        .with_capabilities_json(Some(include_str!("../../ui/dist/native/capabilities.json")))?;
+    let bundle = embedded_ui()?;
     view.0.load(bundle.into());
     PRIMARY_SURFACE.store(view.0.hwnd().0 as usize, Ordering::Release);
     unsafe {
@@ -1064,6 +1060,11 @@ fn pick_space(
     }
     Ok(())
 }
+fn embedded_ui() -> Result<Bundle, String> {
+    Bundle::source(include_str!("../../ui/dist/native/bundle.js").into())
+        .with_capabilities_json(Some(include_str!("../../ui/dist/native/capabilities.json")))
+}
+
 fn verify_assets(root: &std::path::Path, digest: &str) -> std::io::Result<()> {
     use std::os::windows::fs::MetadataExt;
     fn collect(
@@ -1732,6 +1733,27 @@ fn activate_on_startup(has_requested_notification: bool, background: bool) -> bo
 
 #[cfg(test)]
 mod navigation_tests {
+    #[test]
+    fn embedded_ui_has_no_update_source_and_rejects_extra_assets() {
+        use super::*;
+        let bundle = embedded_ui().unwrap();
+        assert!(bundle.updater_config.is_none());
+        assert!(bundle.package.is_none());
+        assert!(bundle.extensions.is_empty());
+        assert!(bundle.trial.is_none());
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let digest = reeflat_contract::sha256(std::io::empty()).unwrap();
+        std::fs::write(root.join(".reeflat-complete"), &digest).unwrap();
+        verify_assets(root, &digest).unwrap();
+        for name in ["bundle.js", "nsh-updater.json", "staged.nshpkg"] {
+            let path = root.join(name);
+            std::fs::write(&path, b"{}").unwrap();
+            assert!(verify_assets(root, &digest).is_err());
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
     #[test]
     fn directory_errors_require_positive_evidence() {
         use super::*;

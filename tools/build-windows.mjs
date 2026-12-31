@@ -3,6 +3,7 @@ import {createHash} from "node:crypto";
 import {copyFileSync,cpSync,lstatSync,mkdirSync,readFileSync,readdirSync,writeFileSync} from "node:fs";
 import {isAbsolute,join,relative,sep} from "node:path";
 import {fileURLToPath} from "node:url";
+import {checkNshAsset,nsh} from "./nsh.mjs";
 
 const project=fileURLToPath(new URL("../",import.meta.url));
 const flags=process.argv.slice(2);
@@ -23,7 +24,7 @@ execFileSync(process.execPath,["tools/theme.mjs","--check"],{cwd:project,stdio:"
 execFileSync(process.execPath,["tools/check-forms.mjs"],{cwd:project,stdio:"inherit",windowsHide:true});
 mkdirSync(output);
 const run=(program,args,env=process.env)=>execFileSync(program,args,{cwd:project,env,stdio:"inherit",windowsHide:true});
-run(required("REEFLAT_NSH"),["build","apps/ui","-o","apps/ui/dist/native"]);
+run(nsh,["build","apps/ui","-o","apps/ui/dist/native"]);
 run(process.execPath,["tools/emoji/build.mjs","apps/ui/dist/native"]);
 const assets=join(project,"apps/ui/dist/native/assets");
 const installedFiles=[],installedFolders=[];
@@ -31,6 +32,7 @@ let installedBytes=0;
 const hash=createHash("sha256");
 const inventory=(directory)=>{
  for(const name of readdirSync(directory).sort()){
+  checkNshAsset(name);
   const entry=join(directory,name);
   const info=lstatSync(entry);
   if(info.isSymbolicLink())throw Error("Invalid asset: "+relative(assets,entry));

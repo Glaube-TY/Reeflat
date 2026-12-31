@@ -503,13 +503,12 @@ public final class MainActivity extends Activity {
                 runOnUiThread(()->reply.reject("diagnostics_unavailable"));
             }
         }));
-        for (String channel : new String[]{"application.update","update.snapshot","update.configure","update.auto","update.check","update.download","update.cancel","update.install"}) view.handle(channel,(request,reply)->{
+        for (String channel : new String[]{"update.reportBoot","update.snapshot","update.configure","update.auto","update.check","update.download","update.cancel","update.install"}) view.handle(channel,(request,reply)->{
             try {
                 if (!(request instanceof String raw) || raw.length()>4096) throw new IOException();
                 JSONObject packet=new JSONObject(raw);
-                boolean legacy=channel.equals("application.update");
-                String action=legacy ? packet.getString("action") : channel.substring(7);
-                java.util.function.Consumer<JSONObject> resolve = result -> reply.resolve(legacy ? result.toString() : "{\"ok\":true,\"result\":"+result+"}");
+                String action=channel.substring(7);
+                java.util.function.Consumer<JSONObject> resolve = result -> reply.resolve("{\"ok\":true,\"result\":"+result+"}");
                 if ("cancel".equals(action)) {
                     if (!updates.cancel(packet.getString("taskId"))) reply.reject("busy");
                     else resolve.accept(updates.snapshot());
@@ -535,7 +534,7 @@ public final class MainActivity extends Activity {
                     try {
                         lease.ready.get(30,TimeUnit.SECONDS);
                         if (isDestroyed() || preparing) throw new IOException();
-                        JSONObject result="configure".equals(action) ? updates.configure(legacy ? packet.getJSONObject("preferences") : packet) :
+                        JSONObject result="configure".equals(action) ? updates.configure(packet) :
                             updates.run(action,packet.optString("taskId"),packet.optString("version"),this);
                         runOnUiThread(()->resolve.accept(result));
                     } catch(Exception failure) {

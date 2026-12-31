@@ -1,4 +1,4 @@
-import {inputModality,platform,signal,split} from "nsh";
+import {computed,inputModality,platform,signal,split} from "nsh";
 import {Input as NativeInput,Select as NativeSelect,Switch as NativeSwitch,type InputProps,type SelectProps,type SwitchProps} from "nsh/base";
 import {appearanceTokens as theme} from "./native-appearance";
 
@@ -16,7 +16,8 @@ export function controlSurface(search=false){
 
 type FieldProps=InputProps & {variant?:"compact"|"borderless"|"joined"|"search";invalid?:boolean};
 export function Input(props:FieldProps){
- const [look,native]=split(props,["variant","invalid"] as const);
+ const [look,native]=split(props,["variant","invalid","value","spellCheck","autoCorrect"] as const);
+ const value=computed(()=>look.value);
  const framed=()=>look.variant!=="borderless"&&look.variant!=="joined";
  const soft=()=>framed()&&(look.variant==="search"||props.readonly);
  const invalid=()=>look.invalid?{borderColor:colors().invalid}:undefined;
@@ -25,7 +26,7 @@ export function Input(props:FieldProps){
   ...(look.variant==="search"?{paddingLeft:36}:{}),
   ...(props.readonly?{backgroundColor:theme()["surface-soft"]}:{})
  }:{padding:0,borderWidth:0,backgroundColor:"transparent"};
- return <NativeInput {...native}
+ return <NativeInput {...native} value={value()} spellCheck={props.masked?false:look.spellCheck} autoCorrect={props.masked?false:look.autoCorrect}
   style={[{fontSize:parseFloat(theme()["type-font-size"]),color:soft()?colors().softInput:colors().input},base(),props.style,{placeholderColor:soft()?colors().softPlaceholder:colors().placeholder},touch()&&{minHeight:48},invalid()]}
   hoverStyle={[framed()&&!props.disabled&&!props.readonly&&hover(),props.hoverStyle,invalid()]}
   activeStyle={[framed()&&!props.disabled&&active(),props.activeStyle,invalid()]}

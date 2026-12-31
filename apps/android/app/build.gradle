@@ -63,8 +63,8 @@ tasks.register("verifyNshArchive") {
     doLast {
         def digest = java.security.MessageDigest.getInstance("SHA-256")
         file(nshArchive).eachByte(65536) { bytes, count -> digest.update(bytes, 0, count) }
-        if (digest.digest().encodeHex().toString() != "627bfdf9ad89263e30b08ebba48746d41b2d9ca1fb6eb99761e217f63fa0cbe6") {
-            throw new GradleException("Expected NSH 0.11.1 release AAR")
+        if (!new File(nshArchive).isAbsolute() || digest.digest().encodeHex().toString() != "f9d79d331e4008af5cd6420c71048f9b5a4160ef0ceeabe5c6a1fe8219ec9f3c") {
+            throw new GradleException("Expected an absolute path to the NSH 0.12.0 release AAR")
         }
     }
 }
@@ -84,6 +84,11 @@ tasks.register("verifyNshArchive") {
         from(rustLibrary) { into "jniLibs/arm64-v8a" }
         from(nativeBundle) {
             include "bundle.nshc", "capabilities.json", "app.json", "assets/**"
+            eachFile { entry ->
+                if (entry.name in ["nsh-updater.json", "nsh-extensions.json"] || entry.name.endsWith(".nshpkg")) {
+                    throw new GradleException("Unexpected NSH update asset")
+                }
+            }
             into "assets/nsh"
         }
     }

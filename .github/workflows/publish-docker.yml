@@ -34,20 +34,20 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           cd "$RUNNER_TEMP"
           for file in nsh-linux-x86_64.tar.gz nsh-web.tar.gz; do
-            curl -fsSL --proto '=https' --proto-redir '=https' "https://github.com/longbridge/nsh/releases/download/v0.11.1/$file" -o "$file"
+            curl -fsSL --proto '=https' --proto-redir '=https' "https://github.com/longbridge/nsh/releases/download/v0.12.0/$file" -o "$file"
           done
-          echo '2458511b198e31e2c561a5ca4ac34bc84d0f4bcf3359eff6980d3c23385087b5  nsh-linux-x86_64.tar.gz' | sha256sum -c -
-          echo 'ff93fe790e0443219fe157598dee6bf35bc5cd7c7b6cfbd9a352f2ad72d613f3  nsh-web.tar.gz' | sha256sum -c -
+          echo '51bfac1ad4a0cda659142aa786fb90de2f141ef26c8c93571348c13a9a693cb0  nsh-linux-x86_64.tar.gz' | sha256sum -c -
+          echo '40ea13cb20c3de7aa9c103f639432f640dee311004269d7ddad4e6844d29136a  nsh-web.tar.gz' | sha256sum -c -
           tar xzf nsh-linux-x86_64.tar.gz
           tar xzf nsh-web.tar.gz
-          export PATH="$RUNNER_TEMP/nsh/bin:$PATH"
+          export REEFLAT_NSH="$RUNNER_TEMP/nsh/bin/nsh"
           cd "$GITHUB_WORKSPACE"
           npm ci --ignore-scripts
           npm ci --prefix tools/emoji --ignore-scripts
           npm ci --prefix tools/services --ignore-scripts
           node tools/check-docker.mjs
           node tools/emoji/build.mjs
-          (cd apps/ui && nsh build -o dist/native && nsh package --target web -o dist/web)
+          (cd apps/ui && "$REEFLAT_NSH" build -o dist/native && "$REEFLAT_NSH" package --target web -o dist/web)
           node tools/emoji/build.mjs apps/ui/dist/native apps/ui/dist/web/Reeflat
           node tools/docker-assets.mjs
           CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target x86_64-unknown-linux-musl -p reeflat-server

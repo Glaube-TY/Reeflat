@@ -1,32 +1,33 @@
-# 0.0.1 构建基线
+# 构建基线
 
 ## 工具链
 
-使用 [NSH v0.11.1 官方发布包](https://github.com/longbridge/nsh/releases/tag/v0.11.1)。
-源提交为 `9b9260cd8ce04e797729e424c6188f79715bce85`。
+使用 [NSH v0.12.0 官方发布包](https://github.com/longbridge/nsh/releases/tag/v0.12.0)。
+源提交为 `7b4d3a743925613d6b709ed111032741c7f49383`。
 解压前核对 SHA-256。
 
 | 发布文件 | SHA-256 |
 | --- | --- |
-| nsh-windows-x86_64.zip | `1fd76c6694523373cdcc0e7fdc9c9c18d3e8d4e8bd88e7c925d0a51134435be6` |
-| nsh-web.tar.gz | `ff93fe790e0443219fe157598dee6bf35bc5cd7c7b6cfbd9a352f2ad72d613f3` |
-| nsh-embed-android.zip | `9102f125ad1effbe613f8ba07bb566d066819c179c7f1775907211337ca4e2c8` |
+| nsh-windows-x86_64.zip | `d2301b25c0356f74ff3fdbcf738a527f0eaec168ede43b5263639e7460073430` |
+| nsh-web.tar.gz | `40ea13cb20c3de7aa9c103f639432f640dee311004269d7ddad4e6844d29136a` |
+| nsh-linux-x86_64.tar.gz | `51bfac1ad4a0cda659142aa786fb90de2f141ef26c8c93571348c13a9a693cb0` |
+| nsh-embed-android.zip | `ee26cd193524c8117a3e01326942d1c3b61872ddf0dd88f1b31b57998711cf1c` |
 
 将 Windows 和 Web 包解压到同一目录。
 核对 `nsh/bin/nsh.exe` 的 SHA-256。
-`6bb790da13472af502d318549678ae8888c1bbf2af20b794c39c235dc2765f86`。
-把其中的 `nsh/bin` 加入当前终端的 PATH。
-`nsh --version` 应显示 `nsh 0.11.1 (9b9260c)`。
+`168b7b7b90958e200042fcaa034db5e4ec73e8e81057e4d2fa455e92068560c0`。
+将 `nsh/bin/nsh.exe` 的绝对路径赋给 `REEFLAT_NSH`。
+`nsh --version` 应显示 `nsh 0.12.0 (7b4d3a7)`。
 Android 使用发行版 `nsh-embed-android/nsh.aar`。
 将其绝对路径赋给 `NSH_AAR`。
 该文件的 SHA-256 为
-`627bfdf9ad89263e30b08ebba48746d41b2d9ca1fb6eb99761e217f63fa0cbe6`。
+`f9d79d331e4008af5cd6420c71048f9b5a4160ef0ceeabe5c6a1fe8219ec9f3c`。
 
 | 组件 | 基线 |
 | --- | --- |
 | Rust 和 Cargo | 1.100.1，Windows x64 MSVC，edition 2024 |
-| NSH 桌面库 | 精确锁定 0.11.1，关闭默认功能，启用 js、plot、svg、editor、rich-editor、webp |
-| NSH TSX | CLI 内置打包器，类型检查使用 TypeScript 7.0.2 |
+| NSH 桌面库 | 精确锁定 0.12.0，关闭默认功能，启用 js、plot、svg、editor、webp |
+| NSH TSX | CLI 内置打包器，类型检查使用 TypeScript 7.1.2 |
 | Node | 24.18.0 可选，应用运行无需 Node |
 | Android | JDK 17、Gradle 8.14、AGP 8.13.0、NDK 28.2.13676358 |
 | Android 平台 | minSdk 26、compileSdk 和 targetSdk 36、arm64-v8a |
@@ -45,10 +46,10 @@ npm ci --ignore-scripts
 npm ci --prefix tools/emoji --ignore-scripts
 node tools/emoji/build.mjs
 cd apps/ui
-nsh build -o dist/native
-nsh check
-nsh test
-nsh package --target web -o dist/web
+"$REEFLAT_NSH" build -o dist/native
+"$REEFLAT_NSH" check
+"$REEFLAT_NSH" test
+"$REEFLAT_NSH" package --target web -o dist/web
 cd ../..
 node tools/emoji/build.mjs apps/ui/dist/native apps/ui/dist/web/Reeflat
 cargo fmt --check

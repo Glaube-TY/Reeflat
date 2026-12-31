@@ -121,6 +121,8 @@ test("原生主题热切保留模态焦点、UTF-16 输入和滚动；写入失�
   expect(app.texts()).toContain("en:dark");
   expect(calls).toEqual([{key:"reeflat.appearanceMode",value:"dark"},{key:"language",value:"en"},{key:"reeflat.appearanceMode",value:"light"}]);
   await app.compose("id:second","ni");
+  await app.host.send("sibling",true);
+  expect(app.value("id:second")).toBe("🌊中文");
   await app.keyboard.press("escape");
   expect(app.shows("id:foreground")).toBe(true);
   await app.compose("id:second","");
