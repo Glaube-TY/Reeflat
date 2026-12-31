@@ -6,7 +6,7 @@ const view="plugins/example/src/views/main.tsx";
 const helper="apps/ui/native-appearance.ts";
 const valid='import {Input as HostInput} from "nsh/base"; export function Input(){return <HostInput/>}';
 function inspect(source,form=valid,theme=""){
- return inspectForms(new Map([[primitive,form],[view,source],[helper,theme],["apps/ui/control-colors.ts",""],["apps/ui/LayerWitness.tsx",'import {Input} from "nsh/base"']]));
+ return inspectForms(new Map([[primitive,form],[view,source],[helper,theme],["apps/ui/control-colors.ts",""],["apps/ui/ControlWitness.tsx",'import {Input} from "./FormControls"']]));
 }
 const allowed=[
  'import {Editor, TextView, Slider, Progress, Tooltip, type Input} from "nsh/base"',
@@ -27,11 +27,24 @@ for(const source of [
  'const controls=await import("nsh/base")',
  'const {Input:Field}=require("nsh/base")',
  'import Fields=require("nsh/base")',
- 'import {Input} from "../../../../apps/ui/LayerWitness"'
+ 'import {Input} from "../../../../apps/ui/ControlWitness"'
 ])assert.throws(()=>inspect(source),/unmanaged form|production import/);
 assert.throws(()=>inspect("",valid+";export {HostInput}"),/must stay inside/);
 assert.throws(()=>inspect("",'import {appearanceTokens} from "./native-appearance"','import "../../plugins/example/src/views/main"'),/invalid form dependency/);
-for(const origin of ["./App","./SettingsWindow","./LayerHost","./workbench","./FormControls","./other"]){
+for(const [owner,names] of [
+ [primitive,["Combobox","Checkbox","Switch"]],
+ ["apps/ui/SharedControls.tsx",["ColorPicker","ColorField","ColorSlider","ColorSwatch","ColorArea"]],
+ ["apps/ui/DateControls.tsx",["DatePicker","TimeField","Calendar"]]
+]){
+ for(const name of names){
+  const source='import {'+name+' as Native} from "nsh/base"; export function Themed(){return <Native/>}';
+  assert.throws(()=>inspect(source),/unmanaged form/);
+  assert.throws(()=>inspectForms(new Map([["apps/ui/ControlWitness.tsx",source]])),/unmanaged form/);
+  assert.throws(()=>inspectForms(new Map([[owner,source+';export {Native}']])),/must stay inside/);
+  assert.deepEqual(inspectForms(new Map([[owner,source]])),{});
+ }
+}
+for(const origin of ["./App","./SettingsWindow","./workbench","./FormControls","./other"]){
  assert.throws(()=>inspect("",'import "'+origin+'"'),/invalid form dependency/);
 }
 inspect("",'import {controlColors} from "./control-colors"');

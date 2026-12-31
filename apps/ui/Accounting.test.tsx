@@ -2,7 +2,7 @@ import {test,expect,open} from "nsh/test";
 import {resolveTokens} from "./appearance";
 import {chartColors} from "./CategoryChart";
 import {tooltipBox,categoryStatistics,trendStatistics} from "./summary-statistics";
-import {validMonth,allowedDate} from "./DateControls";
+import {validMonth,allowedDate,pickerValue} from "./DateControls";
 import {ledgerWrites,summarize,periodTotals,type Invoke} from "../../plugins/accounting/src/client";
 import {entryState} from "../../plugins/accounting/src/Forms";
 import {currencyScale,moneyLimit,decimal,toMinor,monthRange,type Account,type Entry,type Currency} from "../../plugins/accounting/src/model";
@@ -21,6 +21,13 @@ test("会计 pending 推进内容修订时只恢复一次，流水仍可刷新",
   expect(app.layout("id:trend-CNY")?.height).toBe(160);
   expect(app.texts().includes("scans=1")).toBe(true);
  }finally{app.dispose();}
+});
+test("日期选择器只接收范围内的完整日期",()=>{
+ const limits={min:"2024-02-29",max:"2024-03-01",allowEmpty:true};
+ for(const value of [limits.min,limits.max])expect(pickerValue(value,false,limits)).toBe(value);
+ for(const value of ["","2024-02-","2024-02-28","2024-03-02","2023-02-29"])expect(pickerValue(value,false,limits)).toBe(null);
+ expect(pickerValue("2024-02",true,{})).toBe("2024-02-01");
+ expect(pickerValue("9999-12",true,{})).toBe(null);
 });
 test("MonthInput / DateInput 月份边界、空值和对账上下限",()=>{
  for(const month of ["","0001-10","1900-00","2020-1","1000-01","2024-02","2026-13","9999-11","9999-12"])

@@ -31,16 +31,36 @@ test("同一受保护编辑页跨窄宽保留草稿，返回一次且拒绝重�
  try{
   await app.press("id:edit");
   await app.waitFor("id:Back");
-  await app.waitUntil(()=>app.layout("id:protected-dialog-form")?.width===440);
-  expect(app.layout("id:protected-dialog-form")!.y).toBe(34);
+  await app.waitUntil(()=>app.layout("id:protected-surface")?.width===440);
+  expect(app.layout("id:protected-surface")!.y).toBe(34);
   await app.type("label:Name","海风");
   await app.setViewport(1024,780);
-  await app.waitUntil(()=>app.layout("id:protected-dialog-form")?.width===760);
+  await app.waitUntil(()=>app.layout("id:protected-surface")?.width===760);
   expect(app.value("label:Name")).toBe("海风");
   await app.press("id:Back");
   await app.keyboard.press("escape");
   await app.waitUntil(()=>!app.shows("id:Back"));
   expect(writes).toEqual(["edit","false","ack"]);
+ }finally{app.dispose();}
+});
+
+for(const accept of [false,true])test("系统确认只按一次选择结算受保护请求 "+accept,async()=>{
+ const writes:string[]=[];
+ const prompt={kind:"confirm",title:{zh:"确认",en:"Confirm"}};
+ const app=await open("./DialogWitness.tsx",{platform:"windows",host:{handlers:{
+  command:(packet:unknown)=>{
+   const {id,operationId,input}=JSON.parse(String(packet));
+   const action=operationId.split(".").at(-1);
+   if(action!=="read")writes.push(action==="submit"?String(input.confirmed):action);
+   return JSON.stringify({id,ok:true,result:{requestId:"form",revision:1,phase:"waiting",completed:writes.length>0,prompt,textBytes:0,valuesBytes:0}});
+  }
+ }}});
+ try{
+  app.onDialog(request=>request.buttons[accept?1:0]);
+  await app.press("id:edit");
+  await app.waitUntil(()=>writes.includes("ack"));
+  expect(app.dialogs().length).toBe(1);
+  expect(writes).toEqual([String(accept),"ack"]);
  }finally{app.dispose();}
 });
 
@@ -93,7 +113,7 @@ test("原生主题热切保留模态焦点、UTF-16 输入和滚动；写入失�
   await app.type("id:origin","原");
   await app.press("id:open");
   await app.waitFor("text:focus:first");
-  expect(JSON.stringify(app.accessibility()).includes("原焦点")).toBe(false);
+  expect(app.value("id:origin")).toBe("原");
   for(const direction of ["tab","shift+tab"]){
    for(let round=0;round<2;round++){
     await app.keyboard.press(direction);
@@ -130,4 +150,54 @@ test("原生主题热切保留模态焦点、UTF-16 输入和滚动；写入失�
   await app.waitFor("text:focus:origin");
   expect(app.shows("id:foreground")).toBe(false);
  }finally{app.dispose();}
+});
+
+test("组件按钮无工作台项，子菜单与刷新仅执行一次，撤权即拒绝",async()=>{
+ const app=await open("./LayerWitness.tsx",{width:820,height:600,platform:"windows",host:{params:{interactions:true}}});
+ try{
+  expect(app.shows("text:Help")).toBe(false);
+  await app.hover("id:help");
+  await app.waitFor("text:Help");
+  await app.hover("id:local");
+  await app.waitUntil(()=>!app.shows("text:Help"));
+  await app.press("id:local");
+  await app.waitFor("text:Refresh");
+  expect(app.shows("text:More")).toBe(false);
+  await app.press("text:Refresh");
+  await app.waitFor("text:Count 1");
+  await app.press("text:Apply");
+  await app.waitFor("text:Count 2");
+  await app.waitUntil(()=>!app.shows("text:Apply"));
+  await app.rightClick("id:panel");
+  await app.waitFor("text:More");
+  await app.press("text:More");
+  await app.waitFor("text:Workbench");
+  await app.press("text:Workbench");
+  await app.waitFor("text:Count 3");
+  await app.press("id:local");
+  await app.waitFor("text:Apply");
+  await app.host.send("disable");
+  if(app.shows("text:Apply"))await app.press("text:Apply");
+  expect(app.shows("text:Count 3")).toBe(true);
+ }finally{app.dispose();}
+});
+
+test("富预览只在指针抵达时出现，触发器键盘与触控可达",async()=>{
+ for(const platform of ["windows","android"] as const){
+  const app=await open("./LayerWitness.tsx",{width:640,height:560,platform,host:{params:{interactions:true}}});
+  try{
+   expect(app.shows("text:Preview Note")).toBe(false);
+   if(platform==="windows"){
+    await app.hover("id:note");
+    await app.waitFor("text:Preview Note");
+    await app.hover("id:local");
+    await app.waitUntil(()=>!app.shows("text:Preview Note"));
+   }
+   await app.press("id:note");
+   await app.waitFor("text:Preview Note");
+   expect(app.shows("id:dialog-backdrop")).toBe(false);
+   await app.keyboard.press("escape");
+   await app.waitUntil(()=>!app.shows("text:Preview Note"));
+  }finally{app.dispose();}
+ }
 });

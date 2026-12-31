@@ -60,9 +60,9 @@ function Artwork(p:{row:Listing;preview?:boolean}){
   cleanup(()=>{active=false;});
   void asset(row,file).then(value=>{if(active)image.set(displayable(value.image));}).catch(()=>{});
  }
- if(p.preview)return <>{!!image()&&<Image src={image()} style={{width:"100%",height:180}}/>}</>;
- return <View style={{width:44,height:44,alignItems:"center",justifyContent:"center",borderRadius:11,overflow:"hidden",backgroundColor:theme()["surface-soft"]}}>
-  {image()?<Image src={image()} style={{width:44,height:44}}/>:<Icon name="reeflat-puzzle" size={20} color={theme().accent}/>}
+ if(p.preview)return <>{!!image()&&<Image src={image()} style={{width:"100%",aspectRatio:16/9,maxHeight:240,objectFit:"contain"}}/>}</>;
+ return <View style={{width:44,aspectRatio:1,alignItems:"center",justifyContent:"center",borderRadius:11,overflow:"hidden",backgroundColor:theme()["surface-soft"]}}>
+  {image()?<Image src={image()} style={{width:44,aspectRatio:1}}/>:<Icon name="reeflat-puzzle" size={20} color={theme().accent}/>}
  </View>;
 }
 export function Marketplace(p:Page&{kind:string;safe:boolean;trusted:(action:()=>unknown)=>unknown;reload:()=>Promise<void>}){

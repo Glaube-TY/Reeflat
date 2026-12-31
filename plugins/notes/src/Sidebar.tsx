@@ -1,11 +1,10 @@
 import {View,Text,Scroll,signal,cleanup,effect,untracked,type ViewRef} from "nsh";
 import type {JSX} from "nsh/jsx-runtime";
 import {Input} from "../../../apps/ui/FormControls";
-import {Button,Icon,ring} from "../../../apps/ui/ShellControls";
+import {Button,Icon,ring,Commands,type Item} from "../../../apps/ui/ShellControls";
 import {StreamList,streamWindow,type WindowRequest} from "../../../apps/ui/StreamList";
 import {DocumentIcon} from "../../../apps/ui/DocumentIcon";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
-import type {Point} from "../../../apps/ui/layers";
 import {translate} from "../i18n/messages.mts";
 import type {NotesClient,NoteRow,NoteTag} from "./client";
 import {noteSettings,type NotePreferences} from "./Settings";
@@ -20,7 +19,7 @@ type Controls={showTag:(tag:string)=>void;reveal:()=>void};
 export function NotesSidebar(p:{api:NotesClient;preferences:NotePreferences;id:string;locale:"zh"|"en";touch:boolean;single:boolean;version:string;disabled:boolean;visible:boolean;
  importing:boolean;importError:string;importNote:()=>Promise<void>;imported:boolean;openImported:()=>void;
  bind:(controls:Controls)=>void;outline:()=>JSX.Element;query:(value:string)=>void;fold:(collapse:boolean)=>void;create:()=>void;addTag:()=>void;
- back:()=>void;select:(row:NoteRow)=>void;first:(row:NoteRow)=>void;menu:(row:NoteRow,point:Point,origin:ViewRef)=>void}){
+ back:()=>void;select:(row:NoteRow)=>void;first:(row:NoteRow)=>void;workspace?:()=>Item[];menu:(row:NoteRow,update:(items:Item[])=>void)=>Promise<void>}){
  const focusedSearch=signal(false);
  const t=(name:string)=>translate(p.locale,"notes."+name);
  const tab=signal<Tab>("documents"),drafts=signal({documents:"",tags:"",outline:""}),query=signal(""),expanded=signal(new Set<string>());
@@ -208,14 +207,22 @@ export function NotesSidebar(p:{api:NotesClient;preferences:NotePreferences;id:s
     <Icon name={expanded().has(key)?"reeflat-chevron-down":"reeflat-chevron-right"} size={14}/><Icon name="reeflat-tag" size={15}/>
     <Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,color:theme().text}}>{tag.name}</Text>{p.preferences.values().show_tag_counts&&<Text style={{color:theme()["text-muted"]}}>{tag.count}</Text>}</View>;
   const id=row!.fileId,title=row!.title||t("untitled"),selected=()=>p.id===id;
-  let node:ViewRef;
-  return <View onLayout={restore} class="flex-row items-center" style={{paddingLeft:Math.min(depth,4)*16,borderRadius:10,backgroundColor:p.single&&selected()?theme()["accent-soft"]:"transparent"}} onContextMenu={event=>p.menu(row!,event.pagePosition,node)}>
+  const pending=[{label:t("loading2"),disabled:true}];
+  const options=signal<Item[]>(pending);
+  let ticket=0;
+  function loadActions(){
+   const expected=++ticket;
+   options.set(pending);
+   void p.menu(row!,items=>{if(ticket===expected)options.set(items);});
+  }
+  return <Commands source="panel" items={options} locale={p.locale} workspace={p.workspace} disabled={!p.visible}
+   opened={loadActions} closed={()=>{ticket++;options.set(pending);}}><View onLayout={restore} class="flex-row items-center" style={{paddingLeft:Math.min(depth,4)*16,borderRadius:10,backgroundColor:p.single&&selected()?theme()["accent-soft"]:"transparent"}}>
    {tab()==="documents"&&<Button variant="icon" icon={expanded().has(id)?"reeflat-chevron-down":"reeflat-chevron-right"} label={t(expanded().has(id)?"collapse":"expand")+title} size={14} width={p.touch?48:16} height={rowHeight()} press={()=>toggle(id)}/>}
-   <View ref={element=>{node=element;nodes.set(key,node);}} role="button" focusable accessibilityLabel={title} class="flex-1 flex-row items-center" captureKeys={["ArrowUp","ArrowDown"]}
+   <View ref={element=>nodes.set(key,element)} role="button" focusable accessibilityLabel={title} class="flex-1 flex-row items-center" captureKeys={["ArrowUp","ArrowDown"]}
     onKeyDown={event=>{if(!event.isComposing&&["ArrowUp","ArrowDown"].includes(event.key))navigate(index,event.key==="ArrowUp"?-1:1);}}
-    onPress={()=>p.select(row!)} style={{height:rowHeight(),gap:8,paddingHorizontal:4,borderRadius:5,backgroundColor:selected()&&!p.single?theme()["row-selected-bg"]:"transparent"}} focusVisibleStyle={ring(2)} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
+    onPress={()=>p.select(row!)} style={{minHeight:rowHeight(),gap:8,paddingHorizontal:4,borderRadius:5,backgroundColor:selected()&&!p.single?theme()["row-selected-bg"]:"transparent"}} focusVisibleStyle={ring(2)} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
     <DocumentIcon value={row!.icon}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontSize:14,color:selected()?theme().accent:theme().text}}>{title}</Text>
-   </View></View>;
+   </View></View></Commands>;
  }
  const settingsButton=()=><Button bind={node=>origin=node} variant="icon" icon="reeflat-settings" label={t("noteSettings")} disabled={p.disabled} height={size()} width={size()} press={()=>noteSettings(origin,p.preferences,p.locale,p.touch)}/>;
  const placeholder=()=>t(tab()==="documents"?"searchNoteTitlesOrContent":tab()==="tags"?"searchTags":"searchOutlineHeadings");
@@ -228,18 +235,18 @@ export function NotesSidebar(p:{api:NotesClient;preferences:NotePreferences;id:s
    <Button variant="icon" icon="reeflat-fold-vertical" label={t(tab()==="outline"?"foldAll":tab()==="tags"?"collapseTags":"collapseNoteTree")} height={size()} width={size()} press={()=>tab()==="outline"?p.fold(true):expanded.set(new Set([...expanded()].filter(key=>key.startsWith("#")!==(tab()==="tags"))))}/>
    {p.single&&settingsButton()}
   </View>
-  <View class="flex-row items-center" style={{gap:6,paddingHorizontal:8,height:p.touch?50:36,borderWidth:1,borderColor:focusedSearch()?theme().accent:"transparent",marginBottom:p.single?0:4,backgroundColor:theme()["surface-soft"],borderRadius:p.single?12:6}}>
+  <View class="flex-row items-center" style={{gap:6,paddingHorizontal:8,borderWidth:1,borderColor:focusedSearch()?theme().accent:"transparent",marginBottom:p.single?0:4,backgroundColor:theme()["surface-soft"],borderRadius:p.single?12:6}}>
    <Icon name="reeflat-search" size={15}/><Input variant="joined" onFocus={()=>focusedSearch.set(true)} onBlur={()=>focusedSearch.set(false)} value={drafts()[tab()]} accessibilityLabel={placeholder()} placeholder={placeholder()} onCompositionChange={event=>{composing=event.composing;search(drafts()[tab()]);}} onChange={event=>search(event.value)}
     style={{flex:1,height:p.touch?48:34}}/>
    {!!drafts()[tab()]&&<Button width={p.touch?48:32} height={p.touch?48:32} label={t("clearSearch")} variant="icon" icon="reeflat-close" size={13} press={()=>search("")}/>}
   </View>
   {p.single&&<View class="flex-row items-center" style={{paddingHorizontal:4,borderRadius:22,backgroundColor:theme()["surface-soft"]}}>
-   {tabs.map((page,i)=><View class="flex-1 justify-center" role="button" focusable focusVisibleStyle={ring(2)} accessibilityLabel={t(["noteTree","outline","tags"][i])} onPress={()=>switchTo(page)} style={{height:48}}>
-    <View class="items-center justify-center" style={{height:36,borderRadius:18,backgroundColor:page===tab()?theme().surface:"transparent"}}><Text style={{fontSize:13,fontWeight:500,color:page===tab()?theme().accent:theme()["text-secondary"]}}>{t(["noteTree","outline","tags"][i])}</Text></View>
+   {tabs.map((page,i)=><View class="flex-1 justify-center" role="button" focusable focusVisibleStyle={ring(2)} accessibilityLabel={t(["noteTree","outline","tags"][i])} onPress={()=>switchTo(page)} style={{minHeight:48}}>
+    <View class="items-center justify-center" style={{minHeight:36,borderRadius:18,backgroundColor:page===tab()?theme().surface:"transparent"}}><Text style={{fontSize:13,fontWeight:500,color:page===tab()?theme().accent:theme()["text-secondary"]}}>{t(["noteTree","outline","tags"][i])}</Text></View>
    </View>)}
   </View>}
   {failed()&&<Button variant="text" label={t("cannotRevealTheCurrentNote")} press={reveal}/>}
-  {tab()==="outline"?<Scroll class="flex-1">{p.outline()}</Scroll>:entries().length?<StreamList rows={entries()} render={render} identify={item=>item.key} estimatedItemSize={rowHeight()} bind={move=>scroll=move} onStart={()=>edge(true)} onEnd={()=>edge(false)} onVisible={mark}/>:
+  {tab()==="outline"?<Scroll smoothWheel class="flex-1">{p.outline()}</Scroll>:entries().length?<StreamList rows={entries()} render={render} identify={item=>item.key} estimatedItemSize={rowHeight()} bind={move=>scroll=move} onStart={()=>edge(true)} onEnd={()=>edge(false)} onVisible={mark}/>:
    <View class="flex-1">{(tab()==="tags"||!!query())&&<Text style={{fontSize:13,color:theme()["text-muted"]}}>{t(tab()==="tags"?query()?"noMatchingTags":"noTagsYet":"noMatchingNotes")}</Text>}</View>}
   {tab()==="documents"&&<>
    {!!p.importError&&<Text role="alert" style={{fontSize:13,color:theme().danger}}>{p.importError}</Text>}

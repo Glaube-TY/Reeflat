@@ -1,9 +1,9 @@
+import {showForm} from "../../../apps/ui/FormRequests";
 import {View,Text,Scroll,signal,windowSize,effect,untracked,type ViewRef} from "nsh";
 import {translate} from "../i18n/messages.mts";
 import {allocate} from "../../../apps/ui/workbench";
 import {Group,SettingSelect,Toggle,closeDialog} from "../../../apps/ui/SettingsControls";
 import {Button,shellTitlebar} from "../../../apps/ui/ShellControls";
-import {presentLayer} from "../../../apps/ui/LayerHost";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {noteDefaults,noteFields,noteTypography,preferenceChanges,type NotesSettings} from "./preferences";
 import type {NotesClient,NotesSettingsSnapshot} from "./client";
@@ -41,14 +41,14 @@ export function noteSettings(trigger:ViewRef,prefs:NotePreferences,locale:"zh"|"
  let close:ViewRef;
  const width=()=>Math.max(0,Math.min(520,windowSize().width-24)),size=touch?48:32;
  void check();
- presentLayer({key:"note-settings",kind:"modal",placement:"center",titlebar:shellTitlebar(),
+ showForm({key:"note-settings",titlebar:shellTitlebar(),
   beforeClose:()=>!changes.busy()&&!changes.blocked(),initialFocus:()=>close?.focus(),returnFocus:()=>requestAnimationFrame(()=>trigger.focus()),
   content:()=><View role="dialog" accessibilityLabel={t("noteSettings")} style={{width:width(),maxHeight:Math.max(0,windowSize().height-shellTitlebar()-40),backgroundColor:theme().canvas,borderRadius:parseFloat(theme()["dialog-radius"]),overflow:"hidden"}}>
    <View class="flex-row items-center" style={{paddingLeft:20,paddingRight:12,minHeight:54}}>
     <Text role="header" style={{flex:1,fontSize:16,fontWeight:600,color:theme().text}}>{t("noteSettings")}</Text>
     <Button bind={node=>close=node} variant="icon" icon="reeflat-close" label={zh?"关闭":"Close"} height={size} width={size} color={theme()["text-secondary"]} press={closeDialog}/>
    </View>
-   <Scroll style={{flexShrink:1}}><View style={{width:width(),gap:16,paddingHorizontal:16,paddingBottom:16}}>
+   <Scroll smoothWheel style={{flexShrink:1}}><View style={{width:width(),gap:16,paddingHorizontal:16,paddingBottom:16}}>
     {failed()&&<View class="flex-row items-center flex-wrap" style={{gap:8}}>
      <Text role="alert" style={{color:theme().danger}}>{changes.blocked()?t("saveUnconfirmedYourInputIsKept"):zh?"无法读取设置":"Could not load settings"}</Text>
      <Button label={t("checkState")} disabled={checking()} press={check}/>

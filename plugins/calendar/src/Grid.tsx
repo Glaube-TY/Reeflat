@@ -59,12 +59,13 @@ function Month(p:{grid:Grid;month:number;width:number;mini:boolean;multi:boolean
    return count||g.more.has(key)?visible*23+(count>visible||g.more.has(key)?19:0)+10:0;
   }));
  }));
- const rowHeight=(index:number)=>p.mini?p.multi?(g.touch?46:42):Math.max(44,Math.floor(p.width/8.7)):Math.max(40,(g.height-26-extra().reduce((a,b)=>a+b,0))/weeks().length)+extra()[index];
+ const miniHeight=()=>p.multi?(g.touch?46:42):Math.max(44,Math.floor(p.width/8.7));
+ const monthHeight=()=>p.mini?undefined:g.height;
  function week(days:(number|null)[],index:number){
   const cells=days.map(day=>day&&monthStart(day)===p.month?day:null);
   const lists=cells.map(day=>day?g.days.get(dateInput(day))??[]:[]);
   const bars=p.mini?[]:segments(lists);
-  return <View class="flex-row" style={{height:rowHeight(index)}}>
+  return <View class="flex-row" style={{minHeight:p.mini?miniHeight():(g.touch?44:40)+extra()[index],flexGrow:p.mini?0:1}}>
    {cells.map((day,i)=>{
     let node:ViewRef;
     const key=day?dateInput(day):"",count=g.counts.get(key)??0,visible=Math.min(2,lists[i].length),more=g.more.has(key);
@@ -82,7 +83,7 @@ function Month(p:{grid:Grid;month:number;width:number;mini:boolean;multi:boolean
    </View>)}
   </View>;
  }
- return <View style={{width:p.width}}>
+ return <View style={{width:p.width,minHeight:monthHeight()}}>
   {p.mini&&<Text style={{fontSize:14,fontWeight:600,textAlign:"center",lineHeight:40,color:theme().text}}>{g.locale==="zh"?"一 二 三 四 五 六 七 八 九 十 十一 十二".split(" ")[Math.floor(p.month/100)%100-1]+"月":months[Math.floor(p.month/100)%100-1]}</Text>}
   <View class="flex-row">{indexes(7).map(i=><View class="items-center justify-center" style={{width:size(),height:p.mini&&p.multi?20:26,borderBottomWidth:1,borderRightWidth:1,borderColor:border()}}>
    <Text style={{fontSize:small,fontWeight:600,color:theme().text}}>{weekday(i,g.locale==="zh")}</Text>
@@ -101,7 +102,7 @@ export function MonthView(p:Grid&{year:boolean}){
    indexes(offset).reduce((total,i)=>total+66+monthWeeks(dayNumber(date)+i*100).length*Math.max(44,Math.floor(size/8.7)),0);
   requestAnimationFrame(()=>scroll?.scrollTo({y:top,animated:false}));
  });
- return <Scroll ref={node=>scroll=node} style={{flex:1}}><View class="flex-row" style={{flexWrap:"wrap"}}>
+ return <Scroll smoothWheel ref={node=>scroll=node} style={{flex:1}}><View class="flex-row" style={{flexWrap:"wrap"}}>
   {indexes(p.year?12:1).map(index=><View style={{paddingHorizontal:columns()>1?15:0,paddingBottom:columns()>1?14:0}}>
    <Month grid={p} month={dayNumber(p.span.start)+index*100} width={width()} mini={p.year} multi={columns()>1}/>
   </View>)}
@@ -134,7 +135,7 @@ export function Timeline(p:Grid&{week:boolean}){
  function reveal(index:number,top?:number){
   const left=axis+width()*index;
   if(left<x||left+width()>x+p.width)horizontal?.scrollTo({x:Math.max(0,left-axis),animated:false});
-  if(top!==undefined&&(top<y||top+minimum>y+p.height-170))vertical?.scrollTo({y:Math.max(0,top-60),animated:false});
+  if(top!==undefined&&(top<y||top+minimum>y+viewport))vertical?.scrollTo({y:Math.max(0,top-60),animated:false});
  }
  function column(day:ReturnType<typeof days>[number],index:number,part:"heading"|"all"|"backdrop"|"time"){
   const date=day.date,weekdayIndex=(date.getDay()+6)%7,current=()=>dayKey(date)===dayKey(now());
@@ -159,7 +160,7 @@ export function Timeline(p:Grid&{week:boolean}){
     return <View ref={node=>trigger=node} focusable role="button" accessibilityLabel={[dayLabel(dayNumber(date),p.locale),block.item.sourceName,entryText(block.item),block.item.title].join(" · ")}
      focusVisibleStyle={ring()} onFocus={()=>reveal(index,block.top)} onPress={()=>p.show(date,trigger)}
      style={{position:"absolute",left:2+slot()*block.column,top:block.top,width:slot(),height:block.height}}>
-     <Card item={block.item} height={block.height-1} source={showSource()}/>
+     <Card item={block.item} height={block.height} source={showSource()}/>
     </View>;
    })}
    {current()&&<View style={{position:"absolute",pointerEvents:"none",top:(now().getHours()+now().getMinutes()/60)*hour,left:0,right:0,height:1,backgroundColor:theme().accent}}>
@@ -167,7 +168,7 @@ export function Timeline(p:Grid&{week:boolean}){
    </View>}
   </View>;
  }
- return <Scroll horizontal ref={node=>horizontal=node} onScroll={event=>x=event.offset.x} style={{flex:1}}>
+ return <Scroll smoothWheel horizontal ref={node=>horizontal=node} onScroll={event=>x=event.offset.x} style={{flex:1}}>
   <View style={{width:full(),height:p.height}}>
    <View class="flex-row" style={{borderBottomWidth:headingBorder,borderColor:border()}}><View style={{width:axis}}/>{days().map((day,i)=>column(day,i,"heading"))}</View>
    {lines()>0&&<View class="flex-row" style={{borderBottomWidth:allDayBorder,borderColor:border()}}>
@@ -177,7 +178,7 @@ export function Timeline(p:Grid&{week:boolean}){
      <Card item={bar.item} height={19} source={showSource()}/>
     </View>)}
    </View>}
-   <Scroll ref={node=>vertical=node} contentOffset={{y}} onScroll={event=>{y=event.offset.y;owner?.scrolled(y);}} style={{flex:1}}>
+   <Scroll smoothWheel ref={node=>vertical=node} contentOffset={{y}} onScroll={event=>{y=event.offset.y;owner?.scrolled(y);}} style={{flex:1}}>
     <View class="flex-row" style={{width:full()}}>
      <View style={{width:axis}}>{indexes(24).map(i=><Text style={{fontSize:small,color:muted(),height:hour,paddingLeft:12,borderTopWidth:1,borderColor:border()}}>{String(i).padStart(2,"0")}:00</Text>)}</View>
      <View style={{position:"absolute",pointerEvents:"none",left:axis,top:0,right:0}}>

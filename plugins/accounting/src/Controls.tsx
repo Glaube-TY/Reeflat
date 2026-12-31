@@ -1,9 +1,9 @@
-import {View,Scroll,Text,signal,windowSize,keyboardFrame,type Signal,type ViewRef} from "nsh";
-import {controlColors} from "../../../apps/ui/control-colors";
-import {Input,controlSurface} from "../../../apps/ui/FormControls";
+import {showForm,closeForm,activeRequest} from "../../../apps/ui/FormRequests";
+import {AlertDialog} from "nsh/base";
+import {View,Scroll,Text,signal,windowSize,keyboardFrame,type Signal} from "nsh";
+import {Checkbox,Input,Select as NativeSelect,controlSurface} from "../../../apps/ui/FormControls";
 import type {JSX} from "nsh/jsx-runtime";
-import {anchored} from "../../../apps/ui/DateControls";
-import {layers,layerOpen,presentLayer} from "../../../apps/ui/LayerHost";
+
 import {Button,Icon,ring,run,shellTitlebar} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import type {TextKey,Writes,Invoke} from "./client";
@@ -17,23 +17,23 @@ export const secondary=()=>({fontSize:12.13,lineHeight:18,color:theme()["text-se
 export const categories:TextKey[]=["category.food","category.shopping","category.transport","category.housing","category.health","category.leisure","category.salary","other"];
 export const accountOptions=(rows:Account[])=>rows.map(a=>[a.accountId,a.name+" · "+a.currency] as const);
 export function sheet(ctx:Ledger,key:string,body:(close:()=>void)=>Content,onClose?:()=>void){
- const bottom=ctx.compact(),close=()=>{if(layers.top()?.key===key)void layers.dismiss("programmatic");};
- presentLayer({key,kind:"modal",placement:bottom?"bottom":"center",titlebar:shellTitlebar(),keyboard:true,
+ const bottom=ctx.compact(),close=()=>{if(activeRequest()?.key===key)void closeForm();};
+ showForm({key,sheet:bottom?"bottom":undefined,titlebar:shellTitlebar(),
   beforeClose:()=>!ctx.writes.hasFlight(),returnFocus:onClose,content:()=>
    <View style={{width:Math.min(480,windowSize().width-(bottom?0:48)),maxHeight:Math.round((windowSize().height-keyboardFrame().height-shellTitlebar())*(bottom?.78:1))-(bottom?0:48),
     borderCurve:"continuous",borderRadius:bottom?0:10,borderTopLeftRadius:bottom?20:10,borderTopRightRadius:bottom?20:10,backgroundColor:theme()["dialog-bg"],borderWidth:1,borderColor:theme().border}}>
-    {bottom&&<View style={{width:36,height:4,marginTop:8,alignSelf:"center",backgroundColor:theme()["border-strong"],borderRadius:2}}/>}
-    <Scroll style={{flexShrink:1}}><View style={{padding:bottom?27:35,gap:12}}>{body(close)}</View></Scroll>
+        <Scroll smoothWheel style={{flexShrink:1}}><View style={{padding:bottom?27:35,gap:12}}>{body(close)}</View></Scroll>
    </View>});
 }
 export function confirm(ctx:Ledger,message:string,variant:"primary"|"danger",accept:()=>unknown,label?:string){
- const close=()=>layers.dismiss("programmatic");
- presentLayer({key:"accounting-confirm",kind:"confirm",placement:"center",titlebar:shellTitlebar(),keyboard:true,beforeClose:()=>!ctx.writes.hasFlight(),
- content:()=><View style={{width:Math.min(windowSize().width-48,420),padding:20,gap:20,borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"]}}>
-  <Text style={{fontSize:14,color:theme().text}}>{message}</Text>
-  <Footer><Button height={ctx.touch?44:36} label={ctx.locale==="zh"?"取消":"Cancel"} press={close}/>
-   <Button height={ctx.touch?44:36} variant={variant} label={label??(ctx.locale==="zh"?"确定":"Confirm")} press={async()=>{if(await close())await accept();}}/></Footer>
- </View>});
+ if(ctx.writes.hasFlight())return;
+ run(async()=>{
+  const decision=await AlertDialog.show({title:message,actions:[
+   {id:"cancel",role:"cancel",label:ctx.locale==="zh"?"取消":"Cancel"},
+   {id:"accept",role:variant==="danger"?"destructive":"default",label:label??(ctx.locale==="zh"?"确定":"Confirm")}
+  ]});
+  if(decision.action==="accept"&&!ctx.writes.hasFlight())await accept();
+ });
 }
 export function Title(p:{text:string}){return <Text style={{fontSize:15.87,lineHeight:24,fontWeight:600,color:theme().text}}>{p.text}</Text>;}
 export function Footer(p:{children?:Content}){return <View class="flex-row items-center justify-end" style={{flexWrap:"wrap",gap:8}}>{p.children}</View>;}
@@ -51,44 +51,35 @@ export function Action(p:Common&{press:()=>unknown;primary?:boolean;row?:boolean
  </View>;
 }
 export function Select(p:Common&{pagedAccounts?:string[];value:string;options:readonly (readonly [string,string])[];change:(value:string)=>void}){
- let anchor:ViewRef;
- function open(){
-  if(p.pagedAccounts)p.ctx.retainAccounts(p.pagedAccounts);
-  void anchored(anchor,"accounting-select",264,close=><>{p.options.map(([value,label])=>
-   <Button alignStart variant="ghost" label={label} selected={value===p.value} height={p.ctx.touch?44:36} press={()=>{close();p.change(value);}}/>)}{p.pagedAccounts&&<Pager ctx={p.ctx} page={p.ctx.accountPage}/>}</>);
- }
- return <View ref={node=>anchor=node} focusable role="button" accessibilityLabel={p.label} disabled={p.disabled} focusVisibleStyle={ring()} onPress={open}
-  class="flex-row items-center" style={{...controlSurface(p.soft),height:p.ctx.touch?48:36,paddingHorizontal:10,borderRadius:parseFloat(theme()["select-radius"]),backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft?"surface-soft":"input-bg"]}}>
-  <Text style={{flex:1,fontSize:14,color:p.disabled?theme()["text-muted"]:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{p.options.find(pair=>pair[0]===p.value)?.[1]??""}</Text>
-  <View style={{opacity:p.disabled?Number(theme()["disabled-opacity"]):1}}><Icon name="reeflat-chevron-down" size={14} color={theme()["text-secondary"]}/></View>
- </View>;
+ return <NativeSelect accessibilityLabel={p.label} disabled={p.disabled} value={p.value}
+  items={p.options.map(([value,title])=>({value,title}))} onChange={({value})=>{if(value!==null)p.change(value);}}
+  onOpen={()=>{if(p.pagedAccounts)p.ctx.retainAccounts(p.pagedAccounts);}}
+  header={p.pagedAccounts&&<Pager ctx={p.ctx} page={p.ctx.accountPage}/>}
+  style={{...controlSurface(p.soft),backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft?"surface-soft":"input-bg"]}}
+  trigger={<View class="flex-row items-center" style={{minHeight:p.ctx.touch?48:36,paddingHorizontal:10}}>
+   <Text style={{flex:1,fontSize:14,color:p.disabled?theme()["text-muted"]:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{p.options.find(pair=>pair[0]===p.value)?.[1]??""}</Text>
+   <Icon name="reeflat-chevron-down" size={14} color={theme()["text-secondary"]}/>
+  </View>}/>;
 }
 export function Edit(p:Common&{value:string;change:(value:string)=>void;limit?:number;decimal?:boolean;large?:boolean;placeholder?:string;focus?:boolean;options?:string[];submit?:()=>unknown}){
- const focused=signal(false),key="ledger-categories-"+p.label;
- const active=()=>!p.disabled&&(focused()||!!p.options&&layerOpen(key));
- let anchor:ViewRef,group:ViewRef;
  const height=()=>p.large?52:p.ctx.touch?48:36;
- function suggest(){
-  if(!p.options)return;
-  void anchored(anchor,key,"anchor",close=><>{p.options?.filter(name=>name.toLowerCase().includes(p.value.trim().toLowerCase())).map(name=>
-   <Button alignStart height={p.ctx.touch?44:36} variant="ghost" label={name} press={()=>{p.change(name);close();}}/>)}</>,group);
- }
- return <View ref={node=>group=node} class="flex-row items-center" style={{...controlSurface(),height:height(),borderColor:theme()[active()?"input-focus-border":p.soft?"border-soft":"input-border"],backgroundColor:theme()[p.disabled?"input-disabled-bg":p.soft&&!active()?"surface-soft":"input-bg"]}}>
-  <Input variant="joined" ref={node=>{anchor=node;if(node&&p.focus)requestAnimationFrame(()=>node.focus());}} value={p.value} accessibilityLabel={p.label} disabled={p.disabled}
-   keyboardType={p.decimal?"decimal-pad":"default"} placeholder={p.placeholder} maxLength={p.limit??64} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)}
-   onChange={event=>p.change(event.value)} onSubmit={()=>p.submit?.()} onCompositionChange={event=>layers.composition(event.composing)}
-   style={{flex:1,height:height(),fontSize:p.large?26.13:14,paddingHorizontal:10,color:p.disabled?theme()["text-muted"]:theme().text,placeholderColor:theme()["text-muted"],fontVariant:p.decimal?"tabular-nums":undefined}}/>
-  {p.options&&<Button variant="icon" size={14} icon="reeflat-chevron-down" height={height()} width={p.ctx.touch?44:28} disabledColor={theme()["text-muted"]} disabled={p.disabled} label={p.label} press={suggest}/>}
+ const field=<Input value={p.value} accessibilityLabel={p.label} disabled={p.disabled} autoFocus={p.focus}
+  keyboardType={p.decimal?"decimal-pad":"default"} placeholder={p.placeholder} maxLength={p.limit??64}
+  onChange={event=>p.change(event.value)} onSubmit={()=>p.submit?.()}
+  style={{...controlSurface(p.soft),minHeight:height(),fontSize:p.large?26.13:14,paddingHorizontal:10,color:p.disabled?theme()["text-muted"]:theme().text,fontVariant:p.decimal?"tabular-nums":undefined}}/>;
+ if(!p.options?.length)return field;
+ return <View class="flex-row items-center" style={{gap:4}}>
+  <View class="flex-1">{field}</View>
+  <NativeSelect accessibilityLabel={p.label+"…"} disabled={p.disabled} value={p.options.includes(p.value)?p.value:null}
+   items={Array.from(new Set(p.options)).filter(title=>title.length<=(p.limit??64)).map(title=>({title,value:title}))}
+   onChange={({value})=>{if(value!==null&&!p.disabled)p.change(value);}}
+   trigger={<View class="items-center justify-center" style={{width:p.ctx.touch?48:32,minHeight:height()}}><Icon name="reeflat-chevron-down" size={14} color={theme()["text-secondary"]}/></View>}/>
  </View>;
 }
 export function Check(p:Common&{value:boolean;change:(value:boolean)=>void}){
- const fill=()=>controlColors(theme()).accentFill;
- return <View role="checkbox" focusable accessibilityLabel={p.label} accessibilityState={{checked:p.value}} disabled={p.disabled} focusVisibleStyle={ring()} onPress={()=>p.change(!p.value)}
-  class="flex-row items-center" style={{minHeight:p.ctx.touch?44:22,gap:8}}>
-  <View class="items-center justify-center" style={{width:16,height:16,borderRadius:4,borderCurve:"continuous",borderWidth:1,borderColor:p.value?fill().background:theme()["text-muted"],backgroundColor:p.value?fill().background:theme()["input-bg"]}}>
-   {p.value&&<Icon name="reeflat-check" size={14} color={fill().color}/>}
-  </View><Text style={{fontSize:14,color:theme().text}}>{p.label}</Text>
- </View>;
+ return <Checkbox accessibilityLabel={p.label} checked={p.value} disabled={p.disabled} onChange={event=>p.change(event.checked)} style={{minHeight:p.ctx.touch?48:22}}>
+  <Text style={{fontSize:14,color:theme().text}}>{p.label}</Text>
+ </Checkbox>;
 }
 export function Disclosure(p:Common&{children?:Content;expanded?:Signal<boolean>}){
  const open=p.expanded??signal(false);

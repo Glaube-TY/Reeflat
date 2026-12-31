@@ -1,12 +1,11 @@
 import {View,Text,signal,computed,cleanup,effect,untracked,host,type ViewRef} from "nsh";
 import {translate as message} from "../../../../apps/ui/language";
-import {layerOpen} from "../../../../apps/ui/LayerHost";
 import {Input} from "../../../../apps/ui/FormControls";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
-import {Icon,ring} from "../../../../apps/ui/ShellControls";
+import {Icon,ring,Commands,CommandButton} from "../../../../apps/ui/ShellControls";
 import {coldIndicator,resourceDisplay,type ResourceDisplay} from "../../../../apps/ui/shared-controls";
-import {ResourceList,ResourceTool,resourceMenu,displayActions,resourceWindow,type ResourceCursor,type ResourceRow} from "../../../../apps/ui/ResourceControls";
+import {ResourceList,ResourceTool,displayActions,resourceWindow,type ResourceCursor,type ResourceRow} from "../../../../apps/ui/ResourceControls";
 import {resourceRead,resourceObject} from "../../../../sdk/plugin/resource-client";
 import {translate} from "../../i18n/messages.mts";
 import {createFilesClient,type FilesPage,type FilesRow} from "../client";
@@ -59,7 +58,7 @@ export function FilesView(p:ViewProps){
   const term=query().toLocaleLowerCase();
   return tree()?loadedTree(branches(),expanded(),term):page()?.items??[];
  });
- let filter:Pick<ViewRef,"focus">,rootFocused=false,root:ViewRef,cursor:ResourceCursor|undefined,prefs:{state:string;value:Record<string,unknown>}|undefined;
+ let filter:Pick<ViewRef,"focus">,cursor:ResourceCursor|undefined,prefs:{state:string;value:Record<string,unknown>}|undefined;
  let live=true,deferred=false,controller=new AbortController();
  const showList=computed(()=>!!page()?.bound&&(tree()||visible().length>0));
  const restore=(id:string)=>requestAnimationFrame(()=>requestAnimationFrame(()=>{if(current())cursor?.focus(id);}));
@@ -205,10 +204,9 @@ export function FilesView(p:ViewProps){
    clear();deferred=true;await save({parent:""});
   });
  }
- async function settings(node:ViewRef,point?:{x:number;y:number}){
-  const box=await node.measure();if(!box||!current()||busy()||layerOpen("workbench-menu"))return;
+ function settings(){
   const blocked=busy()||!writable(),folder=page();
-  resourceMenu(node,point??{x:box.pagePosition.x,y:box.pagePosition.y+(node===root?0:box.bounds.size.height+4)},[
+  return [
    ...displayActions(display(),p.locale,blocked||!prefs,patch=>work(async()=>{await save(patch);deferred=true;},"cannotSaveSettings")),
    {label:t("chooseFolder"),icon:"reeflat-files",disabled:blocked,press:()=>bind("choose")},
    {label:t("hideShortcutsLnkUrl"),checked:folder?.hideWindowsShortcutFiles??false,disabled:blocked||!folder?.bound,press:()=>work(async()=>{
@@ -216,16 +214,15 @@ export function FilesView(p:ViewProps){
     await invoke("options",{state:folder!.state,hideWindowsShortcutFiles:!folder!.hideWindowsShortcutFiles});clear();deferred=true;
    })},
    {label:t("disconnectFolder"),divider:true,disabled:blocked||!folder?.bound,press:()=>bind("disconnect")}
-  ],p.locale,touch());
+  ];
  }
  function action(label:string,press:()=>void,disabled=false){
   return <View role="button" accessibilityLabel={label} focusable disabled={disabled} onPress={press} focusVisibleStyle={ring()} class="justify-center" style={{height:touch()?44:36,opacity:disabled?.5:1}}>
    <Text style={{color:theme().accent,fontSize:12.133}}>{label}</Text>
   </View>;
  }
- return <View class="flex-1" accessibilityLabel={t("folderContents")} ref={node=>root=node} focusable focusVisibleStyle={ring()} style={{padding:6,gap:4,backgroundColor:theme().surface}}
-  onTouchStartCapture={event=>{if(event.pointerType==="touch")touch.set(true);}}
-  onFocus={()=>rootFocused=true} onBlur={()=>rootFocused=false} onContextMenu={event=>void settings(root,event.pagePosition)} captureKeys={["shift+f10"]} onKeyDown={event=>{if(rootFocused&&(event.key==="ContextMenu"||event.key==="F10"&&event.modifiers.shift))void settings(root);}}>
+ return <Commands source="panel" fill disabled={busy()||!p.available} items={settings} locale={p.locale}><View class="flex-1" accessibilityLabel={t("folderContents")} focusable focusVisibleStyle={ring()} style={{padding:6,gap:4,backgroundColor:theme().surface}}
+  onTouchStartCapture={event=>{if(event.pointerType==="touch")touch.set(true);}}>
   <View onLayout={event=>width.set(event.bounds.size.width)} style={{flexDirection:wide()?"row":"column",gap:wide()?16:4,paddingHorizontal:4,paddingBottom:8,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
    <View class="flex-row items-center" style={{flex:wide()?1:undefined,gap:4,height:control()}}>
     <ResourceTool label={t("parentFolder")} icon="reeflat-parent-folder" touch={touch()} disabled={!parent()||busy()} press={()=>void navigate(parent().split("/").slice(0,-1).join("/"))}/>
@@ -237,7 +234,7 @@ export function FilesView(p:ViewProps){
       </View>)}
     </View>
     <ResourceTool label={t("refresh")} icon="reeflat-refresh" touch={touch()} disabled={busy()} press={reload}/>
-    <ResourceTool label={t("folderSettings")} icon="reeflat-settings" touch={touch()} press={node=>void settings(node)}/>
+    <CommandButton label={t("folderSettings")} icon="reeflat-settings" items={settings} locale={p.locale} disabled={busy()||!p.available}/>
    </View>
    <View class="flex-row items-center" style={{flex:wide()?1:undefined,gap:4,height:control()}}>
     <View class="flex-row flex-1 items-center" style={{gap:6,height:control(),paddingHorizontal:10,borderWidth:1,borderRadius:6,borderColor:"transparent",backgroundColor:theme()["surface-soft"]}}
@@ -262,5 +259,5 @@ export function FilesView(p:ViewProps){
     {p.available&&page()&&!page()!.bound?action(t("chooseFolder2"),()=>bind("choose"),busy()||p.readOnly):
      <Text style={{fontSize:12.133,color:theme()["text-secondary"]}}>{!p.available?t("unavailable"):cold()?t("loading"):busy()?"":page()?t("noFilesFound"):""}</Text>}
    </View>}
- </View>;
+ </View></Commands>;
 }

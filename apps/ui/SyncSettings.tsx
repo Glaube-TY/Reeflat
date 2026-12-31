@@ -1,5 +1,5 @@
+import {showForm} from "./FormRequests";
 import {View,Scroll,windowSize,signal,effect,cleanup,type ViewRef} from "nsh";
-import {presentLayer} from "./LayerHost";
 import {shellTitlebar,Button,confirmAction} from "./ShellControls";
 import {allocate,invoke,updateSyncAttention,type SyncNotice} from "./workbench";
 import {Group,native,Pill,Warning,Row,SettingSwitch,Field,Label,Segments,message,dialog,closeDialog,localTime,copyText,type Page,type SettingsScope} from "./SettingsControls";
@@ -75,8 +75,8 @@ async function maintenance(scope:SettingsScope){
  const admin=()=>status().role==="hub"&&status().canManage;
  const blocked=()=>!!(status().members?.some(member=>member.state==="waiting")||status().pending||status().unknown||status().conflicts);
  await refresh();
- presentLayer({key:"maintenance",kind:"modal",placement:"center",titlebar:shellTitlebar(),beforeClose:()=>!busy(),content:()=> <View role="dialog" accessibilityLabel={t("sync.maintenance")} style={{width:Math.min(560,windowSize().width-48),maxHeight:windowSize().height-120,paddingHorizontal:20,paddingVertical:16,borderRadius:10,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme()["dialog-bg"]}}>
-  <Scroll style={{flexShrink:1}}><View style={{gap:16,width:Math.min(518,windowSize().width-90)}}>
+ showForm({key:"maintenance",titlebar:shellTitlebar(),beforeClose:()=>!busy(),content:()=> <View role="dialog" accessibilityLabel={t("sync.maintenance")} style={{width:Math.min(560,windowSize().width-48),maxHeight:windowSize().height-120,paddingHorizontal:20,paddingVertical:16,borderRadius:10,borderWidth:1,borderColor:theme()["border-soft"],backgroundColor:theme()["dialog-bg"]}}>
+  <Scroll smoothWheel style={{flexShrink:1}}><View style={{gap:16,width:Math.min(518,windowSize().width-90)}}>
   <View style={{alignItems:"flex-start",paddingVertical:8,gap:8,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
    <Label bold text={status().stage?heading():""}/>
    <Button variant="text" height={scope.seed.mobile?44:24} fontSize={12} color={theme()["text-secondary"]} disabled={busy()} label={t("sync.refresh")} press={refresh}/>

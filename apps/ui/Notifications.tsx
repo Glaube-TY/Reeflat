@@ -1,15 +1,15 @@
-import {Image,Text,safeAreaInsets,keyboardFrame,View,signal,cleanup,windowSize,effect,untracked,type ViewRef} from "nsh";
+import {showForm,closeForm,activeRequest,type FormRequest} from "./FormRequests";
+import {Overlay,lifecycle,Image,Text,safeAreaInsets,keyboardFrame,View,signal,cleanup,windowSize,effect,untracked,type ViewRef} from "nsh";
+import {Button,Toast,ToastStack} from "nsh/base";
 import {StreamList} from "./StreamList";
 import {appearanceTokens as tokens,semanticIcons} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {actionFailureText} from "./feedback-copy";
-import {layers,modalActive,presentLayer} from "./LayerHost";
 import {sessionProjection} from "./workbench";
 import {touch} from "./FormControls";
-import {instantFeedback,notificationCenter,noticeRevision,type Feed,type Notice,type NoticeInvoke,type NoticeRoute} from "./notification-feed";
+import {createFeedback,notificationCenter,noticeRevision,type Feed,type Notice,type NoticeInvoke,type NoticeRoute} from "./notification-feed";
 
-const feedbackEpoch=signal(0);
-export const feedback=instantFeedback(()=>feedbackEpoch.set(feedbackEpoch()+1));
+export const feedback=createFeedback();
 const feedNames={pending:"notificationPending",upcoming:"notificationUpcoming",history:"notificationHistory"} as const;
 const delivery:Record<string,string>={accepted:"reminderDelivered",unknown:"systemDeliveryUnconfirmed",unavailable:"systemNotificationUnavailableReminderKept",failed:"systemNotificationFailed",missed:"reminderTimePassed","permission-denied":"systemNotificationPermissionDenied",dispatching:"submitting"};
 const targetSize=()=>touch()?48:44;
@@ -26,40 +26,61 @@ export function clockLabel(locale:Language,stamp:number){
 }
 export function FeedbackHost(props:{locale:Language;titlebar?:number;mobile?:boolean}){
  const safe=safeAreaInsets();
- const visible=()=>{feedbackEpoch();return feedback.visible();};
- return <View class="absolute" importantForAccessibility={modalActive()?"no-hide-descendants":"auto"} accessibilityState={{disabled:modalActive()}} style={{pointerEvents:"box-none",...(props.mobile?{bottom:Math.max(64+safe().bottom,keyboardFrame().height+8)}:{top:(props.titlebar??0)+16}),right:16,gap:8,width:Math.min(parseFloat(tokens()["toast-width"]),Math.max(0,windowSize().width-32))}}>
- {visible().map(entry=><View class="flex-row items-center" onMouseEnter={()=>feedback.pause(entry.id,"hover",true)} onMouseLeave={()=>feedback.pause(entry.id,"hover",false)}
-  style={{boxShadow:tokens()["toast-shadow"],backgroundColor:entry.tone==="error"?tokens()["danger-soft"]:tokens()["alert-bg"],borderColor:tokens()["alert-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["alert-radius"]),paddingVertical:12,paddingHorizontal:16,gap:12}}>
-  <Text class="flex-1" style={{fontSize:14,color:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}>{entry.key?.startsWith("action-")?actionFailureText(props.locale,entry.text):entry.text}</Text>
-  {entry.action&&<View testID="feedback-action" role="button" focusable focusVisibleStyle={outline()} class="items-center justify-center" style={{minWidth:targetSize(),minHeight:targetSize()}} accessibilityLabel={entry.action.label} onFocus={()=>feedback.pause(entry.id,"focused",true)} onBlur={()=>feedback.pause(entry.id,"focused",false)} onPress={()=>{feedback.close(entry.id);entry.action?.run();}}><Text style={{fontSize:14,color:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}>{entry.action.label}</Text></View>}
-  <View class="items-center justify-center" style={{width:targetSize(),height:targetSize(),borderRadius:parseFloat(tokens()["button-radius"])}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} role="button" focusable focusVisibleStyle={outline()} accessibilityLabel={translate(props.locale,"sdk.dismissNotification")} onFocus={()=>feedback.pause(entry.id,"focused",true)} onBlur={()=>feedback.pause(entry.id,"focused",false)} onPress={()=>feedback.close(entry.id)}>
-   <Image src={semanticIcons()["reeflat-close"]} style={{width:16,height:16,tintColor:entry.tone==="error"?tokens().danger:tokens()["alert-text"]}}/>
-  </View>
- </View>)}</View>;
+ let expanded=false,focused=false;
+ effect(()=>{
+  if(lifecycle()!=="active"||!feedback.ticking())return;
+  untracked(()=>feedback.advance(true));
+  const timer=setInterval(()=>feedback.advance(expanded||focused),100);
+  return ()=>clearInterval(timer);
+ });
+ return <Overlay style={{pointerEvents:"box-none",...(props.mobile?{bottom:Math.max(64+safe().bottom,keyboardFrame().height+8)}:{top:(props.titlebar??0)+16}),right:16,width:Math.min(parseFloat(tokens()["toast-width"]),Math.max(0,windowSize().width-32))}}>
+  <ToastStack placement={props.mobile?"bottomRight":"topRight"} motion={feedback.motion} closeOnEscape={false}
+   onExpandedChange={event=>expanded=event.expanded} onFocusIn={()=>focused=true} onFocusOut={()=>focused=false}>
+   <Each of={feedback.mounted()} key={entry=>entry.id}>{entry=>{
+    const message=()=>entry().key.startsWith("action-")?actionFailureText(props.locale,entry().text):entry().text;
+    const color=()=>entry().tone==="error"?tokens().danger:tokens()["alert-text"];
+    const ending=()=>entry().status==="ending";
+    return <Toast class="flex-row items-center" role={entry().tone==="error"||entry().tone==="warning"?"alert":"status"}
+     accessibilityLabel={message()} transitionStatus={entry().status} startingClass="opacity-0" endingClass="opacity-0" swipingClass="transition-none"
+     onDismissRequest={()=>feedback.close(entry().id)}
+     style={{transitionProperty:"opacity",transitionDuration:140,transitionTimingFunction:"ease-out",boxShadow:tokens()["toast-shadow"],backgroundColor:entry().tone==="error"?tokens()["danger-soft"]:tokens()["alert-bg"],borderColor:tokens()["alert-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["alert-radius"]),paddingVertical:12,paddingHorizontal:16,gap:12}}>
+     <Text class="flex-1" style={{fontSize:14,color:color()}}>{message()}</Text>
+     {entry().action&&<Button testID="feedback-action" disabled={ending()} focusVisibleStyle={outline()} class="items-center justify-center"
+      style={{minWidth:targetSize(),minHeight:targetSize()}} accessibilityLabel={entry().action?.label} onPress={()=>feedback.activate(entry())}>
+      <Text style={{fontSize:14,color:color()}}>{entry().action?.label}</Text>
+     </Button>}
+     <Button class="items-center justify-center" disabled={ending()} style={{width:targetSize(),height:targetSize(),borderRadius:parseFloat(tokens()["button-radius"])}}
+      hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} focusVisibleStyle={outline()} accessibilityLabel={translate(props.locale,"sdk.dismissNotification")} onPress={()=>feedback.close(entry().id)}>
+      <Image src={semanticIcons()["reeflat-close"]} style={{width:16,height:16,tintColor:color()}}/>
+     </Button>
+    </Toast>;
+   }}</Each>
+  </ToastStack>
+ </Overlay>;
 }
 type LocateNotice=(jobId:string,permitted?:()=>boolean)=>Promise<void>;
 const centers=new WeakMap<object,LocateNotice>();
 async function locateNotice(entry:object,jobId:string,permitted?:()=>boolean){
  if(!centers.has(entry))await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
  const locate=centers.get(entry);
- const visible=()=>layers.top()===entry&&(!permitted||permitted());
+ const visible=()=>activeRequest()===entry&&(!permitted||permitted());
  if(!locate||!visible())throw Error("cancelled");
  await locate(jobId,visible);
 }
 export async function presentNotificationCenter(options:{locale:Language;trigger?:ViewRef;compact?:boolean;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke;permitted?:()=>boolean}){
  const key="notification-center";
- const previous=layers.top();
+ const previous=activeRequest();
  if(previous?.key===key){
   if(options.highlight)return locateNotice(previous,options.highlight,options.permitted);
   if(options.permitted)return;
-  await layers.dismiss("programmatic");return;
+  await closeForm();return;
  }
  const measured=await options.trigger?.measure();
- if(layers.top()!==previous||!measured&&!options.compact||options.permitted&&!options.permitted())throw Error("cancelled");
- const entry:Parameters<typeof presentLayer>[0]={key,kind:options.compact?"modal":"popover",placement:options.compact?"bottom":"anchor-side",
-  anchor:measured?{...measured.pagePosition,...measured.bounds.size}:undefined,
+ if(activeRequest()!==previous||!measured&&!options.compact||options.permitted&&!options.permitted())throw Error("cancelled");
+ const entry:FormRequest={key,sheet:options.compact?"bottom":undefined,side:"right",
+  anchor:options.compact?undefined:options.trigger,
   returnFocus:()=>options.trigger?.focus(),content:()=><NotificationCenter {...options} bind={locate=>centers.set(entry,locate)}/>};
- presentLayer(entry);
+ showForm(entry);
  if(options.highlight)await locateNotice(entry,options.highlight,options.permitted);
 }
 type NoticeCell={key:string;feed:Feed;kind:"heading"|"row"|"next"|"previous";notice?:Notice;group?:string};
@@ -173,11 +194,11 @@ export function NotificationCenter(props:{locale:Language;compact?:boolean;highl
  }
  const retry=()=><View class="flex-row items-center" style={{gap:8}}><Text class="flex-1" role="alert" style={{fontSize:14,color:tokens().danger}}>{t("notificationStateIsUnconfirmedRefreshToCheck")}</Text>{button(t("retry"),()=>void refresh(history()),busy())}</View>;
  const radius=()=>parseFloat(tokens()[props.compact?"mobile-sheet-radius":"popover-radius"]);
- return <View style={{width:Math.min(props.compact?560:400,windowSize().width-(props.compact?0:16)),height:Math.min(windowSize().height*.8,Math.max(240,cells().length*84+80)),paddingBottom:props.compact?Math.max(8,safe().bottom):8,borderWidth:1,borderColor:tokens()["popover-border"],borderRadius:props.compact?0:radius(),borderTopLeftRadius:radius(),borderTopRightRadius:radius(),backgroundColor:tokens()["popover-bg"]}}>
+ return <View testID="notification-surface" style={{width:Math.min(props.compact?560:400,windowSize().width-(props.compact?0:16)),height:Math.min(windowSize().height*.8,Math.max(240,cells().length*84+80)),paddingBottom:props.compact?Math.max(8,safe().bottom):8,borderWidth:1,borderColor:tokens()["popover-border"],borderRadius:props.compact?0:radius(),borderTopLeftRadius:radius(),borderTopRightRadius:radius(),backgroundColor:tokens()["popover-bg"]}}>
   <View class="flex-row items-center" style={{paddingLeft:16,paddingRight:8,paddingVertical:4,gap:8,borderBottomWidth:1,borderColor:tokens()["border-soft"]}}>
    <Text class="flex-1" role="header" style={{fontSize:17,fontWeight:600,color:tokens().text}}>{t("notifications")}</Text>
    {button(t(history()?"notificationCurrent":"notificationHistory"),()=>void refresh(!history()))}
-   <View testID="notification-close" class="items-center justify-center" style={{width:targetSize(),height:targetSize(),borderRadius:parseFloat(tokens()["button-radius"])}} role="button" focusable accessibilityLabel={translate(props.locale,"sdk.dismissNotification")} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} focusVisibleStyle={outline()} onPress={()=>void layers.dismiss("programmatic")}>
+   <View testID="notification-close" class="items-center justify-center" style={{width:targetSize(),height:targetSize(),borderRadius:parseFloat(tokens()["button-radius"])}} role="button" focusable accessibilityLabel={translate(props.locale,"sdk.dismissNotification")} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} focusVisibleStyle={outline()} onPress={()=>void closeForm()}>
     <Image src={semanticIcons()["reeflat-close"]} style={{width:18,height:18,tintColor:tokens().text}}/>
    </View>
   </View>

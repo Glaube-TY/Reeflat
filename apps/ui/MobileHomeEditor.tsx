@@ -169,7 +169,7 @@ return <View style={{gap:12,marginTop:8}}><Text style={{fontSize:13,lineHeight:2
  }
  return <View style={{flex:1,backgroundColor:theme().canvas}}>
  <Header locale={p.locale} title={t(compare()?"conflict":"edit")} label={t(compare()?"keep":"save")} back={back} bind={node=>backNode=node} save={submit} disabled={locked()||!!sizeError()||invalid()>=0||(compare()?choice()<0:!dirty()&&!base().conflict)}/>
- <Scroll class="flex-1" ref={node=>scroll=node} onScroll={event=>top=event.offset.y}><View style={{width:windowSize().width,paddingHorizontal:inset(windowSize().width<=360?12:16),paddingTop:8,paddingBottom:16,gap:12}}>
+ <Scroll smoothWheel class="flex-1" ref={node=>scroll=node} onScroll={event=>top=event.offset.y}><View style={{width:windowSize().width,paddingHorizontal:inset(windowSize().width<=360?12:16),paddingTop:8,paddingBottom:16,gap:12}}>
  {!!error()&&<Label text={error()} color={theme().warning}/>}
  {uncertain()&&<Button press={check} label={t("refresh")}/>}
  {(!!sizeError()||invalid()>=0)&&<Label color={theme().danger} text={invalid()>=0?t(sizeError()?"cardOverSize":"invalidCard",invalid()+1):t("overSize")}/>}

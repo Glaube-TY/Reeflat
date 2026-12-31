@@ -1,5 +1,5 @@
 import {cleanup,mount,signal,Text,View} from "nsh";
-import {Input} from "nsh/base";
+import {Input} from "./FormControls";
 import {viewSequence} from "./PluginView";
 import {connectView,type Surface} from "./view-host";
 

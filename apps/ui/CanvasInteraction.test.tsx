@@ -36,8 +36,12 @@ test("画布取消不写，释放保留末帧，单批确认，冲突后回读�
   const mask=()=>app.layout("id:layout-mask")!;
   const batches=()=>count("platform.workspaces.layout.batch");
   await app.waitFor("id:layout-mask");
+  const panelBounds=app.layout("id:panel-frame-p")!;
+  expect([mask().width,mask().height]).toEqual([panelBounds.width-8,panelBounds.height-8]);
   await app.press("id:layout-mask");
   const before=mask().width;
+  await app.wheel("id:layout-mask",{x:82,y:120});
+  expect([mask().width,batches()]).toEqual([before,0]);
   const start={type:"down",target:"id:resize-right",position:{x:15,y:15}} as const;
   const move=(x:number)=>({type:"move" as const,position:{x:x+15,y:15}});
   await app.touch([{id:1,actions:[start,move(12),{type:"cancel"}]}]);
@@ -46,6 +50,8 @@ test("画布取消不写，释放保留末帧，单批确认，冲突后回读�
   await app.keyboard.press("tab");
   await app.touch([{id:5,actions:[start,move(24)]}]);
   await app.waitUntil(()=>mask().width>before+20);
+  await app.touch([{id:5,actions:[move(-24)]}]);
+  await app.waitUntil(()=>mask().width<before-20);
   await app.keyboard.press("escape");
   await app.waitUntil(()=>mask().width===before);
   expect(batches()).toBe(0);

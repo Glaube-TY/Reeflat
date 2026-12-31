@@ -1,4 +1,5 @@
 import { host,signal } from "nsh";
+import {ToastManager,type ToastEntry} from "nsh/base";
 import {streamWindow,type WindowRequest} from "./StreamList";
 export const noticeRevision=signal("");
 export const badgeColors=(tokens:{info:string;"info-soft":string})=>({backgroundColor:tokens["info-soft"],color:tokens.info});
@@ -78,51 +79,57 @@ export function notificationCenter(invoke:NoticeInvoke = invokeNotification) {
 
 type Tone = "info" | "success" | "warning" | "error" | "progress";
 interface ToastOptions {key?:string;tone?:Tone;duration?:number;action?:{label:string;run:()=>void}}
-interface Message {id:number; text:string; options:ToastOptions; remaining:number; started?:number; hover:boolean; focused:boolean; alarm?:ReturnType<typeof setTimeout>}
-export function instantFeedback(changed:()=>void, clock=Date.now, schedule=setTimeout, cancel=clearTimeout) {
-  const entries:Message[]=[]; let counter=0;
-  function pause(entry:Message) {
-    if(entry.alarm!==undefined) cancel(entry.alarm);
-    entry.alarm=undefined;
-    if(entry.started!==undefined) entry.remaining=Math.max(0,entry.remaining-(clock()-entry.started));
-    entry.started=undefined;
-  }
-  function render(notify=true) {
-    entries.forEach((entry,index)=>{
-      if(index>=3||entry.hover||entry.focused){pause(entry);return;}
-      if(entry.started!==undefined||entry.remaining<=0)return;
-      entry.started=clock();entry.alarm=schedule(()=>close(entry.id),entry.remaining);
-    });
-    if(notify)changed();
-  }
-  function close(id:number) {
-    const position=entries.findIndex(entry=>entry.id===id);if(position<0)return;
-    pause(entries[position]);entries.splice(position,1);render();
-  }
-  return {
-    show(text:string, options:ToastOptions={}) {
-      if(!text.trim()||text.length>1024)throw new Error("invalid_notification");
-      let item=options.key?entries.find(entry=>entry.options.key===options.key):undefined;
-      if(!item){
-        const priority=options.key==="workspace-review";
-        if(priority&&entries.length>=32){
-          const oldest=entries.find(entry=>!entry.options.action&&entry.options.tone!=="progress");
-          if(oldest)close(oldest.id);
-        }
-        if(entries.length>=32)return 0;
-        item={id:++counter,text,options,remaining:0,hover:false,focused:false};
-        if(priority)entries.unshift(item);else entries.push(item);
-      }
-      pause(item);item.text=text;item.options={...item.options,...options};
-      const duration=item.options.duration??(item.options.tone==="error"||item.options.tone==="progress"?0:4000);
-      item.remaining=Number.isFinite(duration)?Math.max(0,Math.min(duration,600000)):4000;
-      render();return item.id;
-    },
-    close,
-    pause(id:number,source:"hover"|"focused",active:boolean) {
-      const item=entries.find(entry=>entry.id===id);if(item){item[source]=active;render(false);}
-    },
-    visible:()=>entries.slice(0,3).map(entry=>({id:entry.id,key:entry.options.key,text:entry.text,tone:entry.options.tone??"info",remaining:entry.remaining,action:entry.options.action})),
-    dispose(){for(const entry of entries)pause(entry);entries.length=0;}
-  };
+interface FeedbackContent {key:string;text:string;tone:Tone;timed:boolean}
+interface FeedbackEntry extends FeedbackContent {id:number;status:ToastEntry["status"];action?:ToastOptions["action"]}
+export function createFeedback(){
+ const motion={duration:180,exitDuration:140,expandedGap:8};
+ const manager=new ToastManager(motion);
+ const actions=new Map<number,NonNullable<ToastOptions["action"]>>();
+ const mounted=signal<FeedbackEntry[]>([]),ticking=signal(false);
+ let sequence=0;
+ const content=(entry:ToastEntry)=>entry.value as FeedbackContent;
+ function refresh(){
+  const entries=manager.entries();
+  const priority=(entry:ToastEntry)=>content(entry).key==="workspace-review"?2:actions.has(Number(entry.id))?1:0;
+  const visible=entries.filter(entry=>entry.status!=="ending").sort((left,right)=>priority(left)-priority(right)).slice(-3);
+  const rows=[...entries.filter(entry=>entry.status==="ending"),...visible];
+  mounted.set(rows.map(entry=>({...content(entry),id:Number(entry.id),status:entry.status,action:actions.get(Number(entry.id))})));
+  ticking.set(entries.some(entry=>entry.status!=="present"||content(entry).timed));
+ }
+ function close(id:number){
+  if(!manager.dismiss(String(id)))return false;
+  refresh();
+  return true;
+ }
+ return {
+  motion,mounted,ticking,close,
+  visible:()=>mounted().filter(entry=>entry.status!=="ending"),
+  show(text:string,options:ToastOptions={}){
+   if(!text.trim()||text.length>1024)throw Error("invalid_notification");
+   const current=manager.entries().filter(entry=>entry.status!=="ending");
+   const previous=options.key?current.find(entry=>content(entry).key===options.key):undefined;
+   if(!previous&&current.length>=32){
+    const replaceable=options.key==="workspace-review"&&current.find(entry=>!actions.has(Number(entry.id))&&content(entry).tone!=="progress");
+    if(!replaceable)return 0;
+    manager.dismiss(replaceable.id);
+   }
+   const id=previous?Number(previous.id):++sequence;
+   const tone=options.tone??"info";
+   const duration=options.duration??(tone==="error"||tone==="progress"?0:4000);
+   const timeout=Number.isFinite(duration)?Math.max(0,Math.min(duration,600000)):4000;
+   manager.push(String(id),{text,key:options.key??"",tone,timed:timeout>0},{timeout:timeout||null});
+   if(options.action)actions.set(id,options.action);else actions.delete(id);
+   refresh();
+   return id;
+  },
+  activate({id,action}:FeedbackEntry){
+   if(action&&actions.get(id)===action&&close(id))action.run();
+  },
+  advance(paused:boolean){
+   const update=manager.advance(paused);
+   for(const entry of update.removed)actions.delete(Number(entry.id));
+   if(update.changed)refresh();
+  },
+  dispose(){actions.clear();manager.dispose();}
+ };
 }

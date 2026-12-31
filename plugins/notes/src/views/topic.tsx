@@ -1,9 +1,9 @@
+import {showForm} from "../../../../apps/ui/FormRequests";
 import {View,Text,signal,type ViewRef} from "nsh";
 import {Input} from "../../../../apps/ui/FormControls";
 import {translate} from "../../i18n/messages.mts";
 import {Icon,ring,shellTitlebar} from "../../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
-import {layers,presentLayer} from "../../../../apps/ui/LayerHost";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {DatedNotes} from "./recent";
 
@@ -32,12 +32,12 @@ export function TopicFilters(p:{locale:"zh"|"en";settings:()=>Filters;disabled:b
    if(input()===draft){dirty=!ok;failed.set(!ok);}
    return ok&&!dirty;
   }
-  presentLayer({key:"note-filters",kind:"popover",placement:"anchor",titlebar:shellTitlebar(),anchor:{...bounds.pagePosition,...bounds.bounds.size},initialFocus:()=>firstField?.focus(),returnFocus:()=>trigger.focus(),beforeClose:save,
+  showForm({key:"note-filters",titlebar:shellTitlebar(),anchor:trigger,initialFocus:()=>firstField?.focus(),returnFocus:()=>trigger.focus(),beforeClose:save,
    content:()=><View style={{width:320,padding:12,gap:12,borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme().surface}}>
     {fields.map(([key,caption,hint,limit])=><View style={{gap:4}}>
      <Text style={{color:theme().text,fontSize:14}}>{t(caption)}</Text>
      <Input ref={node=>{if(key==="folder")firstField=node;}} accessibilityLabel={t(caption)} value={input()[key]} maxLength={limit} placeholder={t(hint)} onChange={event=>{dirty=true;failed.set(false);input.set({...input(),[key]:event.value});}}
-      onCompositionChange={event=>{composing=event.composing;layers.composition(composing);}} onBlur={()=>void save()} onSubmit={()=>void save()}
+      onCompositionChange={event=>{composing=event.composing;}} onBlur={()=>void save()} onSubmit={()=>void save()}
       />
     </View>)}
     {failed()&&<Text role="alert" style={{color:theme().danger}}>{t("filtersWereNotSavedCheckTheValues")}</Text>}

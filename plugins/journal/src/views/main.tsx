@@ -1,3 +1,4 @@
+import {showChoices} from "../../../../apps/ui/FormRequests";
 import {Text,Scroll,View,signal,effect,cleanup,untracked,computed,type ViewRef} from "nsh";
 import {coldIndicator} from "../../../../apps/ui/shared-controls";
 import {StreamList,streamWindow,type WindowRequest} from "../../../../apps/ui/StreamList";
@@ -6,9 +7,9 @@ import {translate} from "../../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
 import {Button,Icon,ring} from "../../../../apps/ui/ShellControls";
 import {Segments} from "../../../../apps/ui/SettingsControls";
-import {SidebarSeparator} from "../../../../apps/ui/SharedControls";
+import {ResizablePanelGroup,ResizablePanel} from "nsh/base";
+import {splitterClass,splitterStyle} from "../../../../apps/ui/SharedControls";
 import {allocate,sideWidth} from "../../../../apps/ui/view-resources";
-import {anchored} from "../../../../apps/ui/DateControls";
 import {dayLabel,monthStart,monthEnd,moveDay} from "../../../../apps/ui/date-grid";
 import {editorProtection} from "../../../../apps/ui/view-host";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
@@ -223,10 +224,10 @@ export function JournalView(p:ViewProps){
   finally{restoring.set("");}
  }
  function moods(origin:ViewRef){
-  return anchored(origin,"journal-filter",168,close=><MoodPicker filter value={filter()} t={t} touch={touch} change={value=>{filter.set(value);close();}}/>);
+  return showChoices(origin,"journal-filter",168,close=><MoodPicker filter value={filter()} t={t} touch={touch} change={value=>{filter.set(value);close();}}/>);
  }
  function more(){
-  return anchored(moreButton,"journal-tools",204,close=>{
+  return showChoices(moreButton,"journal-tools",204,close=>{
    let filterOrigin:ViewRef;
    return <>
     <Button alignStart bind={node=>filterOrigin=node} height={bar} variant="ghost" icon="reeflat-filter" label={t("journal.filterByMood")} press={()=>moods(filterOrigin)}/>
@@ -336,19 +337,19 @@ export function JournalView(p:ViewProps){
  }
  return <View class="flex-1" style={{backgroundColor:theme().surface,overflow:"hidden"}} onLayout={event=>width.set(event.bounds.size.width)}>
   {writing()?<View class="flex-1" style={{paddingHorizontal:narrow()?12:20}}>{current()?.full()}</View>:<>
-   {heading()}<View class="flex-row flex-1">
-    <View class="flex-1" style={{backgroundColor:theme().canvas}}>
+   {heading()}<ResizablePanelGroup class="flex-1" handleAccessibilityLabel="journal-sidebar" handleClass={splitterClass} handleStyle={splitterStyle()}>
+    <ResizablePanel minSize={0} style={{backgroundColor:theme().canvas}}>
      <StreamList rows={rows()} identify={row=>row[0].entryId} render={render} estimatedItemSize={156} header={top} footer={bottom} enabled={active()}
       onStart={()=>void step(true)} onEnd={()=>void step()} bind={move=>reading=move} onVisible={id=>{window.mark(id);position=rows().findIndex(row=>row[0].entryId===id);}}/>
-    </View>
-    {!tool()&&!narrow()&&!overview()&&<View style={{width:sidebar.width(),borderLeftWidth:1,borderColor:theme()["border-soft"]}}>
-     <Scroll class="flex-1"><View style={{padding:16}}>
+    </ResizablePanel>
+    <ResizablePanel visible={!tool()&&!narrow()&&!overview()} fixed size={sidebar.width()} minSize={sidebar.min} maxSize={sidebar.max()}
+     onResize={({size})=>void sidebar.commit(size)}>
+     {!tool()&&!narrow()&&!overview()&&<Scroll smoothWheel class="flex-1"><View style={{padding:16}}>
       <JournalCalendar ctx={ctx} today={today} day={day()} counts={counts()} rows={monthDates()} select={calendarDay} change={changeMonth} open={open}/>
       {ready()&&summary()}
-     </View></Scroll>
-     <View class="absolute" style={{left:-4,top:0,bottom:0,width:8,flexDirection:"row"}}><SidebarSeparator name="journal-sidebar" edge="start" container={width()} width={sidebar.width()} min={260} max={420} onResize={sidebar.resize} onCommit={sidebar.commit}/></View>
-    </View>}
-   </View>
+     </View></Scroll>}
+    </ResizablePanel>
+   </ResizablePanelGroup>
   </>}
   {!!notice()&&<View role="status" class="absolute" style={{top:60,right:16,padding:12,borderRadius:8,backgroundColor:theme().surface,borderWidth:1,borderColor:theme().border}}><Text style={{color:theme().text}}>{notice()}</Text></View>}
  </View>;

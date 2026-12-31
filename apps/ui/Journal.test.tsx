@@ -17,7 +17,7 @@ import {journalClient,type Entry} from "../../plugins/journal/src/client";
 import {captureSource} from "../../plugins/capsules/src/Capture";
 import {capsuleClient} from "../../plugins/capsules/src/client";
 
-test("MonthGrid 从周一开始，紧凑模式固定六周，越界留空",()=>{
+test("月度数据从周一开始，可补足六周，越界留空",()=>{
  expect(monthWeeks(10101)[0][0]).toBe(10101);
  expect(monthWeeks(99991201).at(-1)?.[6]).toBe(null);
  expect(monthWeeks(20210201).length).toBe(4);

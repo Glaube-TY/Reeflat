@@ -1,3 +1,5 @@
+import {Commands,Button} from "../ShellControls";
+import {showForm,showChoices} from "../FormRequests";
 import { colorScheme, platform, fontScale, keymap, List, computed, untracked, Image, View, Text, Scroll, signal, effect, cleanup, type ViewRef, type ListRef } from "nsh";
 import {Editor as Surface,type EditorRef,type TextViewImage} from "nsh/base";
 import {documentText} from "./session";
@@ -9,7 +11,6 @@ import { icons } from "../icons";
 import { translate,type Language } from "../language";
 import { sharedDraft } from "../adapters";
 import type {MarkdownEditorOptions,MarkdownEditorProfile,EditorMode} from "../editor-options";
-import {layers,presentLayer} from "../LayerHost";
 import {Preview,previewCache,bodyType} from "./preview";
 import {TextMergeReview} from "./MergeReview";
 import {BlockDirectory,floorIndex,type BlockSpan} from "./structure";
@@ -318,7 +319,7 @@ function EditorDocument(props:SharedEditorProps){
     else review.set({base:conflict.displayed,local:next,latest:conflict.pending});
   }
   function resolveConflict(held:NonNullable<ReturnType<typeof review>>){
-    return <Scroll class="flex-1"><TextMergeReview base={held.base} local={held.local} remote={held.latest} locale={props.locale??"en"} canApply={!props.readOnly}
+    return <Scroll smoothWheel class="flex-1"><TextMergeReview base={held.base} local={held.local} remote={held.latest} locale={props.locale??"en"} canApply={!props.readOnly}
      onApply={async value=>{
        if(review()!==held||props.source!==held.latest||props.readOnly)throw Error("changed");
        draft.resolve(held.latest);props.onAdopt?.(held.latest);review.set(undefined);publish(value);place();
@@ -351,13 +352,21 @@ function EditorDocument(props:SharedEditorProps){
   function replay(forward:boolean){
     if(editable())apply(history.move(source(),forward,origin()),false,false);
   }
-  async function menu(actions:Action[],origin?:ViewRef){
+  function menu(actions:Action[],origin?:ViewRef){
     if(composition()||!origin)return;
-    const measured=await origin.measure();if(!measured)return;
-    const key="markdown-menu-"+(++nextMenuNumber);
-    presentLayer({key,kind:"menu",placement:"anchor",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>origin.focus(),content:()=><View role="menu" style={{width:196,minWidth:180,backgroundColor:tokens()["menu-bg"],borderColor:tokens()["menu-border"],borderWidth:parseFloat(tokens()["border-width"]),borderRadius:parseFloat(tokens()["menu-radius"]),padding:6}}>
-      {actions.map(action=><View role="menuitem" class="flex-row items-center" style={{height:36,flexShrink:0,paddingHorizontal:12,gap:8,borderRadius:6,opacity:action.disabled?.45:1}} hoverStyle={{backgroundColor:tokens()["menu-hover-bg"]}} focusVisibleStyle={{outlineWidth:1,outlineColor:tokens().accent}} focusable disabled={action.disabled} onPress={async()=>{if(await layers.dismiss("programmatic"))action.run();}}>
-        {action.icon&&<Image src={semanticIcons()[action.icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/>}<Text style={{flex:1,numberOfLines:1,fontSize:14,color:tokens().text}}>{action.label}</Text>{action.checked&&<Image src={semanticIcons()["reeflat-check"]} style={{width:14,height:14,tintColor:tokens().text}}/>}</View>)}</View>});
+    showChoices(origin,"markdown-options-"+(++nextMenuNumber),196,close=><>
+      {actions.map(action=><Button label={action.label} variant="ghost" alignStart selected={action.checked} disabled={action.disabled}
+       icon={action.icon} press={()=>{close();if(alive&&props.visible!==false&&!composition())action.run();}}/>)}
+    </>);
+  }
+  function choices(icon:keyof typeof icons,label:string,actions:()=>Action[],disabled:boolean,dropdown=true){
+    return <Commands source="button" locale={props.locale??"en"} disabled={disabled} items={()=>actions().map(action=>({...action,press:action.run}))}>
+     <View role="button" accessibilityLabel={label} disabled={disabled} class="flex-row items-center justify-center"
+      style={{height:props.touch?48:32,width:props.touch?48:dropdown?46:32,borderRadius:6,opacity:disabled?.45:1}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} focusVisibleStyle={{outlineWidth:1,outlineColor:tokens().accent}}>
+      <Image src={semanticIcons()[icon]} style={{width:16,height:16,tintColor:tokens()["button-text"]}}/>
+      {dropdown&&<Image src={semanticIcons()["reeflat-chevron-down"]} style={{width:10,height:12,tintColor:tokens()["text-secondary"]}}/>}
+     </View>
+    </Commands>;
   }
   function button(icon:keyof typeof icons,label:string,action:(origin:ViewRef)=>void,disabled=false,dropdown=false){
     let origin:ViewRef;
@@ -548,11 +557,11 @@ function EditorDocument(props:SharedEditorProps){
     const key="markdown-cell-"+(++nextMenuNumber);
     const buffer=signal(value);let cellComposing=false;
     const update=(value:string)=>{buffer.set(value);if(cellComposing)return;apply(changeTable(source(),selected.from,selected.row,selected.column,"cell",value),true);};
-    presentLayer({key,kind:"popover",placement:"anchor",anchor:{...area.pagePosition,...area.bounds.size},
+    showForm({key,anchor:origin,
      beforeClose:()=>!cellComposing,returnFocus:()=>focusEditor?.focus(),content:()=><Input
        accessibilityLabel={text("markdown.cellMarkdown")} value={buffer()}
        readonly={!editable()&&!cellComposing}
-       onCompositionChange={event=>{cellComposing=event.composing;layers.composition(cellComposing);if(!cellComposing)update(buffer());}}
+       onCompositionChange={event=>{cellComposing=event.composing;if(!cellComposing)update(buffer());}}
        onChange={event=>update(event.value)}/>});
   }
   function changeImage(original:MarkdownImage,patch:Partial<Pick<MarkdownImage,"width"|"height"|"align">>,holdFocus=false){
@@ -576,8 +585,8 @@ function EditorDocument(props:SharedEditorProps){
     }
     changeImage(original,patch,true);
    }
-   presentLayer({key:"markdown-image-size-"+(++nextMenuNumber),kind:"popover",placement:"anchor",
-     anchor:{...area.pagePosition,...area.bounds.size},returnFocus:()=>origin.focus(),content:()=><View role="group" style={{width:264,padding:16,gap:12,borderRadius:10,borderWidth:1,borderColor:tokens().border,backgroundColor:tokens().surface}} accessibilityLabel={text("markdown.imageSize")}>
+   showForm({key:"markdown-image-size-"+(++nextMenuNumber),
+     anchor:origin,returnFocus:()=>origin.focus(),content:()=><View role="group" style={{width:264,padding:16,gap:12,borderRadius:10,borderWidth:1,borderColor:tokens().border,backgroundColor:tokens().surface}} accessibilityLabel={text("markdown.imageSize")}>
       <Text style={{fontWeight:600,fontSize:14,color:tokens().text}}>{text("markdown.imageSize")}</Text>
       {(["width","height"] as const).map(dimension=>{
        const title=text(dimension==="width"?"markdown.imageWidthPixels":"markdown.imageHeightPixels");
@@ -644,13 +653,13 @@ function EditorDocument(props:SharedEditorProps){
   }
   function outline(){
     const target=()=>props.touch?44:32;
-    return <List viewport={props.outlineTarget?"parent":"own"} style={{maxHeight:props.outlineTarget?undefined:240}} estimatedItemSize={target()} each={visibleHeadings()} keyExtractor={heading=>String(heading.id)}>{heading=>
+    return <List smoothWheel viewport={props.outlineTarget?"parent":"own"} style={{maxHeight:props.outlineTarget?undefined:240}} estimatedItemSize={target()} each={visibleHeadings()} keyExtractor={heading=>String(heading.id)}>{heading=>
      <View class="flex-row items-center" style={{paddingLeft:(heading().level-1)*12,minHeight:target(),borderRadius:6,backgroundColor:current()===heading().id?tokens()["accent-soft"]:"transparent"}}>
       {heading().children?button(folded().has(heading().id)?"reeflat-chevron-right":"reeflat-chevron-down",heading().text,()=>toggleHeading(heading().id)):<View style={{width:target()}}/>}
       <View class="flex-1 justify-center" style={{minHeight:target()}} role="button" focusable onPress={()=>props.stream?.headings&&props.onNavigate?props.onNavigate(heading().from):navigate(heading().from)}><Text style={{color:current()===heading().id?tokens().accent:tokens().text,numberOfLines:1,textOverflow:"ellipsis"}}>{heading().text}</Text></View>
      </View>}</List>;
   }
-  const modeButton=()=>button(modeIcons[mode()],text(modeNames[mode()]),origin=>void menu(modes().map(value=>({label:text(modeNames[value]),checked:value===mode(),icon:modeIcons[value],disabled:composition(),run:()=>{focusEditor?.blur();requested.set(value);}})),origin),composition());
+  const modeButton=()=>choices(modeIcons[mode()],text(modeNames[mode()]),()=>modes().map(value=>({label:text(modeNames[value]),checked:value===mode(),icon:modeIcons[value],disabled:composition(),run:()=>{focusEditor?.blur();requested.set(value);}})),composition(),false);
   const undoButtons=()=><>
    {button("reeflat-undo",text("markdown.undo"),()=>replay(false),!editable()||!history.canUndo())}
    {button("reeflat-redo",text("markdown.redo"),()=>replay(true),!editable()||!history.canRedo())}
@@ -679,7 +688,7 @@ function EditorDocument(props:SharedEditorProps){
   }
   function previewList(split:boolean){
     return <View class="flex-1" style={split?{paddingTop:12,paddingHorizontal:18,borderLeftWidth:1,borderColor:tokens()["border-soft"]}:{}}>
-      <List class="flex-1" testID="markdown-preview" ref={node=>splitScroll=node} accessibilityLabel={text("markdown.markdownPreview")} each={transition()??directory()} onPrefetch={({first,last})=>prefetch(directory(),first,last)} keyExtractor={keyOf} estimatedItemSize={52}
+      <List smoothWheel class="flex-1" testID="markdown-preview" ref={node=>splitScroll=node} accessibilityLabel={text("markdown.markdownPreview")} each={transition()??directory()} onPrefetch={({first,last})=>prefetch(directory(),first,last)} keyExtractor={keyOf} estimatedItemSize={52}
        {...contact("preview")} {...edges} onScroll={event=>scrolled("preview",event)}
        onContentSizeChange={event=>{if(reader()===splitScroll)height=event.size.height;}}>
        {item=>measuredCell(item)}
@@ -688,7 +697,7 @@ function EditorDocument(props:SharedEditorProps){
   }
   props.modeTarget?.(()=>props.embedded?<View class="flex-row items-center" style={{gap:4}}>{undoButtons()}{modeButton()}</View>:modeButton());props.outlineTarget?.(outline);
   const toolbarButtons=()=><>
-      {profile()==="full"&&<>{button("reeflat-heading-1",text("markdown.paragraphStyle"),origin=>void menu(paragraph(),origin),!editable(),true)}{divider()}</>}
+      {profile()==="full"&&<>{choices("reeflat-heading-1",text("markdown.paragraphStyle"),paragraph,!editable())}{divider()}</>}
       {button("reeflat-bold",text("markdown.bold"),()=>apply(toggleFormat(source(),selection(),"bold")),!editable()||literal())}
       {button("reeflat-italic",text("markdown.italic"),()=>apply(toggleFormat(source(),selection(),"italic")),!editable())}
       {profile()==="full"&&<>
@@ -696,10 +705,10 @@ function EditorDocument(props:SharedEditorProps){
         {button("reeflat-code",text("markdown.inlineCode"),()=>apply(toggleFormat(source(),selection(),"code")),!editable()||literal())}
         {divider()}
       </>}
-      {profile()==="full"&&button("reeflat-list",text("markdown.lists"),origin=>void menu(lists(),origin),!editable()||literal(),true)}
+      {profile()==="full"&&choices("reeflat-list",text("markdown.lists"),lists,!editable()||literal())}
       {profile()==="full"&&button("reeflat-quote",text("markdown.quote"),()=>apply(quoteFormat(source(),selection())),!editable()||literal())}
       {button("reeflat-link",text("markdown.link"),()=>apply(link(source(),selection(),"",false,text("markdown.linkText"))),!editable())}
-      {profile()==="full"&&button("reeflat-add",text("markdown.insert"),origin=>void menu(insert(),origin),!editable())}
+      {profile()==="full"&&choices("reeflat-add",text("markdown.insert"),insert,!editable(),false)}
       {props.embedded&&props.tools&&<>{divider()}{props.tools()}</>}
       {profile()==="full"&&cell()&&button("reeflat-table",text("markdown.tableActions"),tableMenu,!editable())}
       {profile()==="full"&&cell()&&button("reeflat-rename",text("markdown.editCell"),origin=>void tableCellEditor(origin),!editable())}
@@ -744,7 +753,7 @@ function EditorDocument(props:SharedEditorProps){
       {mode()==="preview"?previewList(false):mode()==="split"&&previewList(true)}
     </View>
     {toolbar()&&(!props.embedded||profile()!=="compact"&&mode()!=="preview")&&(props.touch?
-      <Scroll horizontal style={{height:45,flexShrink:0,borderTopWidth:1,borderColor:tokens()["border-soft"]}}><View class="flex-row items-center">{toolbarButtons()}</View></Scroll>:
+      <Scroll smoothWheel horizontal style={{height:45,flexShrink:0,borderTopWidth:1,borderColor:tokens()["border-soft"]}}><View class="flex-row items-center">{toolbarButtons()}</View></Scroll>:
       <View class="flex-row flex-wrap items-center justify-center" style={{gap:2,minHeight:41,borderTopWidth:1,borderColor:tokens()["border-soft"]}}>{toolbarButtons()}</View>)}
     {props.count?props.count(count()):showCount()&&<Text style={{textAlign:"right",height:22,paddingRight:12,fontSize:12,color:tokens()["text-muted"]}}>{count()} {text("markdown.characters")}</Text>}
     </View>

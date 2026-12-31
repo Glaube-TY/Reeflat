@@ -561,7 +561,7 @@ export function Account(props:Page){
  const padding=()=>width()>560?26:16;
  return <View style={{flex:1,minHeight:0}} onLayout={event=>width.set(Math.max(1,event.bounds.size.width))}>
   <View style={{flex:1,display:route()==="root"?"flex":"none",pointerEvents:route()==="root"?"auto":"none"}} accessibilityElementsHidden={route()!=="root"}>
-   <Scroll class="flex-1" testID="settings-content-sync">
+   <Scroll smoothWheel class="flex-1" testID="settings-content-sync">
     <View style={{width:width(),paddingHorizontal:padding(),paddingVertical:16,gap:18}}>
      {root()}
      {!!error()&&<Warning text={error()}/>}
@@ -573,7 +573,7 @@ export function Account(props:Page){
     <Button height={44} width={44} variant="icon" icon="reeflat-chevron-left" label={t("workbench.mobileBack")} testID="sync-back" bind={node=>backButton=node} press={back}/>
     <Text role="header" style={{fontSize:16,fontWeight:600,color:theme().text}}>{pages()[route()]}</Text>
    </View>}
-   <Scroll class="flex-1" testID="sync-detail">
+   <Scroll smoothWheel class="flex-1" testID="sync-detail">
     <View style={{width:width(),paddingHorizontal:padding(),paddingVertical:14,gap:16}}>
      {page()}
      {!!notice()&&<Label text={notice()}/>}

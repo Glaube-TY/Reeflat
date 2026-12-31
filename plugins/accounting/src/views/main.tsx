@@ -224,7 +224,7 @@ export function AccountingView(p:ViewProps){
     <Text role="status" style={{flex:1,fontSize:14,color:theme().danger}}>{t("negativeBalance",negative())}</Text>
     {tab()==="transactions"&&<Action ctx={ctx} label={t("reviewAccounts")} press={()=>tab.set("accounts3")}/>}
    </View>}
-  {tab()==="transactions"?entries():<Scroll style={{flex:1}} contentStyle={{flexGrow:1,paddingHorizontal:12,justifyContent:center()?"center":"flex-start"}}>
+  {tab()==="transactions"?entries():<Scroll smoothWheel style={{flex:1}} contentStyle={{flexGrow:1,paddingHorizontal:12,justifyContent:center()?"center":"flex-start"}}>
    {tab()==="accounts3"&&accountList()}
    {tab()==="report"&&<Report ctx={ctx} month={month()}/>}
    {tab()==="bills"&&<Bills ctx={ctx}/>}

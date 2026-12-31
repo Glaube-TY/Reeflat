@@ -6,7 +6,8 @@ import {translate} from "../../i18n/messages.mts";
 import {Button,Icon,ring} from "../../../../apps/ui/ShellControls";
 import {controlColors} from "../../../../apps/ui/control-colors";
 import {Segments} from "../../../../apps/ui/SettingsControls";
-import {SidebarSeparator} from "../../../../apps/ui/SharedControls";
+import {ResizablePanelGroup,ResizablePanel} from "nsh/base";
+import {splitterClass,splitterStyle} from "../../../../apps/ui/SharedControls";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
 import {editorProtection} from "../../../../apps/ui/view-host";
 import {sideWidth,exportAttachment} from "../../../../apps/ui/view-resources";
@@ -144,7 +145,7 @@ export function CapsulesView(p:ViewProps){
     {!item.archivedAt?<Button variant="primary" height={bar} label={t(item.reviewId?"viewDraft":"organize")} disabled={ctx.readOnly||reading()} press={()=>organize([item])}/>:
      !!item.noteId&&<Button variant="primary" height={bar} label={t("openNote")} disabled={ctx.readOnly} press={()=>openNote(item)}/>}
    </View>
-   <Scroll style={{flex:1}}><View style={{padding:16,gap:12}}>
+   <Scroll smoothWheel style={{flex:1}}><View style={{padding:16,gap:12}}>
     {!!error()&&<Text role="alert" style={{color:theme().danger}}>{error()}</Text>}
     <Text style={small()}>{stamp(item.createdAt,p.locale==="zh")+"  "+(source(item.source)??"")}</Text>
     {!!item.sourceUrl&&<View class="flex-row items-center" role="link" focusable focusVisibleStyle={ring()} accessibilityLabel={item.sourceUrl!} style={{gap:5,minHeight:touch?44:24}}
@@ -222,7 +223,8 @@ export function CapsulesView(p:ViewProps){
   </View>;
  }
  return <View class="flex-1 flex-row" style={{backgroundColor:theme().surface,overflow:"hidden"}} onLayout={event=>width.set(event.bounds.size.width)}>
-  <View class="flex-1">
+  <ResizablePanelGroup class="flex-1" handleAccessibilityLabel="capsules-sidebar" handleClass={splitterClass} handleStyle={splitterStyle()}>
+  <ResizablePanel minSize={0} visible={!inspecting()||wide()}>
    <View class="flex-row items-center" style={{...toolbar(),flexWrap:"wrap"}}>
     <Segments plain touch={touch} options={[t("inbox"),t("archived")]} selected={archived()?1:0} change={tab} disabled={!!review()}/>
     <View class="flex-row items-center" style={{marginLeft:"auto",gap:4}}>
@@ -242,11 +244,12 @@ export function CapsulesView(p:ViewProps){
       onStart={()=>void step(true)} onEnd={()=>void step()} onVisible={window.mark}/>
     </View>
    </View>
-  </View>
-  {inspecting()&&<View style={{position:wide()?"relative":"absolute",top:0,bottom:0,right:0,width:wide()?sidebar.width():width(),backgroundColor:theme().surface,borderLeftWidth:wide()?1:0,borderColor:theme()["border-soft"]}}>
-   {review()?review()!.render():detail()&&detailBody(detail()!)}
-   {wide()&&<View class="absolute" style={{left:-4,top:0,bottom:0,width:8,flexDirection:"row"}}><SidebarSeparator name="capsules-sidebar" edge="start" container={width()} width={sidebar.width()} min={340} max={560} onResize={sidebar.resize} onCommit={sidebar.commit}/></View>}
-  </View>}
+  </ResizablePanel>
+  <ResizablePanel visible={inspecting()} fixed={wide()} size={wide()?sidebar.width():null} minSize={sidebar.min} maxSize={wide()?sidebar.max():null}
+    onResize={({size})=>void sidebar.commit(size)}>
+   {inspecting()&&(review()?review()!.render():detail()&&detailBody(detail()!))}
+  </ResizablePanel>
+  </ResizablePanelGroup>
   {!!notice()&&<View role={failed()?"alert":"status"} class="absolute flex-row items-center" style={{top:62,right:16,paddingHorizontal:12,paddingVertical:failed()?4:12,gap:8,maxWidth:300,...card(),backgroundColor:failed()?theme()["danger-soft"]:theme().surface,borderColor:failed()?theme().danger:theme().border}}>
    <Text style={{flexShrink:1,color:failed()?theme().danger:theme().text}}>{notice()}</Text>
    {failed()&&<Button variant="icon" icon="reeflat-close" size={14} height={bar} width={bar} color={theme().danger} label={p.locale==="zh"?"关闭":"Close"} press={()=>notice.set("")}/>}

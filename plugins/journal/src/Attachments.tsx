@@ -1,11 +1,10 @@
+import {showForm,closeForm,showChoices} from "../../../apps/ui/FormRequests";
 import {Image,View,Text,Scroll,signal,effect,cleanup,windowSize,type ViewRef} from "nsh";
 import {TextView,type TextViewImage} from "nsh/base";
 import {referenceTitle} from "../../../packages/markdown/src/reference-title";
 import {assetDataURL} from "../../../sdk/plugin/assets-client";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
-import {anchored} from "../../../apps/ui/DateControls";
 import {Button,ring,shellTitlebar} from "../../../apps/ui/ShellControls";
-import {layers,presentLayer} from "../../../apps/ui/LayerHost";
 import {exportAttachment} from "../../../apps/ui/view-resources";
 import type {JournalClient,Translate} from "./client";
 import clip from "../../../apps/ui/journal-attachment.svg";
@@ -77,7 +76,7 @@ export function journalResources(client:JournalClient,t:Translate,touch:boolean,
   let trigger:ViewRef;
   const id=signal(selected??links[0]?.id??""),saving=signal(false),error=signal(""),saved=signal(false);
   const file=signal<{id:string;revision:number;name:string;preview:string}|undefined>(undefined),size=touch?48:36;
-  presentLayer({key:"journal-attachments",kind:"modal",placement:"center",titlebar:shellTitlebar(),beforeClose:()=>!saving(),content:()=>{
+  showForm({key:"journal-attachments",titlebar:shellTitlebar(),beforeClose:()=>!saving(),content:()=>{
    let serial=0;
    cleanup(()=>serial++);
    effect(()=>{
@@ -98,13 +97,13 @@ export function journalResources(client:JournalClient,t:Translate,touch:boolean,
    }
    return <View role="dialog" style={{width:Math.min(476,windowSize().width-32),maxHeight:windowSize().height-84,padding:16,gap:12,borderWidth:1,borderColor:theme().border,borderRadius:10,backgroundColor:theme()["dialog-bg"]}}>
     <View class="flex-row items-center"><Text style={{flex:1,fontSize:18,fontWeight:600,color:theme().text}}>{t("journal.viewAttachments")}</Text>
-     <Button label={t("journal.cancel")} variant="icon" icon="reeflat-close" height={size} width={size} press={()=>layers.dismiss("programmatic")}/></View>
-    <Scroll style={{flexShrink:1}}><View style={{gap:8}}>
+     <Button label={t("journal.cancel")} variant="icon" icon="reeflat-close" height={size} width={size} press={()=>closeForm()}/></View>
+    <Scroll smoothWheel style={{flexShrink:1}}><View style={{gap:8}}>
      {!links.length&&<Text style={{color:theme()["text-muted"]}}>{t("journal.noAttachments")}</Text>}
      {links.length>1&&<View class="flex-row items-center" style={{gap:8}}>
       <Text style={{color:theme()["text-secondary"]}}>{t("journal.attachment")}</Text>
       <Button variant="ghost" height={size} trailingIcon="reeflat-chevron-down" bind={node=>trigger=node} disabled={saving()}
-       label={links.find(link=>link.id===id())?.label||t("journal.attachment")} press={()=>anchored(trigger,"journal-file",280,close=>
+       label={links.find(link=>link.id===id())?.label||t("journal.attachment")} press={()=>showChoices(trigger,"journal-file",280,close=>
         links.map(link=><Button variant="ghost" height={size} label={link.label||t("journal.attachment")} selected={link.id===id()} press={()=>{id.set(link.id);close();}}/>))}/>
      </View>}
      {!!file()?.preview&&<Image src={file()!.preview} style={{height:Math.min(256,windowSize().height*.55),width:"100%",objectFit:"contain"}}/>}

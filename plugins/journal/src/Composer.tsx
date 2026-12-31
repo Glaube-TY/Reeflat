@@ -1,8 +1,9 @@
+import {showChoices} from "../../../apps/ui/FormRequests";
 import {View,Text,signal,untracked,type ViewRef} from "nsh";
 import {Input} from "../../../apps/ui/FormControls";
 import {Button,ring,confirmAction} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
-import {DateInput,TimeInput,anchored} from "../../../apps/ui/DateControls";
+import {DateInput,TimeInput} from "../../../apps/ui/DateControls";
 import {allocate,pickAttachments,InsufficientSpace} from "../../../apps/ui/view-resources";
 import {Editor,type MarkdownHandle} from "../../../apps/ui/markdown/Editor";
 import {codePoints} from "../../../apps/ui/markdown/revisions";
@@ -265,7 +266,7 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
   p.onExpand();schedule();
  }
  function datePicker(){
-  void anchored(dateButton,"entry-date",226,()=> <>
+  void showChoices(dateButton,"entry-date",226,()=> <>
    <Text style={{color:theme().text}}>{t(p.jot?"journal.jotDate":"journal.entryDate2")}</Text>
    <DateInput value={dateInput(jotDay())} locale={p.locale} touch={touch} label={t("journal.entryDate2")} disabled={blocked()}
     change={value=>{pinned.set(true);change({day:Number(value.replaceAll("-",""))});}}/>
@@ -331,7 +332,7 @@ export function composer(p:Workspace,initial:Draft,recovered=false){
     </View>
     <View class="flex-row items-center" style={{marginLeft:"auto"}}>
      {!p.readOnly&&<>
-      <Button variant="icon" width={bar} height={bar} icon="reeflat-list" bind={node=>templates=node} label={t("journal.writingTemplates")} disabled={composing()} press={()=>anchored(templates,"journal-templates",322,close=><Templates t={t} touch={touch} expanded insert={text=>{insert(text);close();}}/>)}/>
+      <Button variant="icon" width={bar} height={bar} icon="reeflat-list" bind={node=>templates=node} label={t("journal.writingTemplates")} disabled={composing()} press={()=>showChoices(templates,"journal-templates",322,close=><Templates t={t} touch={touch} expanded insert={text=>{insert(text);close();}}/>)}/>
       <Button variant="icon" width={bar} height={bar} icon="reeflat-type" selected={toolbar()} label={t("journal.toggleFormattingToolbar")} press={()=>toolbar.set(!toolbar())}/>
       {addButton()}
    {!!item().revision&&!!p.onShare&&<Button variant="icon" width={bar} height={bar} icon="reeflat-assistant" label={t("journal.shareWithAssistant")} disabled={!base||dirty()||busy()} press={()=>base?.revision&&!dirty()&&p.onShare?.(base)}/>}

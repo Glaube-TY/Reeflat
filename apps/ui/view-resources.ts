@@ -1,7 +1,7 @@
 import {host,platform,signal,Picker} from "nsh";
 import {assetDataURL,type AttachmentSelection,type AssetRuntime,type PasteReply} from "../../sdk/plugin/assets-client";
 import {native} from "./SettingsControls";
-import {allocate,invoke,type Sidebar} from "./workbench";
+import {allocate,bindSidebar} from "./workbench";
 
 export {allocate};
 export const assetRuntime:AssetRuntime={
@@ -88,17 +88,8 @@ export async function exportAttachment(name:string,grant:Promise<{ticket:string}
 }
 export function sideWidth(key:string,initial:number,min:number,max:number,ratio:number,container:()=>number){
  const clamp=(n:number)=>Math.max(min,Math.min(max,n)),size=signal(initial);
- let current:Sidebar|undefined;
- async function read(){
-  current=await invoke<Sidebar>("platform.ui.sidebars.read");
-  size.set(clamp(current.widths[key]??initial));
- }
- void read().catch(()=>{});
- async function commit(width:number){
-  try{
-   current??=await invoke<Sidebar>("platform.ui.sidebars.read");
-   current=await invoke<Sidebar>("platform.ui.sidebars.write",{key,state:current.state,width:clamp(Math.round(width))});
-  }catch{await read().catch(()=>{});}
- }
- return {width:()=>Math.min(size(),Math.floor(container()*ratio)),resize:(n:number)=>size.set(clamp(n)),commit};
+ const binding=bindSidebar(key,initial,value=>size.set(clamp(value)));
+ void binding.ready.catch(()=>{});
+ const commit=(width:number)=>binding.commit(clamp(width)).catch(()=>{});
+ return {width:size,min,max:()=>clamp(Math.floor(container()*ratio)),commit};
 }

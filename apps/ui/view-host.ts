@@ -1,8 +1,7 @@
 import {authorization,clearProjections,invoke,type Locale,type Names} from "./workbench";
 import {resourceImage,type SummaryPage} from "./shared-controls";
 import {presentViewDialog} from "./Dialog";
-import {contextMenu,type Item} from "./ShellControls";
-import type {Point} from "./layers";
+import type {Item} from "./ShellControls";
 import {context,host,signal,type ViewRef} from "nsh";
 
 export type Destination={moduleKey:string;viewKey:string;detail?:{operationKey:string;entityId:string};focus?:boolean;create?:boolean};
@@ -411,7 +410,7 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
     return sibling.surfaceId!==surfaceId&&sibling.moduleKey===moduleKey&&sibling.dialogRequestId;
    })))next={...next,contentRevision:previous.contentRevision};
    const boundary=previous.viewScope!==next.viewScope||previous.accessGeneration!==next.accessGeneration||previous.trustedBuiltin!==next.trustedBuiltin||previous.readOnly!==next.readOnly;
-   if(boundary){cancelReads();invalidatePages();pending.clear();changed=false;resumedReads.clear();recentReads.clear();}
+   if(boundary){controlEpoch++;cancelReads();invalidatePages();pending.clear();changed=false;resumedReads.clear();recentReads.clear();}
    else if(previous.contentRevision!==next.contentRevision)invalidatePages(moduleKey);
    const restored=verifiedAccess!==access;
    verifiedAccess=access;
@@ -526,11 +525,24 @@ export function connectView(initial:Surface,locale:Locale,titlebar:number,reach:
    if(!operations)checkReady();
   }
  }
- async function menu(keys:string[],input:object,point:Point,origin?:ViewRef){
+ async function menu(keys:string[],input:object){
+  const source=surface,access=authorization(),epoch=controlEpoch;
   const {id,items}=await request<Menu>("menu.open",{keys,input});
+  let settled=false;
+  const current=()=>verified()&&sameSurface(source,surface)&&access===authorization()&&epoch===controlEpoch;
+  const cancel=async()=>{
+   if(settled)return;
+   settled=true;
+   if(current())await request("menu.close",{id});
+  };
+  if(!current())throw Error("view_unavailable");
   const choices:Item[]=items.map((row,i)=>({label:row.title[locale],disabled:row.disabled,divider:i>0&&items[i-1].group!==row.group,
-   press:async()=>{try{await request("menu.invoke",{id,key:row.key});}finally{await refresh();}}}));
-  contextMenu("button",point,choices,[],locale,origin,()=>void request("menu.close",{id}).catch(()=>{}));
+   press:async()=>{
+    if(settled||row.disabled||!current())return;
+    settled=true;
+    try{await request("menu.invoke",{id,key:row.key});}finally{if(current())await refresh();}
+   }}));
+  return {choices,cancel};
  }
  async function leave():Promise<boolean>{
   return !surface.dialogRequestId&&await canRetire();

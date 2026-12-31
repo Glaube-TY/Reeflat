@@ -3,16 +3,16 @@ import {Input} from "../../../../apps/ui/FormControls";
 import type {JSX} from "nsh/jsx-runtime";
 import {translate} from "../../i18n/messages.mts";
 import {isReeflatId} from "../../../../packages/contracts/src/index";
-import {Button,contextMenu,type Item} from "../../../../apps/ui/ShellControls";
-import {SidebarSeparator} from "../../../../apps/ui/SharedControls";
+import {Button,run,type Item} from "../../../../apps/ui/ShellControls";
+import {ResizablePanelGroup,ResizablePanel} from "nsh/base";
+import {splitterClass,splitterStyle} from "../../../../apps/ui/SharedControls";
 import {DocumentIcon,DocumentIconPicker} from "../../../../apps/ui/DocumentIcon";
-import {hoverPreview,type PreviewProtection} from "../../../../apps/ui/HoverPreview";
+import {documentPreview,type PreviewProtection} from "../../../../apps/ui/DocumentPreview";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
 import {Editor,type MarkdownHandle} from "../../../../apps/ui/markdown/Editor";
 import {native} from "../../../../apps/ui/SettingsControls";
 import {assetDataURL} from "../assets";
-import {allocate,invoke,type Sidebar} from "../../../../apps/ui/workbench";
-import type {Point} from "../../../../apps/ui/layers";
+import {allocate,bindSidebar} from "../../../../apps/ui/workbench";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {createNotesClient,type NoteRow,type OpenNote} from "../client";
 import {noteDraft} from "../draft";
@@ -46,15 +46,10 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  const resources=noteResources(api,p.locale,id,source=>!!editor()?.insert(source),()=>controlsDisabled()||!current()?.file.revision,open,touch,()=>[editor(),...(editor()?.position()??[])]);
  let titleInput:InputRef,tagField:ViewRef,documentPane:ViewRef,tree:{showTag:(tag:string)=>void;reveal:()=>void};
  let titleSelection:{fileId:string;value:string;range:{start:number;end:number}}|undefined,titleFocused=false;
- let origin="",alive=true,menuTicket=0,linkTicket=0,tagIME=false,requested=false,saved:Sidebar|undefined;
- const hover=compact?undefined:hoverPreview<string>(p.session,(fileId,protect)=><NotesView {...p} compact={{id:fileId,protect,open}}/>);
- const key="notes-sidebar";
- if(!compact)void invoke<Sidebar>("platform.ui.sidebars.read").then(value=>{saved=value;sidebar.set(Math.min(640,Math.max(160,value.widths[key]??244)));},()=>{});
- async function resize(next:number){
-  if(!saved)return;
-  try{saved=await invoke<Sidebar>("platform.ui.sidebars.write",{key,state:saved.state,width:Math.round(next)});}
-  catch{saved=await invoke<Sidebar>("platform.ui.sidebars.read");sidebar.set(saved.widths[key]??244);}
- }
+ let origin="",alive=true,menuTicket=0,linkTicket=0,tagIME=false,requested=false;
+ const hover=compact?undefined:documentPreview<string>(p.session,(fileId,protect)=><NotesView {...p} compact={{id:fileId,protect,open}}/>);
+ const noteWidth=compact?undefined:bindSidebar("notes-sidebar",244,value=>sidebar.set(Math.min(640,Math.max(160,value))));
+ if(noteWidth)void noteWidth.ready.catch(()=>{});
  cleanup(()=>{alive=false;menuTicket++;linkTicket++;});
  effect(()=>{if(titleSelection&&titleSelection.fileId!==id())titleSelection=undefined;});
  effect(()=>{draft.blocked.set(!!action()||merging()||resources.busy()||!!tag().trim());});
@@ -139,7 +134,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
    requested=true;void draft.select(row.fileId);
   }
  }
- async function menu(row:NoteRow,point:Point,node:ViewRef){
+ async function menu(row:NoteRow,update:(items:Item[])=>void){
   const ticket=++menuTicket,fileId=row.fileId;
   if(!await ready()||ticket!==menuTicket)return;
   const valid=()=>alive&&ticket===menuTicket&&visible();
@@ -160,10 +155,10 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
   }
   const items:Item[]=favorite||row.conflicted?[{label:t(favorite?.favorite?"removeFromFavorites":"addToFavorites"),disabled:disabled(),press:choose}]:[
    {label:zh?"收藏状态不可用":"Favorite status unavailable",disabled:true},
-   {label:t("retry"),press:()=>valid()&&menu(row,point,node)}];
+   {label:t("retry"),closeOnSelect:false,press:()=>valid()&&menu(row,update)}];
   items.push({label:t("rename"),disabled:disabled(),press:()=>edit("rename")},{label:t("newChildNote"),disabled:disabled(),press:()=>!disabled()&&create(fileId)},
    {label:t("move"),disabled:disabled(),press:()=>edit("move")},{label:t("delete"),divider:true,danger:true,disabled:disabled(),press:()=>edit("delete")});
-  contextMenu(p.workspaceMenu?"panel":"button",point,items,p.workspaceMenu?.()??[],p.locale,node);
+  update(items);
  }
  async function finished(){
   const previous=action();action.set(null);draft.blocked.set(false);
@@ -185,9 +180,9 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  function hoverLink(wiki:string,anchor:ViewRef,enter:boolean){
   const ticket=++linkTicket,fileId=id();
   if(!hover||touch())return;
-  if(!enter){hover.leave();return;}
+  if(!enter)return;
   void api.resolveReference(fileId,{wiki}).then(value=>{
-   if(ticket===linkTicket&&id()===fileId&&value.kind==="note")hover.enter(value.id,anchor);
+   if(ticket===linkTicket&&id()===fileId&&value.kind==="note")void hover.inspect(value.id,anchor);
   },()=>{});
  }
  const reading=()=>documentWidth()>600&&editor()?.mode()!=="split";
@@ -209,7 +204,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  }
  function count(value:number){
   return <View class="flex-row items-center" style={{paddingLeft:20,paddingRight:12,paddingVertical:4,gap:12}}>
-   <NoteReferences api={api} fileId={id()} locale={p.locale} touch={touch()} open={open} hover={(target,node)=>{if(!touch())hover?.enter(target,node);}} leave={()=>hover?.leave()}/>
+   <NoteReferences api={api} fileId={id()} locale={p.locale} touch={touch()} open={open} preview={touch()?undefined:hover?.card}/>
    <View class="flex-1"/>{prefs.values().show_char_count&&reader.count(value)!==undefined&&<Text style={{fontSize:12,color:theme()["text-muted"]}}>{reader.count(value)} {zh?"字符":"characters"}</Text>}{status()}</View>;
  }
  const hasDocument=computed(()=>!!id());
@@ -225,7 +220,6 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
    {content()}{(draft.problem()||draft.pending()||current()?.window||p.readOnly)&&status()}</>:draft.problem()?<Button label={t("retry")} press={()=>draft.select(compact.id)}/>:<Text style={{color:theme().text}}>{t("loading2")}</Text>}
  </View>;
  const showTree=()=>!single()||navigation()||!id(),showDocument=()=>!single()||!!id()&&!navigation();
- const sidebarWidth=()=>Math.min(width()*.55,sidebar());
  let edge:{x:number;y:number;id:number}|undefined;
  const titleRow=()=><View class="flex-1 flex-row items-center" style={{gap:12}}>
    <DocumentIconPicker label={t("changeDocumentIcon")} locale={p.locale} touch={touch()} value={icon()} disabled={controlsDisabled()} onSelect={async value=>draft.change({icon:value})&&await draft.save()}/>
@@ -236,15 +230,17 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
     onChange={event=>draft.change({title:event.value})} onCompositionChange={event=>event.composing?draft.composing.set(true):draft.resume()} onSubmit={()=>void draft.save()}
     style={{flex:1,minWidth:0,padding:0,paddingRight:4,borderWidth:0,height:touch()?44:40,fontSize:width()<=680?26:documentWidth()<500?22:29,fontWeight:600,color:theme()["editor-text"],backgroundColor:"transparent"}}/>
   </View>;
- return <View class="flex-1 flex-row" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>width.set(event.bounds.size.width)}>
-  <View style={{width:single()?width():sidebarWidth(),display:showTree()?"flex":"none"}}>
+ return <ResizablePanelGroup class="flex-1" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>width.set(event.bounds.size.width)}
+  handleAccessibilityLabel={t("resizeNotesSidebar")} handleClass={splitterClass} handleStyle={splitterStyle()}>
+  <ResizablePanel visible={showTree()} fixed={!single()} size={single()?null:sidebar()} minSize={160} maxSize={single()?null:Math.min(640,width()*.55)}
+   onResize={({size})=>{if(noteWidth)run(noteWidth.commit(size));}}>
    <NotesSidebar preferences={prefs} api={api} locale={p.locale} touch={touch()} single={single()} visible={visible()} id={id()} version={version()+"/"+p.contentRevision}
     importing={importing()} importError={importError()} importNote={importNote} imported={!!imported()} openImported={()=>{const file=imported();if(file){imported.set(null);void select(file);}}}
     disabled={!writable()||!!action()||draft.creating()||merging()} bind={value=>tree=value} query={query.set} outline={()=>outline()?.()??<Text style={{color:theme()["text-muted"]}}>{t("selectANote")}</Text>}
-    fold={folded=>editor()?.foldOutline(folded)} create={()=>void create()} addTag={addTag} back={()=>navigation.set(false)} first={first} select={row=>void select(row.fileId)} menu={menu}/>
-   {!single()&&<View class="absolute" style={{right:-4,top:0,bottom:0}}><SidebarSeparator name={t("resizeNotesSidebar")} width={sidebarWidth()} container={width()} min={160} max={640} onResize={sidebar.set} onCommit={resize}/></View>}
-  </View>
-  <View class="flex-1" ref={node=>documentPane=node} focusable={documentFocus()} onBlur={()=>documentFocus.set(false)} onLayout={event=>documentWidth.set(event.bounds.size.width)} style={{flexDirection:"column",display:showDocument()?"flex":"none",backgroundColor:theme()["editor-bg"],overflow:"hidden"}}
+    fold={folded=>editor()?.foldOutline(folded)} create={()=>void create()} addTag={addTag} back={()=>navigation.set(false)} first={first} select={row=>void select(row.fileId)} menu={menu} workspace={p.workspaceMenu}/>
+  </ResizablePanel>
+  <ResizablePanel minSize={0} visible={showDocument()}>
+  <View class="flex-1" ref={node=>documentPane=node} focusable={documentFocus()} onBlur={()=>documentFocus.set(false)} onLayout={event=>documentWidth.set(event.bounds.size.width)} style={{flexDirection:"column",backgroundColor:theme()["editor-bg"],overflow:"hidden"}}
    onTouchStart={event=>edge=single()&&event.pageX<=24?{x:event.pageX,y:event.pageY,id:event.identifier}:undefined}
    onTouchEnd={event=>{if(edge&&event.identifier===edge.id&&event.pageX-edge.x>60&&Math.abs(event.pageY-edge.y)<40)void back();edge=undefined;}} onTouchCancel={()=>edge=undefined}>
    {hasDocument()?<View class="flex-1" style={{flexDirection:"column"}}>
@@ -276,5 +272,6 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
    </View>:<View class="flex-1 items-center justify-center">{(draft.problem()||draft.reading())&&<Text style={{color:theme()["text-muted"]}}>{draft.problem()||t("loading2")}</Text>}
     <Button label={t("newNote")} disabled={!writable()} press={()=>create()}/></View>}
   </View>
- </View>;
+  </ResizablePanel>
+ </ResizablePanelGroup>;
 }

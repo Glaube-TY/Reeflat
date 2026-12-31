@@ -166,7 +166,7 @@ export function TaskDetails(p:{titleRange:()=>TaskTitleRange|undefined;rememberT
  function priorities(){return <><Heading label={t("priority")}/>{["high","medium","low",""].map(value=><Action ctx={c} icon="reeflat-flag" label={t((value||"no")+"Priority")} disabled={locked()} iconColor={priorityColor(value)} radio={fields().priority===value} press={()=>change("priority",value)}/>)}</>;}
  const summary=()=>[fields().planDay===localDay()?t("todayPlan"):fields().planDay,fields().start.replace("T"," "),fields().due?t("due")+taskMoment(fields().due,zh):"",fields().defer,fields().someday==="true"?t("someday"):""].filter(Boolean).join(" · ")||t("schedule");
  const closeFields=()=>{void flush();return true;};
- return <Scroll style={{flex:1}}>
+ return <Scroll smoothWheel style={{flex:1}}>
   <View style={{paddingHorizontal:c.compact?12:24,paddingBottom:20,gap:4}}>
    {historical()&&<Caption label={t("thisRecurringOccurrenceHasEndedItsHistoryIs")}/>}
    <View class="flex-row items-center" style={{gap:8}}>

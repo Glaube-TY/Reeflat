@@ -213,7 +213,11 @@ test("手机首页保存成功正常返回，另一端改动保留编辑页和�
   try{
    await app.waitFor("text:编辑首页");await app.press("text:编辑首页");
    await app.waitFor("text:快捷图标");await app.press("text:快捷图标");
-   await app.press("id:清空首页");await app.waitFor("id:confirmation");await app.press("id:confirmation >> id:清空首页");await app.press("text:保存");
+   app.onDialog(()=>"清空首页");
+   await app.press("id:清空首页");
+   await app.waitUntil(()=>app.dialogs().length===1);
+   expect(app.dialogs()[0].buttons).toEqual(["取消","清空首页"]);
+   await app.press("text:保存");
    await app.waitUntil(()=>requests===1);
    if(elsewhere){await app.waitFor("text:其他设备已修改首页，请刷新后核对。");expect(app.shows("text:保存")).toBe(true);}
    else{await app.waitUntil(()=>!app.shows("text:保存"));expect(layout.icons).toEqual([]);expect(app.shows("text:其他设备已修改首页，请刷新后核对。")).toBe(false);}

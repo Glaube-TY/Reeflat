@@ -1,20 +1,21 @@
-import {Canvas,Overlay,Path2D,Scroll,Text,View,Picker,Clipboard,cleanup,computed,effect,keyboardFrame,keymap,platform,signal,untracked,windowSize,type InputRef,type ViewRef} from "nsh";
-import {Tooltip} from "nsh/base";
-import {Input} from "../../../apps/ui/FormControls";
+import {showForm,closeForm,activeRequest,requestOpen} from "../../../apps/ui/FormRequests";
+import {Canvas,Path2D,Scroll,Text,View,Picker,Clipboard,cleanup,computed,effect,keyboardFrame,keymap,platform,signal,untracked,windowSize,type InputRef,type ViewRef} from "nsh";
+import {HoverCard,Tooltip} from "nsh/base";
+import {Checkbox,Input} from "../../../apps/ui/FormControls";
 import {StreamList as HistoryRows,streamWindow as historyWindow} from "../../../apps/ui/StreamList";
 import type {HistoryItem,HistoryPage} from "./conversation";
 import {readFile,stat} from "fs/promises";
 import {translate} from "../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
-import {Button,Icon,confirmAction,contextMenu,run,ring,shellTitlebar} from "../../../apps/ui/ShellControls";
-import {layerOpen,layers,presentLayer} from "../../../apps/ui/LayerHost";
+import {Button,Icon,confirmAction,Commands,type Item,run,ring,shellTitlebar} from "../../../apps/ui/ShellControls";
 import {agentDialog,AgentInput} from "../../../apps/ui/AgentControls";
 import type {Content} from "../../../apps/ui/SettingsControls";
-import {allocate} from "../../../apps/ui/workbench";
+import {allocate,bindSidebar} from "../../../apps/ui/workbench";
 import {exportAttachment,formatCapacity} from "../../../apps/ui/view-resources";
 import {StreamList} from "../../../apps/ui/StreamList";
-import type {Point} from "../../../apps/ui/layers";
-import {SidebarSeparator} from "../../../apps/ui/SharedControls";
+import {showChoices} from "../../../apps/ui/FormRequests";
+import {ResizablePanelGroup,ResizablePanel} from "nsh/base";
+import {splitterClass,splitterStyle} from "../../../apps/ui/SharedControls";
 import {Preview} from "../../../apps/ui/markdown/preview";
 import {assistant,type AssistantNavigation} from "../../../apps/ui/assistant";
 import {ModelPicker} from "./ModelPicker";
@@ -237,13 +238,10 @@ function Review(p:{plan:Confirmation;state:Controller;zh:boolean;narrow:boolean;
    const pluginKey=action.pluginKey??"tasks",fields=()=>approvalFields(action,p.zh),picked=()=>chosen().includes(action.id),status=()=>states[action.status]?t(states[action.status]):"";
    let trigger:ViewRef;
    return <View testID={"assistant-action-"+action.id} style={{gap:4,paddingTop:8,minWidth:0,borderTopWidth:1,borderColor:theme()["border-soft"]}}>
-    {pending()?<View class="flex-row items-center" role="checkbox" focusable accessibilityLabel={action.title} accessibilityHint={fields()||undefined} accessibilityState={{checked:picked()}} disabled={blocked()} focusVisibleStyle={ring()}
-     onPress={()=>change(action.id)} style={{gap:8,minHeight:p.height,minWidth:0}}>
-     <View class="items-center justify-center" style={{width:16,height:16,borderRadius:3,borderWidth:1,borderColor:picked()?theme().accent:theme()["text-muted"],backgroundColor:picked()?theme().accent:"transparent"}}>
-      {picked()&&<Icon name="reeflat-check" size={13} color={theme()["button-primary-text"]}/>}
-     </View>
+    {pending()?<Checkbox accessibilityLabel={action.title} accessibilityHint={fields()||undefined} checked={picked()} disabled={blocked()}
+     onChange={()=>change(action.id)} style={{minHeight:p.height,minWidth:0}}>
      <Text style={{flex:1,minWidth:0,color:theme().text,fontSize:14}}>{action.title}</Text>
-    </View>:<View class="flex-row items-center" style={{gap:6,flexWrap:"wrap",minWidth:0}}>
+    </Checkbox>:<View class="flex-row items-center" style={{gap:6,flexWrap:"wrap",minWidth:0}}>
      {action.status==="created"&&action.entityId&&sources.includes(pluginKey as typeof sources[number])?
       <View role="button" focusable accessibilityLabel={action.title} focusVisibleStyle={ring()} ref={node=>trigger=node} onPress={()=>run(()=>p.open({pluginKey,entityId:action.entityId!,title:action.title},()=>trigger?.focus()))}
        style={{minHeight:p.height>=44?44:24,minWidth:p.height>=44?44:0,maxWidth:"100%",justifyContent:"center"}}><Text style={{fontSize:14,color:theme().accent}}>{action.title}</Text></View>:
@@ -432,7 +430,7 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
  const titleOf=(row:SessionSummary)=>row.title||t("newConversation");
  let alive=true,searchField:InputRef,categoryBack:ViewRef,categoryEntry:ViewRef,createEntry:ViewRef;
  let composing=false,blurred=false,releaseEscape:(()=>void)|undefined;
- cleanup(()=>{alive=false;releaseEscape?.();if(composing)layers.composition(false);});
+ cleanup(()=>{alive=false;releaseEscape?.();});
  const locked=()=>state.loading()||state.busy()||saving();
  const mutateBlocked=()=>locked()||!p.writable()||!!edit();
  const withFocus=(target?:string)=>requestAnimationFrame(()=>{if(p.active())(target?anchors.get(target):createEntry??categoryBack)?.focus();});
@@ -487,7 +485,7 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
    onChange={event=>replace(event.value)}
    onFocus={()=>{blurred=false;releaseEscape?.();releaseEscape=keymap.bind({escape:()=>{if(!composing)cancelName();}},{when:"always",forFocus:true});}}
    onBlur={()=>{blurred=true;releaseEscape?.();releaseEscape=undefined;queueMicrotask(()=>{if(blurred&&!composing&&edit()===current)void saveName();});}}
-   onCompositionChange={event=>{composing=event.composing;layers.composition(composing);if(!composing&&blurred&&edit()===current)void saveName();}}
+   onCompositionChange={event=>{composing=event.composing;if(!composing&&blurred&&edit()===current)void saveName();}}
    onKeyDown={event=>{if(event.key==="Escape"&&!event.isComposing&&!composing)cancelName();}}
    onSubmit={()=>void saveName(true)}
    style={{flex:1,minWidth:0,height:p.height,paddingHorizontal:8}}/>;
@@ -527,84 +525,82 @@ function History(p:{state:Controller;model:ReturnType<typeof historyModel>;zh:bo
       savingFile.set(true);saveProblem.set(false);let saved=false;
       try{saved=!!await save();}catch{saveProblem.set(true);}
       finally{savingFile.set(false);}
-      if(saved&&layers.top()?.key===key)await layers.dismiss("programmatic");
+      if(saved&&activeRequest()?.key===key)await closeForm();
      }}/>
     </>,()=>!savingFile(),origin,()=>saveButton?.focus());
    }
   }catch{if(alive)fail("cannotExportConversation");}
   finally{if(alive)exporting.set(false);}
  }
- async function browseGroups(row:SessionSummary,origin:ViewRef,point:Point,cursor?:string){
+ async function browseGroups(row:SessionSummary,origin:ViewRef,cursor?:string){
   try{
    const page=await state.groupPage(cursor);
    if(!alive||!p.active()||mutateBlocked())return;
    const groupId=row.groupId??"";
-   contextMenu("button",point,[
-    ...(page.previousCursor?[{label:t("previousGroups"),icon:"reeflat-chevron-left",press:()=>browseGroups(row,origin,point,page.previousCursor)}]:[]),
-    ...page.items.map(group=>({label:group.name,checked:group.id===groupId,press:()=>groupId!==group.id&&change(row,{groupId:group.id})})),
-    ...(page.nextCursor?[{label:t("nextGroups"),icon:"reeflat-chevron-right",press:()=>browseGroups(row,origin,point,page.nextCursor)}]:[]),
-   ],[],p.zh?"zh":"en",origin,undefined,p.touch);
+   showChoices(origin,"conversation-groups",260,close=><>
+    {page.previousCursor&&<Button label={t("previousGroups")} press={()=>{close();void browseGroups(row,origin,page.previousCursor);}}/>}
+    {page.items.map(group=><Button label={group.name} variant="ghost" selected={group.id===groupId} press={()=>{close();if(group.id!==groupId)return change(row,{groupId:group.id});}}/>)}
+    {page.nextCursor&&<Button label={t("nextGroups")} press={()=>{close();void browseGroups(row,origin,page.nextCursor);}}/>}
+   </>);
   }catch{fail("cannotUpdateConversation");}
  }
- function rowMenu(row:SessionSummary,origin:ViewRef,point:Point){
+ function rowMenu(row:SessionSummary,origin:ViewRef){
   const disabled=mutateBlocked()||row.id===state.selected()?.id&&state.active();
   const groupId=row.groupId??"";
-  contextMenu("button",point,[
+  return [
    {label:t("renameConversation"),icon:"reeflat-rename",disabled,press:()=>editName({kind:"conversation",row},row.title)},
    {label:t(row.pinned?"unpinConversation":"pinConversation"),icon:"reeflat-bookmark",disabled,press:()=>change(row,{pinned:!row.pinned})},
    {label:t("moveToGroup"),icon:"reeflat-move",disabled,children:[
     ...state.groups().map(group=>({label:group.name,checked:group.id===groupId,press:()=>groupId!==group.id&&change(row,{groupId:group.id})})),
-    ...(state.groups().length>=24?[{label:t("allGroups"),press:()=>browseGroups(row,origin,point)}]:[]),
+    ...(state.groups().length>=24?[{label:t("allGroups"),press:()=>browseGroups(row,origin)}]:[]),
     {label:t("ungrouped"),checked:!groupId,press:()=>!!groupId&&change(row,{groupId:""})},
     {label:t("createGroupAndMove"),icon:"reeflat-add",divider:true,press:()=>create(row)}]},
    {label:t(row.archived?"restoreConversation":"archiveConversation"),icon:row.archived?"reeflat-undo":"reeflat-folder-open",disabled,press:()=>change(row,{archived:!row.archived})},
    {label:t("exportConversationMarkdown"),icon:"reeflat-download",disabled:locked()||exporting()||!["web","windows","android"].includes(platform.os),press:()=>exportRow(row,origin)},
    {label:t("deleteConversation"),icon:"reeflat-delete",divider:true,danger:true,disabled,press:()=>confirmAction(p.zh?"zh":"en",titleOf(row),t("deleteConversation"),async()=>{try{await state.removeSession(row);}catch{fail("couldNotDeleteConversation");}},origin)},
-  ],[],p.zh?"zh":"en",origin,undefined,p.touch);
+  ];
  }
- function groupMenu(row:ConversationGroup,origin:ViewRef,point:Point){
+ function groupMenu(row:ConversationGroup,origin:ViewRef){
   const disabled=mutateBlocked();
-  contextMenu("button",point,[
+  return [
    {label:t("renameGroup"),icon:"reeflat-rename",disabled,press:()=>editName({kind:"group",row},row.name)},
    {label:t("deleteGroup"),icon:"reeflat-delete",divider:true,danger:true,disabled,press:()=>confirmAction(p.zh?"zh":"en",t("deleteGroupNamed",[row.name])+"\n"+t("deleteGroupMessage"),t("delete"),async()=>{try{await state.folder("delete",{id:row.id,revision:row.revision});}catch{fail("cannotUpdateConversation");}},origin)},
-  ],[],p.zh?"zh":"en",origin,undefined,p.touch);
+  ];
  }
- function Entry(q:{id:string;name:string;actions:string;selected?:boolean;expanded?:boolean;indent?:boolean;editing:()=>boolean;press:()=>unknown;menu:(origin:ViewRef,point:Point)=>void;content:()=>Content}){
+ function Entry(q:{id:string;name:string;actions:string;selected?:boolean;expanded?:boolean;indent?:boolean;editing:()=>boolean;press:()=>unknown;menu:(origin:ViewRef)=>Item[];content:()=>Content}){
   const hover=signal(false),focused=signal(false),moreFocus=signal(false);
   const revealed=()=>p.touch||hover()||focused()||moreFocus();
   let row:ViewRef,more:ViewRef;
-  const open=async()=>{const anchor=await more?.measure();if(anchor&&p.active())q.menu(more,anchor.pagePosition);};
-  return <View class="flex-row items-center" style={{borderRadius:6,minWidth:0,backgroundColor:q.selected?theme()["row-selected-bg"]:"transparent"}}
-   onMouseEnter={()=>hover.set(true)} onMouseLeave={()=>hover.set(false)} onContextMenu={event=>{if(!q.editing()&&!locked()&&row)q.menu(row,event.pagePosition);}}>
+  return <Commands source="panel" locale={p.zh?"zh":"en"} disabled={q.editing()||locked()||!p.active()} items={()=>q.menu(row)}><View class="flex-row items-center" style={{borderRadius:6,minWidth:0,backgroundColor:q.selected?theme()["row-selected-bg"]:"transparent"}}
+   onMouseEnter={()=>hover.set(true)} onMouseLeave={()=>hover.set(false)}>
    {q.editing()?<InlineName/>:<>
     <View ref={node=>{row=node;anchors.set(q.id,node);}} role="button" testID={"history-row-"+q.id} focusable focusVisibleStyle={ring()}
      accessibilityLabel={q.name} accessibilityState={{selected:q.selected,expanded:q.expanded}}
      onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} onPress={()=>run(q.press)}
-     captureKeys={["shift+f10"]} onKeyDown={event=>{if(event.key==="F10"&&event.modifiers.shift&&!locked())void open();}}
      class="flex-row items-center" style={{height:p.touch?p.height:q.expanded===undefined?34:32,flex:1,minWidth:0,paddingLeft:q.indent?24:10,paddingRight:!p.touch&&revealed()?37:8,gap:6,borderRadius:6}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}>
      {q.content()}
     </View>
-    <View role="button" focusable accessibilityLabel={q.actions} disabled={locked()} focusVisibleStyle={ring()} ref={node=>more=node}
-     onFocus={()=>moreFocus.set(true)} onBlur={()=>moreFocus.set(false)} onPress={()=>run(open)} class="items-center justify-center"
+    <Commands source="button" locale={p.zh?"zh":"en"} disabled={locked()||!p.active()} items={()=>q.menu(more)}><View role="button" accessibilityLabel={q.actions} disabled={locked()} focusVisibleStyle={ring()} ref={node=>more=node}
+     onFocus={()=>moreFocus.set(true)} onBlur={()=>moreFocus.set(false)} class="items-center justify-center"
      style={{...(!p.touch?{position:"absolute" as const,right:2,top:0}:{}),height:p.height,width:p.height,opacity:revealed()?1:0,pointerEvents:revealed()?"auto":"none",borderRadius:6}}
      hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}>
      <Icon name="reeflat-more" size={16} color={theme()["text-muted"]}/>
-    </View>
+    </View></Commands>
    </>}
-  </View>;
+  </View></Commands>;
  }
  function row(item:SessionSummary){
   const selected=()=>state.selected()?.id===item.id;
   return <Entry id={item.id} name={titleOf(item)} actions={t("conversationActionsNamed",[titleOf(item)])} selected={selected()} indent={!!item.groupId&&!archive()}
    editing={()=>{const current=edit();return current?.kind==="conversation"&&current.row.id===item.id;}} press={async()=>{if(await saveName()&&await state.choose(item.id))p.close();}}
-   menu={(origin,point)=>rowMenu(item,origin,point)} content={()=> <>{item.pinned&&<View role="image" accessibilityLabel={t("pinnedConversation")}><Icon name="reeflat-bookmark" size={14} color={theme().accent}/></View>}<Text style={{flex:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:selected()?theme().accent:theme().text}}>{titleOf(item)}</Text></>}/>;
+   menu={origin=>rowMenu(item,origin)} content={()=> <>{item.pinned&&<View role="image" accessibilityLabel={t("pinnedConversation")}><Icon name="reeflat-bookmark" size={14} color={theme().accent}/></View>}<Text style={{flex:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:selected()?theme().accent:theme().text}}>{titleOf(item)}</Text></>}/>;
  }
  function group(item:ConversationGroup&{count?:number}){
   const expanded=()=>!model.folded().has(item.id);
   const editing=()=>{const current=edit();return current?.kind==="group"&&current.row.id===item.id;};
   return <View style={{gap:2}}>
    <Entry id={item.id} name={item.name} actions={t("groupActionsNamed",[item.name])} expanded={expanded()} editing={editing}
-    press={async()=>{if(await saveName())setFold(item.id,expanded());}} menu={(origin,point)=>groupMenu(item,origin,point)}
+    press={async()=>{if(await saveName())setFold(item.id,expanded());}} menu={origin=>groupMenu(item,origin)}
     content={()=><><Icon name={expanded()?"reeflat-chevron-down":"reeflat-chevron-right"} size={14}/><Text style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:13,color:theme()["text-secondary"]}}>{item.name}</Text><Text style={{fontSize:12,color:theme()["text-muted"]}}>{item.count??0}</Text></>}/>
   </View>;
  }
@@ -669,6 +665,12 @@ export function AssistantChat(p:ChatProps){
  const modelScope:Parameters<typeof ModelPicker>[0]["scope"]={locale:()=>p.locale,get seed(){return {mobile:touch()};},appearance:p.navigation.appearance};
  const initialComposerLayout=signal(false);
  const history=signal(false),composing=signal(false),focused=signal(false),refs=signal<Reference[]>([]),error=signal(""),marker=signal<{kind:"ref"|"cmd";scope:string;sessionId:string;token?:InputMarker}|undefined>(undefined);
+ let historyWidth:ReturnType<typeof bindSidebar>|undefined;
+ effect(()=>{
+  if(!showSidebar()||historyWidth)return;
+  historyWidth=bindSidebar("assistant-sidebar",244,sidebarWidth.set);
+  void historyWidth.ready.catch(()=>{});
+ });
  const historyData=historyModel(state,()=>p.visible()&&(showSidebar()||history()));
  let historyReady=()=>true;
  let inlineHistoryGuard:((escape?:boolean)=>Promise<boolean>)|undefined,popupHistoryGuard:((escape?:boolean)=>Promise<boolean>)|undefined;
@@ -690,24 +692,24 @@ export function AssistantChat(p:ChatProps){
  p.guard?.(async()=>await allowHistoryLeave()&&await state.leave(),()=>!history()&&!composing()&&historyReady()&&state.canLeave());
  const focus=(offset?:number)=>requestAnimationFrame(()=>{input?.focus();if(offset!==undefined)input?.setSelection(offset,offset);});
  function clearMarker(){marker.set(undefined);searchEpoch++;refs.set([]);query.set("");page.set({});}
- function closeMarker(){clearMarker();if(ownsMarkerLayer&&layers.top()?.key===markerLayer)return layers.dismiss("programmatic");}
+ function closeMarker(){clearMarker();if(ownsMarkerLayer&&activeRequest()?.key===markerLayer)return closeForm();}
  function openMarker(kind:"ref"|"cmd",token?:InputMarker){
   const closed=closeMarker(),selected={kind,scope:p.navigation.identity(),sessionId:state.draft().sessionId,token};
   marker.set(selected);
   void Promise.resolve(closed).then(async()=>{
    const anchor=await input?.measure();
-   if(!anchor||marker()!==selected||!p.visible()||layerOpen(markerLayer)){if(marker()===selected)clearMarker();return;}
+   if(!anchor||marker()!==selected||!p.visible()||requestOpen(markerLayer)){if(marker()===selected)clearMarker();return;}
    let searchField:ViewRef,firstCommand:ViewRef;
    const label=t(kind==="ref"?"searchReferences":"searchCommands");
    ownsMarkerLayer=true;
-   presentLayer({key:markerLayer,kind:"popover",placement:"anchor",anchor:{...anchor.pagePosition,...anchor.bounds.size},titlebar:shellTitlebar(),keyboard:true,
+   showForm({key:markerLayer,anchor:input,side:"top",titlebar:shellTitlebar(),
     beforeClose:()=>{ownsMarkerLayer=false;if(marker()===selected)clearMarker();return true;},
     initialFocus:()=>((kind==="cmd"&&!touch()?firstCommand:undefined)??searchField)?.focus(),
     returnFocus:()=>{if(selected.scope===p.navigation.identity()&&selected.sessionId===state.draft().sessionId&&p.visible())input?.focus();},
     content:()=><View role="dialog" accessibilityLabel={label} style={{width:Math.min(330,windowSize().width-24),maxHeight:240,gap:4,padding:8,borderRadius:10,borderWidth:1,borderColor:theme()["popover-border"],backgroundColor:theme()["popover-bg"]}}>
      {kind==="ref"&&<View class="flex-row" style={{gap:3,flexWrap:"wrap"}}>{sources.map((key,index)=><Button height={height()} variant="ghost" selected={source()===key} label={zh()?["笔记","任务","日记","灵感胶囊"][index]:["Notes","Tasks","Journal","Capsules"][index]} fontSize={13} press={()=>{source.set(key);refs.set([]);search();}}/>)}</View>}
      <AgentInput scope={modelScope} inline search label={label} placeholder={label} bind={node=>searchField=node} value={query()} set={value=>{query.set(value);if(kind==="ref")search();}}/>
-     <Scroll style={{flexShrink:1}}>
+     <Scroll smoothWheel style={{flexShrink:1}}>
       {kind==="ref"?<>
        {refs().map(item=><Button alignStart variant="ghost" height={height()} label={item.title} press={()=>reference(item)}/>)}
        {(page().cursor||page().indexCursor)&&<Button variant="ghost" height={height()} label={t("moreReferences")} press={()=>search(true)}/>}
@@ -729,15 +731,15 @@ export function AssistantChat(p:ChatProps){
  const historyLayer="assistant-conversation-history";
  async function toggleHistory(){
   await closeMarker();
-  if(history()){await layers.dismiss("programmatic");return;}
-  const anchor=await historyTrigger?.measure();if(!anchor||!p.visible()||layerOpen(historyLayer))return;
+  if(history()){await closeForm();return;}
+  const anchor=await historyTrigger?.measure();if(!anchor||!p.visible()||requestOpen(historyLayer))return;
   history.set(true);
   let first:ViewRef;
-  presentLayer({key:historyLayer,kind:"popover",placement:"anchor",anchor:{...anchor.pagePosition,...anchor.bounds.size},titlebar:shellTitlebar(),keyboard:true,
+  showForm({key:historyLayer,anchor:historyTrigger,titlebar:shellTitlebar(),
    initialFocus:()=>first?.focus(),returnFocus:()=>{if(p.visible())historyTrigger?.focus();},beforeClose:async reason=>{if(state.busy()||await popupHistoryGuard?.(reason==="escape")===false)return false;popupHistoryGuard=undefined;history.set(false);return true;},
    content:()=><View role="dialog" accessibilityLabel={t("conversations")} style={{width:Math.min(340,windowSize().width-24),height:Math.min(480+12+2,Math.max(0,windowSize().height-40-keyboardFrame().height)),borderRadius:10,borderWidth:1,borderColor:theme()["popover-border"],backgroundColor:theme()["popover-bg"]}}>
     <History state={state} model={historyData} zh={zh()} height={height()} touch={touch()} active={()=>p.visible()&&history()} writable={p.writable} scope={modelScope}
-     close={()=>{nearEnd=true;void layers.dismiss("programmatic");}} start={startConversation} bind={node=>first=node} popup register={guard=>popupHistoryGuard=guard}/>
+     close={()=>{nearEnd=true;void closeForm();}} start={startConversation} bind={node=>first=node} popup register={guard=>popupHistoryGuard=guard}/>
    </View>});
   void state.list().catch(()=>error.set(t("cannotReadConversation")));
  }
@@ -844,7 +846,7 @@ export function AssistantChat(p:ChatProps){
   effect(()=>{
    if(requested||!p.visible()||!initialComposerLayout()||state.locked())return;
    requestAnimationFrame(()=>{
-    if(requested||!p.visible()||state.locked()||layers.top()?.key!=="assistant-drawer")return;
+    if(requested||!p.visible()||state.locked()||activeRequest()?.key!=="assistant-drawer")return;
     requested=true;
     if(!focused())input?.focus();
    });
@@ -854,11 +856,11 @@ export function AssistantChat(p:ChatProps){
  async function approvalMenu(){
   const frame=await approval.measure();if(!frame||!state.canChangeApproval())return;
   const key="assistant-approval-options";let initial:ViewRef;
-  presentLayer({key,kind:"popover",placement:"anchor",anchor:{...frame.pagePosition,...frame.bounds.size},titlebar:shellTitlebar(),keyboard:true,
+  showForm({key,anchor:approval,side:"top",titlebar:shellTitlebar(),
    returnFocus:()=>approval?.focus(),initialFocus:()=>initial?.focus(),beforeClose:()=>!state.busy(),
    content:()=><View accessibilityLabel={t("approvalMode")} style={{gap:2,width:Math.min(224,windowSize().width-28),padding:6,borderRadius:8,borderWidth:1,borderColor:theme()["popover-border"],backgroundColor:theme()["popover-bg"]}}>
     {modes.map((mode,index)=><View role="button" focusable disabled={state.busy()||!p.writable()} accessibilityLabel={t(approvalTitles[index])} accessibilityHint={t(approvalDetails[index])} accessibilityState={{selected:mode===approvalMode()}} focusVisibleStyle={ring()} ref={node=>{if(mode===approvalMode())initial=node;}}
-      onPress={()=>run(async()=>{if(mode!==approvalMode())await state.changeApproval(mode);if(mode===approvalMode()&&layers.top()?.key===key)await layers.dismiss("programmatic");})}
+      onPress={()=>run(async()=>{if(mode!==approvalMode())await state.changeApproval(mode);if(mode===approvalMode()&&activeRequest()?.key===key)await closeForm();})}
       tooltip={<Tooltip style={{padding:6,borderRadius:6,backgroundColor:theme()["menu-bg"]}}><Text style={{fontSize:12,color:theme().text}}>{t(approvalDetails[index])}</Text></Tooltip>}
       hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} class="flex-row items-center" style={{padding:7,gap:6,minHeight:touch()?44:32,borderRadius:5,backgroundColor:mode===approvalMode()?theme()["row-selected-bg"]:"transparent"}}>
       <View style={{width:14}}>{mode===approvalMode()&&<Icon name="reeflat-check" size={14}/>}</View><ApprovalIcon mode={mode}/>
@@ -886,19 +888,10 @@ export function AssistantChat(p:ChatProps){
   if(m.calibrated&&adjustment)parts.push(["contextCalibrationAdjustment",adjustment]);return parts;
  };
  const hoverContext=signal(false);
- let hoverExit:ReturnType<typeof setTimeout>;
  const contextKey="assistant-context";
- function hideContextHover(){clearTimeout(hoverExit);hoverContext.set(false);}
- function delayContextHide(){clearTimeout(hoverExit);hoverExit=setTimeout(hideContextHover,170);}
- function enterContextHover(){
-  if(!p.visible()||layers.top())return;
-  clearTimeout(hoverExit);
-  if(!hoverContext()){hoverContext.set(true);state.refreshContext();}
- }
- effect(()=>{composerScope();untracked(hideContextHover);});
- cleanup(()=>clearTimeout(hoverExit));
+ effect(()=>{composerScope();hoverContext.set(false);});
  function contextDetail(command?:{text:string;remaining:string},bind?:(node:ViewRef)=>void,hovering=false){
-  return <View accessibilityLabel={t("contextMeter")} testID="assistant-context-detail" onMouseEnter={hovering?()=>clearTimeout(hoverExit):undefined} onMouseLeave={hovering?delayContextHide:undefined} style={{width:Math.min(292,windowSize().width-28),padding:12,gap:8,borderRadius:10,borderWidth:1,borderColor:theme()["popover-border"],backgroundColor:theme()["popover-bg"]}}>
+  return <View accessibilityLabel={t("contextMeter")} testID="assistant-context-detail" style={{width:Math.min(292,windowSize().width-28),padding:12,gap:8,borderRadius:10,borderWidth:1,borderColor:theme()["popover-border"],backgroundColor:theme()["popover-bg"]}}>
     <Text style={{fontWeight:600,fontSize:14,color:theme().text}}>{t("contextMeter")}</Text>
     {!!state.usage()&&<>
      <Text style={{fontSize:15,color:state.usage()!.percent>=80?theme().warning:theme().text}}>{meterLabel()}</Text>
@@ -912,24 +905,22 @@ export function AssistantChat(p:ChatProps){
     {configured()&&!state.usage()&&!state.contextIssue()&&<Text role="status" style={{fontSize:12,color:theme()["text-secondary"]}}>{t("contextMeasuring")}</Text>}
     {!!state.usage()&&!state.usage()?.canCompact&&!state.pendingCompaction()&&!state.busy()&&<Text style={{fontSize:12,color:theme()["text-secondary"]}}>{t("contextNothingToCompact")}</Text>}
     {(state.contextIssue()||state.pendingCompaction()&&!state.busy())&&<Text role="alert" style={{fontSize:12,color:theme().danger}}>{t(state.contextIssue()||"contextCompactionUnconfirmed")}</Text>}
-    <View class="flex-row justify-end" style={{gap:4,flexWrap:"wrap"}}>
+    {!hovering&&<View class="flex-row justify-end" style={{gap:4,flexWrap:"wrap"}}>
      {state.contextIssue()==="contextReadFailed"&&<Button height={height()} fontSize={12} variant="text" label={t("contextRetry")} press={state.refreshContext}/>}
      {state.pendingCompaction()?<>
       <Button bind={bind} variant="text" height={height()} fontSize={12} label={t("checkStatus")} disabled={state.busy()||state.active()||!p.writable()} press={()=>state.checkCompaction()}/>
       <Button variant="ghost" height={height()} fontSize={12} label={t("contextRetryCompaction")} disabled={state.busy()||state.active()||!p.writable()} press={()=>state.checkCompaction(true)}/>
      </>:<Button bind={bind} variant="ghost" height={height()} fontSize={12} label={t(state.busy()?"contextCompacting":"contextCompactNow")} disabled={!state.canCompact()} press={()=>state.compact(command)}/>}
-    </View>
+    </View>}
    </View>;
  }
  async function openContext(command?:{text:string;remaining:string}){
-  hideContextHover();
+  hoverContext.set(false);
   const scope=p.navigation.identity(),session=state.selected()?.id,text=state.draft().text,selection=range??lastRange;
-  if(layerOpen(contextKey)||!p.visible())return;
+  if(requestOpen(contextKey)||!p.visible())return;
   const opener=command?input:meterButton;
-  const frame=await (meterButton??opener)?.measure();
-  if(scope!==p.navigation.identity()||session!==state.selected()?.id||!p.visible())return;
   let action:ViewRef;
-  presentLayer({key:contextKey,kind:"popover",placement:frame?"anchor":"center",anchor:frame?{...frame.pagePosition,...frame.bounds.size}:undefined,titlebar:shellTitlebar(),keyboard:true,
+  showForm({key:contextKey,anchor:meterButton??opener,side:"top",titlebar:shellTitlebar(),
    beforeClose:()=>!state.busy(),initialFocus:()=>action?.focus(),returnFocus:()=>requestAnimationFrame(()=>{
     if(scope!==p.navigation.identity()||session!==state.selected()?.id||!p.visible())return;
     (command?input:meterButton)?.focus();
@@ -945,7 +936,12 @@ export function AssistantChat(p:ChatProps){
   if(p.visible()&&state.draft().text===text&&state.draft().sessionId===active.sessionId)return openContext({text,remaining:removeMarker(text,active.token)});
  }
  function contextButton(){
-  return <><View role="button" focusable accessibilityLabel={meterLabel()} testID="assistant-context-meter" ref={node=>meterButton=node} onMouseEnter={enterContextHover} onMouseLeave={delayContextHide} onPress={()=>run(()=>openContext())} focusVisibleStyle={ring()} class="items-center justify-center" style={{width:height(),height:height(),borderRadius:6}}>
+  return <HoverCard open={hoverContext()} align="end" placement="top" margin={8} openDelay={300}
+   onOpenChange={event=>{
+    const open=event.open&&p.visible()&&!requestOpen(contextKey);
+    hoverContext.set(open);
+    if(open)state.refreshContext();
+   }} trigger={<View role="button" focusable accessibilityLabel={meterLabel()} testID="assistant-context-meter" ref={node=>meterButton=node} onPress={()=>run(()=>openContext())} focusVisibleStyle={ring()} class="items-center justify-center" style={{width:height(),height:height(),borderRadius:6}}>
    <Canvas style={{width:18,height:18,pointerEvents:"none"}} draw={context=>{
     const ratio=Math.max(0,Math.min(100,state.usage()?.percent??0))/100;
     context.clearRect(0,0,18,18);
@@ -953,7 +949,7 @@ export function AssistantChat(p:ChatProps){
     context.beginPath();context.arc(9,9,6.5,0,2*Math.PI);context.stroke();
     if(ratio){context.strokeStyle=ratio>=.8?theme().warning:theme().accent;context.beginPath();context.arc(9,9,6.5,-Math.PI/2,-Math.PI/2+ratio*2*Math.PI);context.stroke();}
    }}/>
-  </View>{hoverContext()&&<Overlay anchor={meterButton} align="end" placement="bottom" offset={4} margin={8} onCancel={hideContextHover}>{contextDetail(undefined,undefined,true)}</Overlay>}</>;
+  </View>}>{hoverContext()&&contextDetail(undefined,undefined,true)}</HoverCard>;
  }
  function removeComposerChip(changes:{attachments?:ChatAttachment[];references?:Reference[]}){
   if(state.locked())return;
@@ -1021,20 +1017,20 @@ export function AssistantChat(p:ChatProps){
   }finally{restoringArchive.set(false);}
  }
  async function startConversation(){
-  if(await allowHistoryLeave()&&await state.begin()){historyData.archive.set(false);if(history()&&layers.top()?.key===historyLayer)await layers.dismiss("programmatic");nearEnd=true;focus();}
+  if(await allowHistoryLeave()&&await state.begin()){historyData.archive.set(false);if(history()&&activeRequest()?.key===historyLayer)await closeForm();nearEnd=true;focus();}
  }
  async function toggleSidebar(open:boolean){
   if(!open&&!await allowHistoryLeave())return;
   closeMarker();sidebar.set(open);
   requestAnimationFrame(()=>(open?firstHistory:expandHistory)?.focus());
  }
- return <View class="flex-1 flex-row" testID="assistant-chat" onLayout={event=>pane.set(event.bounds.size.width)} style={{backgroundColor:theme().surface,minWidth:0}}>
-  {inlineHistory()&&<View style={{display:showSidebar()?"flex":"none",width:sidebarWidth(),borderRightWidth:1,borderColor:theme()["border-soft"]}}>
-   <History state={state} model={historyData} zh={zh()} height={height()} touch={touch()} active={()=>p.visible()&&showSidebar()} writable={p.writable} scope={modelScope}
-    close={()=>{nearEnd=true;focus();}} start={startConversation} bind={node=>firstHistory=node} collapse={()=>toggleSidebar(false)} register={(guard,ready)=>{inlineHistoryGuard=guard;historyReady=ready;}}/>
-   <View class="absolute" style={{right:-4,top:0,bottom:0}}><SidebarSeparator name={t("resizeConversations")} width={sidebarWidth()} container={paneWidth()} min={200} max={360} onResize={sidebarWidth.set} onCommit={sidebarWidth.set}/></View>
-  </View>}
-  <View class="flex-1" style={{minWidth:0}}>
+ return <ResizablePanelGroup class="flex-1" testID="assistant-chat" onLayout={event=>pane.set(event.bounds.size.width)} style={{backgroundColor:theme().surface,minWidth:0}}
+  handleAccessibilityLabel={t("resizeConversations")} handleClass={splitterClass} handleStyle={splitterStyle()}>
+  <ResizablePanel visible={showSidebar()} fixed size={sidebarWidth()} minSize={200} maxSize={360} onResize={({size})=>{if(historyWidth)run(historyWidth.commit(size));}}>
+   {inlineHistory()&&<History state={state} model={historyData} zh={zh()} height={height()} touch={touch()} active={()=>p.visible()&&showSidebar()} writable={p.writable} scope={modelScope}
+    close={()=>{nearEnd=true;focus();}} start={startConversation} bind={node=>firstHistory=node} collapse={()=>toggleSidebar(false)} register={(guard,ready)=>{inlineHistoryGuard=guard;historyReady=ready;}}/>}
+  </ResizablePanel>
+  <ResizablePanel minSize={0}>
   <View class="flex-row items-center" style={{gap:3,height:touch()?60:49,paddingHorizontal:12,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
    {inlineHistory()&&!sidebar()&&<Button variant="icon" height={height()} width={height()} label={t("expandConversations")} icon="reeflat-sidebar-expand" bind={node=>expandHistory=node} press={()=>toggleSidebar(true)}/>}
    <Text style={{flex:1,minWidth:30,fontWeight:600,fontSize:14,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{state.selected()?.title||(showSidebar()?"":zh()?"AI 助理":"AI assistant")}</Text>
@@ -1077,17 +1073,18 @@ export function AssistantChat(p:ChatProps){
    </View>}
   </View>
    {empty()&&<Text testID="assistant-welcome" style={{fontSize:parseFloat(theme()[paneWidth()<=600?"type-size-title":"type-size-display"]),fontWeight:600,color:theme().text,textAlign:"center",paddingHorizontal:16,marginBottom:12}}>{t(quick())}</Text>}
+   <View style={{alignSelf:"center",width:"100%",maxWidth:744,paddingHorizontal:12}}>
    {archived()?<View role="status" testID="assistant-archive-status" accessibilityState={{busy:restoringArchive()}} class="flex-row items-center justify-between"
-    style={{alignSelf:"center",width:Math.min(720,Math.max(0,paneWidth()-(showSidebar()?sidebarWidth():0)-24)),marginTop:4,marginBottom:12,paddingHorizontal:14,paddingVertical:8,gap:12,flexWrap:"wrap",borderWidth:1,borderColor:theme()["border-soft"],borderRadius:10,backgroundColor:theme()["surface-soft"]}}>
+    style={{marginTop:4,marginBottom:12,paddingHorizontal:14,paddingVertical:8,gap:12,flexWrap:"wrap",borderWidth:1,borderColor:theme()["border-soft"],borderRadius:10,backgroundColor:theme()["surface-soft"]}}>
     <View class="flex-row items-center" style={{gap:8}}><Icon name="reeflat-folder-open" size={16} color={theme()["text-secondary"]}/><Text style={{fontSize:14,color:theme()["text-secondary"]}}>{t("conversationIsArchived")}</Text></View>
     <Button variant="ghost" height={height()} label={t("restoreConversation")} icon="reeflat-undo" size={14}
      disabled={restoringArchive()||state.busy()||state.loading()||state.active()||!p.writable()} press={restoreArchive}/>
    </View>:
-   <View testID="assistant-composer" onLayout={event=>initialComposerLayout.set(event.bounds.size.width>0&&event.bounds.size.height>0)} onFileDrop={event=>run(()=>fileDrop(event))} style={{margin:12,padding:8,alignSelf:"center",width:Math.min(720,Math.max(0,paneWidth()-(showSidebar()?sidebarWidth():0)-24)),gap:0,borderWidth:1,borderRadius:18,borderColor:focused()?theme()["input-focus-border"]:theme()["border-soft"],boxShadow:theme()["card-shadow"]}}>
+   <View testID="assistant-composer" onLayout={event=>initialComposerLayout.set(event.bounds.size.width>0&&event.bounds.size.height>0)} onFileDrop={event=>run(()=>fileDrop(event))} style={{marginVertical:12,padding:8,gap:0,borderWidth:1,borderRadius:18,borderColor:focused()?theme()["input-focus-border"]:theme()["border-soft"],boxShadow:theme()["card-shadow"]}}>
     {!!state.draft().attachments?.length&&<View role="group" accessibilityLabel={t("attachments")} class="flex-row" style={{flexWrap:"wrap",gap:4,marginVertical:4,minWidth:0}}>
      {state.draft().attachments!.map(file=><ComposerChip name={file.name} action={t("removeAttachment")} disabled={state.locked()} height={height()} remove={()=>removeComposerChip({attachments:state.draft().attachments!.filter(row=>row.id!==file.id)})}/>)}
     </View>}
-    {!!state.draft().attachments?.length&&<Scroll style={{maxHeight:76}}>
+    {!!state.draft().attachments?.length&&<Scroll smoothWheel style={{maxHeight:76}}>
      {state.usage()?.sendRanges?.length?state.usage()?.sendRanges?.map(row=><Text style={{fontSize:12,color:theme()["text-secondary"]}}>{sendDisclosure(row,zh())}</Text>):<Text style={{fontSize:12,color:theme()["text-secondary"]}}>{zh()?"原件仅存本机，模型按预算读取预览":"Originals stay local. Model previews follow its budget."}</Text>}
     </Scroll>}
     {!!state.draft().references.length&&<View class="flex-row" style={{flexWrap:"wrap",gap:4,marginVertical:4,minWidth:0}}>
@@ -1097,7 +1094,7 @@ export function AssistantChat(p:ChatProps){
      readonly={state.locked()} value={state.draft().text} placeholder={zh()?"尽管问，@ 引用条目，/ 使用指令":"Ask anything, @ for entries, / for commands"} onChange={event=>change(event.value)}
      onFocus={()=>focused.set(true)} onBlur={()=>{focused.set(false);lastRange=range??lastRange;range=undefined;pastingText=false;}}
      onSelectionChange={event=>{range={start:event.start,end:event.end};lastRange=range;}}
-     onCompositionChange={event=>{composing.set(event.composing);if(event.composing)closeMarker();layers.composition(event.composing);}}
+     onCompositionChange={event=>{composing.set(event.composing);if(event.composing)closeMarker();}}
      onSubmit={()=>run(submit)} onKeyDown={event=>{pastingText=false;if(event.key==="Escape"&&!event.isComposing&&!composing()&&marker())closeMarker();}}
      onPaste={event=>run(()=>pasteFiles(event))}
      style={{minHeight:52,maxHeight:144,fontSize:14,paddingHorizontal:8,paddingVertical:6,color:theme().text,placeholderColor:theme()["text-secondary"],borderWidth:0}}/>
@@ -1115,6 +1112,7 @@ export function AssistantChat(p:ChatProps){
      {submitButton()}
     </View>
    </View>}
+   </View>
    {empty()&&<>
     <View class="flex-row justify-center" testID="assistant-quick-prompts" style={{alignSelf:"center",width:"95%",maxWidth:720,gap:8,flexWrap:"wrap",paddingBottom:8}}>
      {quickPrompts.map(([icon,label,prompt])=><View role="button" focusable accessibilityLabel={t(label)} focusVisibleStyle={ring()} disabled={state.locked()||composing()} onPress={()=>prefill(quickText(prompt))} class="flex-row items-center" style={{height:height(),paddingHorizontal:11,gap:7,borderWidth:1,borderColor:theme()["border-soft"],borderRadius:8,backgroundColor:theme()["surface-soft"]}}><Icon name={icon} size={15} color={theme()["text-secondary"]}/><Text style={{fontSize:14,color:theme()["text-secondary"]}}>{t(label)}</Text></View>)}
@@ -1128,6 +1126,6 @@ export function AssistantChat(p:ChatProps){
    {!!state.conflict()&&<Button variant="ghost" height={height()} label={t("keepThisDraft")} press={()=>state.check(true)}/>}
    {!state.configuration()&&<Button variant="ghost" height={height()} label={zh()?"重试":"Retry"} press={state.retry}/>}
   </View>}
-  </View>
- </View>;
+  </ResizablePanel>
+ </ResizablePanelGroup>;
 }

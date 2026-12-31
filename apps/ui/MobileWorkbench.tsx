@@ -1,9 +1,9 @@
+import {closeForm,activeRequest} from "./FormRequests";
 import {View,Text,Scroll,host,signal,effect,cleanup,safeAreaInsets,keyboardFrame,lifecycle,windowSize,PanResponder,inputModality,reduceMotion,fontScale,type ViewRef} from "nsh";
 import {PluginView,hasView,viewSequence} from "./PluginView";
 import {sameSurface,canSwitchView,type Handoff,deliverTo,leaveViews,backWithin,type Reach,type Surface} from "./view-host";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,ring,run} from "./ShellControls";
-import {layers,layersVisible} from "./LayerHost";
 import {presentNotificationCenter} from "./Notifications";
 import {translate,type Language} from "./language";
 import {PluginAppIcon} from "./PluginAppIcon";
@@ -25,7 +25,7 @@ function MobileLibrary(p:{records:Plugin[];locale:Language;open:(route:string)=>
  const rows=()=>[...entries(p.records).map(entry=>({row:entry.row,title:entry.view.title[p.locale],route:entry.route})),
  ...p.records.filter(row=>row.installed&&!row.issue&&row.appIcon&&row.views.some(view=>view.hosts.includes("desktopCanvas"))&&!row.views.some(view=>view.hosts.includes("mobilePage"))).map(row=>({row,title:row.name[p.locale],route:""}))];
  const style=()=>({minHeight:56,paddingHorizontal:12,gap:12});
- return <Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(13),paddingVertical:17}}>
+ return <Scroll smoothWheel class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(13),paddingVertical:17}}>
  <View style={{borderRadius:14,backgroundColor:theme().surface,overflow:"hidden"}}>
  {rows().map(({row,route,title},i)=><View role="button" accessibilityLabel={title} accessibilityState={{disabled:!route}} focusable={!!route} focusVisibleStyle={ring()} onPress={()=>{if(route)p.open(route);}} class="flex-row items-center" style={style()}>
   {i>0&&<Divider left={60}/>}
@@ -41,7 +41,7 @@ export function MobileWorkbench(p:Props){
  const available=signal(false),snapshots=p.snapshots??workbenchReceiver(p.initial),current=snapshots.current,records=signal(p.plugins),home=signal<HomeSnapshot>({state:"",value:mobileHome});
  const searchMounted=signal(false),libraryMounted=signal(false);
  const trail=signal<string[]>([]),visited=viewSequence<string>(pageView),target=signal(""),issue=signal("");
- const selected=()=>trail().at(-1)??"",onHome=()=>!selected()&&lifecycle()==="active"&&!layersVisible();
+ const selected=()=>trail().at(-1)??"",onHome=()=>!selected()&&lifecycle()==="active"&&!activeRequest();
  const cards=new Map<string,Summary>(),mounted=new Map<string,Surface>();
  const primary=()=>entries(records()),find=(route:string)=>primary().find(entry=>entry.route===route);
  const tabs=()=>home().value.tabs.flatMap(route=>find(route)??[]);
@@ -151,7 +151,7 @@ export function MobileWorkbench(p:Props){
   }
  }
  function back(){
-  if(layers.escapeKey(false,false))return;
+  if(activeRequest())return;
   run(()=>routes.schedule(false,async()=>{
   if(selected()==="settings"||selected()==="editor")tabBack?.();else if(mounted.has(selected())){
    const route=selected(),surface=mounted.get(route)!;
@@ -211,11 +211,11 @@ export function MobileWorkbench(p:Props){
   if(center){notices();return;}
   if(!moduleKey||!viewKey)throw Error("view_unavailable");
   await reach({moduleKey,viewKey,detail});
-  if(layers.top()?.key==="notification-center")await layers.dismiss("programmatic");
+  if(activeRequest()?.key==="notification-center")await closeForm();
  }
  p.registerNotice(openNotice);
  function refresh(){
-  if(refreshing()||!onHome()||layers.top()||keyboardFrame().height>0)return;
+  if(refreshing()||!onHome()||activeRequest()||keyboardFrame().height>0)return;
   const ticket=++round,started=Date.now();
   refreshing.set(true);distance.set(38);
   function end(){if(ticket===round){round++;distance.set(0);refreshing.set(false);}}
@@ -228,7 +228,7 @@ export function MobileWorkbench(p:Props){
    clearTimeout(release);release=setTimeout(end,Math.max(0,480-(Date.now()-started)));
   })();
  }
- const pullBlocked=()=>offset()>1||!onHome()||refreshing()||!!layers.top()||keyboardFrame().height>0;
+ const pullBlocked=()=>offset()>1||!onHome()||refreshing()||!!activeRequest()||keyboardFrame().height>0;
  let blocked=false;
  const reset=()=>{blocked=true;if(!refreshing())distance.set(0);};
  const pan=PanResponder.create({
@@ -251,7 +251,7 @@ export function MobileWorkbench(p:Props){
  }
  if(p.seed.android)void updateBadge(true).catch(()=>{});
  effect(()=>{
-  const guarded=!!selected()||layersVisible()||!!layers.top();
+  const guarded=!!selected()||!!activeRequest();
   void host.call("navigation.guard",guarded).catch(()=>{});
  });
  effect(()=>{
@@ -277,7 +277,7 @@ export function MobileWorkbench(p:Props){
  <View class="absolute inset-0" style={{opacity:refreshing()?1:0}}><Icon name="reeflat-refresh" size={16} color={theme().accent}/></View>
  </View>
  <Text style={{fontSize:12,color:refreshing()||distance()>=56?theme().accent:theme()["text-muted"]}}>{pull()?t("mobileHome."+(refreshing()?"refreshing":distance()>=56?"release":"pull")):""}</Text></View>
- <Scroll class="flex-1" onLayout={event=>height.set(event.bounds.size.height)} onScroll={event=>offset.set(event.offset.y)}>
+ <Scroll smoothWheel class="flex-1" onLayout={event=>height.set(event.bounds.size.height)} onScroll={event=>offset.set(event.offset.y)}>
  <View style={{width:windowSize().width,paddingHorizontal:(windowSize().width-width())/2,paddingTop:8+(reduceMotion()?0:distance()),paddingBottom:20}}>
  <View role="button" focusable focusVisibleStyle={ring()} accessibilityLabel={t("mobileHome.refresh")} onFocus={()=>keyboard.set(true)} onBlur={()=>keyboard.set(false)} onPress={refresh} class="items-center justify-center" style={{position:"absolute",top:8,left:(windowSize().width-82)/2,height:48,width:82,zIndex:2,borderRadius:6,pointerEvents:focus()?"auto":"none",opacity:focus()?1:0}}>
  <Text style={{fontSize:13,color:theme().accent}}>{t("mobileHome.refresh")}</Text></View>

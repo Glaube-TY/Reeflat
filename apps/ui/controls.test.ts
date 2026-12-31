@@ -1,7 +1,7 @@
 import {test,expect} from "nsh/test";
 import {categoryStatistics,trendStatistics,currencyDecimal} from "./summary-statistics";
 import {resourceTile,resourceDisplay} from "./shared-controls";
-import {notificationCenter,instantFeedback,type Notice,type NoticeInvoke} from "./notification-feed";
+import {notificationCenter,createFeedback,type Notice,type NoticeInvoke} from "./notification-feed";
 test("已展开摘要静默核对时保留第二页，切换范围拒绝迟到页",async()=>{
  const list=summaryList(()=>{});
  const row=(id:string)=>({id,title:id});
@@ -35,7 +35,7 @@ test("同一范围的连续失效只追加一次，权限丢失立刻隔离",asy
  await list.refresh("scope",false,async()=>page("forbidden"));
  expect(list.state().rows).toEqual([]);
 });
-import {paletteColors,resourceIconPixels,resourceImage,sidebarSize,listWindow,horizontalSwipe,summaryList} from "./shared-controls";
+import {paletteColors,resourceIconPixels,resourceImage,summaryList} from "./shared-controls";
 import {documentImage,applicationImage} from "./document-images";
 test("三份通知列表独立翻页，重复条目不追加，已读和来源路由不当成即时反馈",async()=>{
  const keys:string[]=[],item=(jobId:string):Notice=>({jobId,provider:"tasks",state:"pending",fireAt:0,deliveryState:"accepted",status:"accepted",payload:{title:{en:"one",zh:"一"},body:{en:"",zh:""}}});
@@ -49,22 +49,42 @@ test("三份通知列表独立翻页，重复条目不追加，已读和来源�
  const opened:string[]=[];for(const key of ["a","b"])await center.open({jobId:key},async route=>{opened.push(route.moduleKey!);},id=>opened.push(id!));expect(opened).toEqual(["a","tasks"]);
  expect(keys).toEqual(["list","list","list","list","dismiss","conflicts","open","open"]);
 });
-test("Toast 去重更新暂停续计，常驻与隐藏队列无定时器",()=>{
- let now=0,serial=0;const alarms=new Map<number,()=>void>();const feedback=instantFeedback(()=>{},()=>now,((run:()=>void)=>{alarms.set(++serial,run);return serial;}) as typeof setTimeout,((id:number)=>alarms.delete(id)) as typeof clearTimeout);
- const id=feedback.show("一次",{key:"save"});now=1500;feedback.pause(id,"hover",true);expect(feedback.visible()[0].remaining).toBe(2500);expect(alarms.size).toBe(0);
- expect(feedback.show("两次",{key:"save"})).toBe(id);feedback.pause(id,"hover",false);feedback.show("出错",{tone:"error"});feedback.show("进度",{tone:"progress"});feedback.show("排队");expect(feedback.visible().length).toBe(3);expect(alarms.size).toBe(1);
- feedback.close(id);expect(alarms.size).toBe(1);feedback.dispose();expect(alarms.size).toBe(0);
+test("即时提示按键合并，优先处理工作区核对，旧操作及重复点击失效",()=>{
+ const feedback=createFeedback();
+ const actions:string[]=[];
+ try{
+  const id=feedback.show("一次",{key:"save",action:{label:"打开",run:()=>actions.push("expired")}});
+  const stale=feedback.visible()[0];
+  expect(feedback.show("两次",{key:"save",action:{label:"查看",run:()=>actions.push("current")}})).toBe(id);
+  const current=feedback.visible()[0];
+  expect(current.text).toBe("两次");
+  feedback.activate(stale);
+  feedback.activate(current);
+  feedback.activate(current);
+  expect(actions).toEqual(["current"]);
+  expect(feedback.visible().length).toBe(0);
+  expect(feedback.mounted()[0].status).toBe("ending");
+  feedback.show("核对",{key:"workspace-review",tone:"warning"});
+  feedback.show("保存");
+  feedback.show("出错",{tone:"error"});
+  feedback.show("进度",{tone:"progress"});
+  expect(feedback.visible().map(row=>row.text)).toEqual(["出错","进度","核对"]);
+  feedback.show("提醒",{key:"reminder-1",action:{label:"查看",run:()=>actions.push("reminder")}});
+  for(const message of ["甲","乙","丙"])feedback.show(message);
+  const shown=feedback.visible();
+  expect(shown.map(row=>row.text)).toEqual(["丙","提醒","核对"]);
+  feedback.activate(shown[1]);feedback.activate(shown[1]);
+  expect(actions).toEqual(["current","reminder"]);
+  expect(()=>feedback.show(" ")).toThrow("invalid_notification");
+ }finally{feedback.dispose();}
 });
 test("语义图、原件 emoji 与 app-icon 资源不交叉回退",()=>{
  expect(documentImage("reeflat-account").kind).toBe("semantic");expect(documentImage("🌊").kind).toBe("emoji");expect(()=>documentImage("app-icon.webp")).toThrow("invalid_document_icon");
  expect(applicationImage({installationId:"a",revision:"b",icon:"reeflat-account"},()=>{throw Error("wrong identity");})).toBeUndefined();expect(resourceIconPixels(17,2)).toBe(48);
  expect(resourceImage(null)).toBe(null);expect(()=>resourceImage({pngBase64:"not image"})).toThrow("invalid_resource_icon");
 });
-test("虚拟行实测大小、边缘手势、键盘分隔与有界色板",()=>{
+test("自定义色板仅接纳规范化后的独立色值",()=>{
  expect(paletteColors("#ABCDEF #abcdef rgba(0) #000000")).toEqual(["#abcdef","#000000"]);
- const names=Array.from({length:100},(_,i)=>String(i));const range=listWindow(names,new Map([["0",88]]),880,88);expect(range.first).toBe(13);expect(range.end).toBe(28);
- const bar=sidebarSize("tasks-sidebar",400);expect(bar.key(180,"End")).toBe(220);expect(bar.key(180,"ArrowLeft",true)).toBe(140);expect(sidebarSize("tasks-sidebar",400,120,600,"start").drag(160,25)).toBe(135);
- let stamp=0;const swipes:string[]=[];const swipe=horizontalSwipe(side=>swipes.push(side),()=>stamp);swipe.begin(1,10,0,230);expect(swipe.move(1,110,1)).toBe(false);swipe.begin(2,30,20,230);expect(swipe.move(2,110,26)).toBe(true);swipe.finish(2,112);expect(swipes).toEqual(["right"]);expect(swipe.suppress()).toBe(true);stamp=201;expect(swipe.suppress()).toBe(false);
 });
 test("原记账统计取八项倒序、货币小数与自然月数据",()=>{
  const rows=new Map(Array.from({length:10},(_,index)=>["分类"+index,BigInt(index*5)] as const));

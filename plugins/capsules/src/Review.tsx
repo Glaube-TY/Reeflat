@@ -1,8 +1,8 @@
 import {View,Text,Scroll,signal,effect,cleanup,untracked} from "nsh";
-import {Input} from "../../../apps/ui/FormControls";
+import {Checkbox,Input} from "../../../apps/ui/FormControls";
 import {Editor} from "../../../apps/ui/markdown/Editor";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
-import {Button,Icon,ring} from "../../../apps/ui/ShellControls";
+import {Button,ring} from "../../../apps/ui/ShellControls";
 import {Segments} from "../../../apps/ui/SettingsControls";
 import {allocate} from "../../../apps/ui/workbench";
 import {type Context,discard,small,toolbar,field} from "./Capture";
@@ -116,7 +116,7 @@ export function reviewSession(ctx:Context,initial:ReviewStart,back:()=>Promise<b
   return <View class="flex-1">
    <View class="flex-row items-center" style={toolbar()}><Button icon="reeflat-chevron-left" variant="icon" width={bar} height={bar} press={back} label={t("back")} disabled={busy()}/>
     <Text style={{flex:1,color:theme().text,fontWeight:600}}>{t("organizeMaterial")}</Text><Text style={small()}>{t("items",items().length)}</Text></View>
-   <Scroll style={{flex:1}}><View style={{gap:12,padding:16}}>
+   <Scroll smoothWheel style={{flex:1}}><View style={{gap:12,padding:16}}>
     <View class="flex-row"><Segments plain touch={ctx.touch} options={[t("newNote"),t("appendToNote"),t("archiveOnly")]} selected={modes.indexOf(mode())} disabled={disabled()||composing()}
      change={i=>{mode.set(modes[i]);error.set("");void choose();}}/></View>
     {mode()==="only"?<><Text style={small()}>{t("archiveOnlyDescription")}</Text><View>{items().map(original)}</View></>:<>
@@ -127,10 +127,9 @@ export function reviewSession(ctx:Context,initial:ReviewStart,back:()=>Promise<b
        {(originals()??items()).map(original)}
       </>}</View>
      {mode()==="new"&&<Input value={title()} accessibilityLabel={t("noteTitle")} placeholder={t("noteTitle")} style={field(height)} maxLength={160} readonly={disabled()} onChange={e=>title.set(e.value)} onCompositionChange={e=>composing.set(e.composing)}/>}
-     {!pending()&&mode()==="new"&&<View class="flex-row items-center" style={{gap:6,minHeight:ctx.touch?44:22}} role="checkbox" accessibilityLabel={t("chooseAParentNote")} accessibilityState={{checked:parent()}} focusable focusVisibleStyle={ring()} disabled={disabled()}
-      onPress={()=>{parent.set(!parent());if(!parent())void choose();}}>
-      <View class="items-center justify-center" style={{width:15,height:15,borderWidth:1,borderColor:parent()?theme().accent:theme()["text-muted"],backgroundColor:parent()?theme().accent:"transparent",borderRadius:3}}>{parent()&&<Icon name="reeflat-check" color={theme()["on-accent"]} size={13}/>}</View>
-      <Text style={{color:theme().text}}>{t("chooseAParentNote")}</Text></View>}
+     {!pending()&&mode()==="new"&&<Checkbox style={{gap:6,minHeight:ctx.touch?48:22}} accessibilityLabel={t("chooseAParentNote")} checked={parent()} disabled={disabled()}
+      onChange={({checked})=>{parent.set(checked);if(!checked)void choose();}}>
+      <Text style={{color:theme().text}}>{t("chooseAParentNote")}</Text></Checkbox>}
      {!pending()&&(mode()==="append"||parent())&&<TargetPicker ctx={ctx} disabled={disabled()} chosen={target()} choose={choose}/>}
      <View style={{height:206}}><Editor source={body()} onChange={body.set} locale={ctx.locale} touch={ctx.touch} profile="compact" options={{mode:"live",toolbar:false}}
       label={t("reviewDraft")} readOnly={disabled()} onCompositionChange={composing.set}/></View>

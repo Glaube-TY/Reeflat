@@ -12,12 +12,15 @@ function compiler(){
  return api;
 }
 const ts=compiler();
-const fields=new Set(["Input","Select","Switch","Checkbox"]);
 const primitive="apps/ui/FormControls.tsx";
-const fixtures=new Set(["TextTools","LayerWitness","ViewLeaseWitness"].map(name=>"apps/ui/"+name+".tsx"));
+const owners=new Map([
+ ...["Input","Select","Switch","Checkbox","Combobox"].map(name=>[name,primitive]),
+ ...["Calendar","DatePicker","TimeField"].map(name=>[name,"apps/ui/DateControls.tsx"]),
+ ...["ColorPicker","ColorField","ColorSlider","ColorSwatch","ColorArea"].map(name=>[name,"apps/ui/SharedControls.tsx"])
+]);
 const sourceExtension=/\.[cm]?[jt]sx?$/;
 function production(file){
- return !fixtures.has(file)&&!/\.test\.[cm]?[jt]sx?$/.test(file)&&!file.endsWith(".d.ts");
+ return !/(?:\.test\.[cm]?[jt]sx?|Witness\.tsx|\/TextTools\.tsx|\.d\.ts)$/.test(file);
 }
 function sources(){
  const files=new Map();
@@ -39,7 +42,7 @@ export function inspectForms(files){
  const graph=new Map(),uses=new Map(),errors=[];
  const modules=new Map([...files.keys()].map(file=>[file.replace(sourceExtension,""),file]));
  for(const [file,source] of files){
-  if(!production(file))continue;
+  if(/\.test\.[cm]?[jt]sx?$/.test(file)||file.endsWith(".d.ts"))continue;
   const tree=ts.createSourceFile(file,source,ts.ScriptTarget.Latest,true);
   const report=(node,message)=>errors.push(file+":"+(tree.getLineAndCharacterOfPosition(node.getStart(tree)).line+1)+" "+message);
   for(const diagnostic of tree.parseDiagnostics)errors.push(file+" "+ts.flattenDiagnosticMessageText(diagnostic.messageText," "));
@@ -50,17 +53,18 @@ export function inspectForms(files){
    const target=specifier.startsWith(".")&&(modules.get(local)??modules.get(local+"/index"));
    if(target){
     edges.add(target);
-    if(!production(target))report(node,"production import of a fixture");
+    if(production(file)&&!production(target))report(node,"production import of a fixture");
    }
    if(file===primitive&&specifier!=="nsh"&&specifier!=="nsh/base"&&target!=="apps/ui/native-appearance.ts"&&target!=="apps/ui/control-colors.ts")report(node,"invalid form dependency "+specifier);
    if(file===primitive&&target==="apps/ui/control-colors.ts"&&(!names.length||names.some(([key])=>key!=="controlColors")))report(node,"only control colors may be read");
    if(file===primitive&&target==="apps/ui/native-appearance.ts"&&(!names.length||names.some(([key])=>key!=="appearanceTokens")))report(node,"only theme tokens may be read");
    for(const [key,binding] of names){
-    if((specifier==="nsh/base"||specifier==="nsh")&&(fields.has(key)||key==="*"||key==="default")){
-     if(file===primitive&&specifier==="nsh/base"&&ts.isImportDeclaration(node)&&fields.has(key))native.add(binding);
+    const owner=owners.get(key);
+    if((specifier==="nsh/base"||specifier==="nsh")&&(owner||key==="*"||key==="default")){
+     if(file===owner&&specifier==="nsh/base"&&ts.isImportDeclaration(node))native.add(binding);
      else report(node,"unmanaged form import "+key+" from "+specifier);
     }
-    if(target===primitive&&fields.has(key))controls.set(binding,key);
+    if(target===primitive&&owner===primitive)controls.set(binding,key);
    }
   }
   for(const node of tree.statements){
@@ -88,7 +92,7 @@ export function inspectForms(files){
    if(ts.isIdentifier(node)&&native.has(node.text)&&!ts.isImportSpecifier(node.parent)&&!ts.isJsxSelfClosingElement(node.parent)&&!ts.isJsxOpeningElement(node.parent)&&!ts.isJsxClosingElement(node.parent))report(node,"native control must stay inside the wrapper");
    if(ts.isJsxOpeningElement(node)||ts.isJsxSelfClosingElement(node)){
     const name=controls.get(node.tagName.getText(tree));
-    if(name)uses.set(file,(uses.get(file)??0)+1);
+    if(name&&production(file))uses.set(file,(uses.get(file)??0)+1);
    }
    ts.forEachChild(node,visit);
   }

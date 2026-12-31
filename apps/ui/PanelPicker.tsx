@@ -1,10 +1,10 @@
+import {showForm,closeForm,activeRequest} from "./FormRequests";
 import {View,Text,Scroll,signal,platform,windowSize,type ViewRef} from "nsh";
 import {canvasPoint} from "./layout";
-import type {Point} from "./layers";
+import type {Point} from "nsh";
 import {Input} from "./FormControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Button,Icon,ring,run} from "./ShellControls";
-import {layers,presentLayer} from "./LayerHost";
 import {permits,readPlugins,type Plugin,type Declaration,type Member,type Locale} from "./workbench";
 
 export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plugin:Plugin,view:Declaration,drop?:Point)=>Promise<void>,origin?:ViewRef,catalog:Plugin[]=[],canvas?:ViewRef){
@@ -17,7 +17,7 @@ export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plug
  if(!catalog.length)void load();
  const choose=async(plugin:Plugin,view?:Declaration,drop?:Point)=>{
   if(!view){active.set(plugin);return;}
-  if(await layers.dismiss("programmatic"))await add(plugin,view,drop);
+  if(await closeForm())await add(plugin,view,drop);
  };
  function cards(){
   const parent=active();
@@ -40,12 +40,12 @@ export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plug
       const x=event.pageX,y=event.pageY;
       run(async()=>{
        const area=await palette.measure();
-       if(!area||layers.top()?.key!=="panel-palette")return;
+       if(!area||activeRequest()?.key!=="panel-palette")return;
        const {pagePosition:origin,bounds:{size}}=area;
        if(x>=origin.x&&y>=origin.y&&x<=origin.x+size.width&&y<=origin.y+size.height)return;
        const board=await canvas?.measure();
        const point=board&&canvasPoint({x,y},board);
-       if(point&&layers.top()?.key==="panel-palette")await choose(plugin,view,point);
+       if(point&&activeRequest()?.key==="panel-palette")await choose(plugin,view,point);
       });
      }
      start=undefined;
@@ -54,7 +54,7 @@ export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plug
    </View>;
   });
  }
- presentLayer({key:"panel-palette",kind:"popover",placement:"palette",titlebar:top,initialFocus:()=>focusSearch(),returnFocus:()=>origin?.focus(),
+ showForm({key:"panel-palette",anchor:origin,titlebar:top,initialFocus:()=>focusSearch(),returnFocus:()=>origin?.focus(),
  content:()=><View ref={node=>palette=node} style={{width:width(),padding:16,gap:12,borderRadius:10,borderWidth:1,borderColor:theme()["popover-border"],backgroundColor:theme()["popover-bg"]}}>
   {active()?<Button variant="ghost" icon="reeflat-chevron-left" label={active()!.name[locale]} press={()=>active.set(null)}/>:<>
   <View class="flex-row" style={{gap:4}}>
@@ -62,8 +62,8 @@ export function presentPicker(locale:Locale,top:number,panels:Member[],add:(plug
   </View>
   <View class="flex-row items-center" style={{height:platform.os==="android"||platform.os==="ios"?46:38,borderRadius:6,paddingHorizontal:10,gap:8,borderWidth:1,borderColor:focused()?theme()["input-focus-border"]:theme()["input-border"],backgroundColor:theme()["input-bg"]}}>
    <Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/>
-   <Input variant="joined" ref={node=>focusSearch=()=>node?.focus()} class="flex-1" placeholder={zh?"搜索组件":"Search components"} accessibilityLabel={zh?"搜索组件":"Search components"} value={query()} onChange={event=>query.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} style={{fontSize:14,color:theme().text,}}/>
+   <Input variant="joined" ref={node=>focusSearch=()=>node?.focus()} class="flex-1" placeholder={zh?"搜索组件":"Search components"} accessibilityLabel={zh?"搜索组件":"Search components"} value={query()} onChange={event=>query.set(event.value)} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} style={{fontSize:14,color:theme().text,}}/>
   </View></>}
-  <Scroll style={{maxHeight:Math.max(44,windowSize().height-top-220)}}><View class="flex-row" style={{padding:4,gap:8,flexWrap:"wrap"}}>{cards()}</View></Scroll>
+  <Scroll smoothWheel style={{maxHeight:Math.max(44,windowSize().height-top-220)}}><View class="flex-row" style={{padding:4,gap:8,flexWrap:"wrap"}}>{cards()}</View></Scroll>
  </View>});
 }

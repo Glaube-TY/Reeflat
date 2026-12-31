@@ -99,22 +99,11 @@ export function StreamList<T>(props:{
  followThreshold?:number;
  enabled?:boolean;estimatedItemSize?:number;testID?:string;
 }){
- let list:ListRef|undefined,visible:{id:string;offset:number}|undefined;
- let frame=0,restore=0,alive=true,revision=0,position=0,userMoves=0,viewport=0;
+ let list:ListRef|undefined;
+ let alive=true,position=0,userMoves=0,viewport=0;
  let first="",last="",initial=0;
  const size=()=>props.estimatedItemSize??44;
  const idAt=(index:number)=>props.rows[index]===undefined?"":props.identify(props.rows[index]!);
- function observe(){
-  const ticket=++revision;
-  cancelAnimationFrame(frame);
-  frame=requestAnimationFrame(async()=>{
-   if(!alive||props.enabled===false)return;
-   const top=await list?.measureScrollPosition();
-   if(!alive||ticket!==revision||!top)return;
-   const id=idAt(top.index);
-   if(id){visible={id,offset:top.offset};props.onVisible?.(id);}
-  });
- }
  function forward(){
   if(!alive||props.enabled===false||!props.rows.length)return;
   const edge=idAt(props.rows.length-1);
@@ -127,31 +116,18 @@ export function StreamList<T>(props:{
   first=edge;props.onStart?.();
  }
  props.bind?.(index=>{
-  ++revision;cancelAnimationFrame(restore);
   if(index===-1)list?.scrollToEnd({animated:false});
   else if(index>=0&&index<props.rows.length)list?.scrollToIndex({index,animated:false});
-  observe();
  });
  effect(()=>{
-  const items=props.rows;
-  if(!items.length){first=last="";visible=undefined;initial=position=userMoves=0;return;}
-  if(props.enabled===false)return;
-  const target=props.followThreshold===undefined?visible:undefined,ticket=++revision;
-  cancelAnimationFrame(restore);
-  restore=requestAnimationFrame(async()=>{
-   if(!alive||ticket!==revision||!list)return;
-   const index=target?items.findIndex(row=>props.identify(row)===target.id):-1;
-   if(index>=0&&target){
-    const current=await list.measureScrollPosition();
-    if(!alive||ticket!==revision)return;
-    if(current&&(current.index!==index||Math.abs(current.offset-target.offset)>1))
-     list.scrollToIndex({index,viewOffset:-target.offset,animated:false});
-   }
-   observe();
-  });
+  if(!props.rows.length){first=last="";initial=position=userMoves=0;}
  });
- cleanup(()=>{alive=false;cancelAnimationFrame(frame);cancelAnimationFrame(restore);});
- return <List class="flex-1" testID={props.testID} each={props.rows} ref={node=>list=node} keyExtractor={props.identify}
+ cleanup(()=>{alive=false;});
+ return <List smoothWheel class="flex-1" testID={props.testID} each={props.rows} ref={node=>list=node} keyExtractor={props.identify}
+  onViewableItemsChange={({viewableItems})=>{
+   const firstVisible=viewableItems[0];
+   if(alive&&props.enabled!==false&&firstVisible)props.onVisible?.(firstVisible.key);
+  }}
   initialScrollAtEnd={props.followThreshold!==undefined}
   maintainVisibleContentPosition={props.followThreshold===undefined?undefined:{autoscrollToBottomThreshold:props.followThreshold,animated:false}}
   header={props.header} footer={props.footer} estimatedItemSize={size()}
@@ -162,7 +138,6 @@ export function StreamList<T>(props:{
    if(position!==y){
     if(y>position)first="";else last="";
     position=y;userMoves++;
-    observe();
    }
   }}
   onLoadMore={forward} onLoadMoreAtStart={backward}

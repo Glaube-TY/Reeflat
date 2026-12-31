@@ -1,12 +1,13 @@
+import {showForm,closeForm,activeRequest,showChoices} from "../../../../apps/ui/FormRequests";
 import {View,Text,Scroll,signal,computed,cleanup,effect,untracked,windowSize,keyboardFrame,type ViewRef} from "nsh";
 import {coldIndicator} from "../../../../apps/ui/shared-controls";
 import type {JSX} from "nsh/jsx-runtime";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
-import {Button,Icon,ring,shellTitlebar,contextMenu,type SymbolName} from "../../../../apps/ui/ShellControls";
-import {layers,presentLayer} from "../../../../apps/ui/LayerHost";
+import {Button,Icon,ring,shellTitlebar,Commands,CommandButton,type SymbolName} from "../../../../apps/ui/ShellControls";
 import {feedback} from "../../../../apps/ui/Notifications";
-import {DateInput,anchored} from "../../../../apps/ui/DateControls";
+import {DateInput} from "../../../../apps/ui/DateControls";
+import {Checkbox} from "../../../../apps/ui/FormControls";
 import {dayNumber,dayLabel} from "../../../../apps/ui/date-grid";
 import {translate,localizedLabels} from "../../i18n/messages.mts";
 import {dayKey,timeAt,addDays} from "../dates.js";
@@ -86,7 +87,7 @@ export function CalendarView(p:ViewProps){
    });
   });
  });
- cleanup(()=>{mounted=false;gridRequest();if(layers.top()?.key.startsWith("calendar-"))void layers.dismiss("programmatic");});
+ cleanup(()=>{mounted=false;gridRequest();if(activeRequest()?.key.startsWith("calendar-"))void closeForm();});
  async function open(key:string,input:object){
   if(locked())throw Error("view_unavailable");
   pending.set(true);
@@ -110,29 +111,26 @@ export function CalendarView(p:ViewProps){
  },async()=>!pending(),undefined,()=>!pending());
  function pop(name:string,node:ViewRef,size:number,content:(close:()=>void)=>JSX.Element,center=false){
   const key="calendar-"+name,bottom=touch||width()<500;
-  if(!center&&!bottom){void anchored(node,key,size,content);return;}
-  const close=()=>{if(layers.top()?.key===key)void layers.dismiss("programmatic");};
-  presentLayer({key,kind:"modal",placement:bottom?"bottom":"center",keyboard:true,titlebar:shellTitlebar(),returnFocus:()=>{
+  if(!center&&!bottom){void showChoices(node,key,size,content);return;}
+  const close=()=>{if(activeRequest()?.key===key)void closeForm();};
+  showForm({key,sheet:bottom?"bottom":undefined,titlebar:shellTitlebar(),returnFocus:()=>{
    if(center)detail.set(null);
    node?.focus();
   },content:()=><View role="dialog" style={{width:Math.min(bottom?480:size,windowSize().width-(bottom?0:48)),maxHeight:Math.max(96,windowSize().height-keyboardFrame().height-shellTitlebar()-48),backgroundColor:theme()["dialog-bg"],borderRadius:bottom?0:10,borderTopLeftRadius:bottom?20:10,borderTopRightRadius:bottom?20:10,borderWidth:1,borderColor:theme().border}}>
-   {bottom&&<View style={{width:36,height:4,marginTop:8,alignSelf:"center",backgroundColor:theme()["border-strong"],borderRadius:2}}/>}
-   {center?<View style={{padding:12,gap:8,height:Math.min(480,Math.max(96,windowSize().height-keyboardFrame().height-shellTitlebar()-80))}}>{content(close)}</View>:
-    <Scroll style={{flexShrink:1}}><View style={{padding:12,gap:8}}>{content(close)}</View></Scroll>}
+      {center?<View style={{padding:12,gap:8,height:Math.min(480,Math.max(96,windowSize().height-keyboardFrame().height-shellTitlebar()-80))}}>{content(close)}</View>:
+    <Scroll smoothWheel style={{flexShrink:1}}><View style={{padding:12,gap:8}}>{content(close)}</View></Scroll>}
   </View>});
  }
  function itemRow(item:Entry,local:boolean){
-  let trigger:ViewRef;
   const time=entryText(item);
   const body=()=> <>{!!time&&<Text style={{fontSize:12.13,color:muted()}}>{time}</Text>}<Text style={{numberOfLines:local?1:undefined,textOverflow:"ellipsis",flex:1,fontSize:14,color:theme().text}}>{item.title}</Text></>;
   if(!local)return <View class="flex-row items-center" style={{gap:8,paddingVertical:4}}>{body()}</View>;
-  const menu=(point:{x:number;y:number})=>{if(!locked())contextMenu("button",point,[{label:t("deleteEvent"),press:()=>action("confirm-delete",{eventId:item.id})}],[],p.locale,trigger);};
-  return <View class="flex-row items-center" onContextMenu={event=>menu(event.pagePosition)} style={{gap:8,paddingVertical:4}}>
+  const options=()=>[{label:t("deleteEvent"),danger:true,press:()=>action("confirm-delete",{eventId:item.id})}];
+  return <Commands source="panel" locale={p.locale} disabled={p.readOnly||locked()} items={options}><View class="flex-row items-center" style={{gap:8,paddingVertical:4}}>
    <View role="button" class="flex-row items-center" focusable focusVisibleStyle={ring()} disabled={locked()} accessibilityLabel={time+" · "+item.title} onPress={()=>action("open-event",{eventId:item.id})}
     style={{flex:1,gap:8,minHeight:touch?44:32,paddingHorizontal:8,borderRadius:6}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}>{body()}</View>
-   {!p.readOnly&&<Button label={t("actionsFor")+item.title} variant="icon" icon="reeflat-more" bind={node=>trigger=node} height={touch?44:32} width={touch?44:32}
-    press={async()=>{const at=await trigger.measure();if(at)menu({x:at.pagePosition.x,y:at.pagePosition.y+at.bounds.size.height});}}/>}
-  </View>;
+   {!p.readOnly&&<CommandButton label={t("actionsFor")+item.title} items={options} locale={p.locale} disabled={locked()}/>}
+  </View></Commands>;
  }
  function show(day:Date,node:ViewRef){
   if(detail())return;
@@ -146,13 +144,10 @@ export function CalendarView(p:ViewProps){
  function filters(){
   pop("sources",compact()?more:filter,Math.max(98,...available().map(source=>72+source.name[p.locale].length*(p.locale==="zh"?14:9))),()=><View style={{padding:8,gap:8}}>
    {title(t("sources"))}
-   {available().map(source=><View class="flex-row items-center" role="checkbox" focusable focusVisibleStyle={ring()} accessibilityLabel={source.name[p.locale]} accessibilityState={{checked:!hidden().has(source.key)}} style={{gap:8,minHeight:touch?44:36}}
-    onPress={()=>{const next=new Set(hidden());if(next.has(source.key))next.delete(source.key);else next.add(source.key);hidden.set(next);}}>
-     <View class="items-center justify-center" style={{width:18,height:18,borderRadius:3,borderWidth:1,borderColor:hidden().has(source.key)?muted():theme()["button-primary-bg"],backgroundColor:hidden().has(source.key)?theme()["input-bg"]:theme()["button-primary-bg"]}}>
-      {!hidden().has(source.key)&&<Icon name="reeflat-check" size={14} color={theme()["button-primary-text"]}/>}
-     </View>
+   {available().map(source=><Checkbox accessibilityLabel={source.name[p.locale]} checked={!hidden().has(source.key)} style={{minHeight:touch?48:36}}
+    onChange={({checked})=>{const next=new Set(hidden());if(checked)next.delete(source.key);else next.add(source.key);hidden.set(next);}}>
      <Text style={{flex:1,color:theme().text}}>{source.name[p.locale]}</Text>
-   </View>)}
+   </Checkbox>)}
   </View>);
  }
  function go(){
@@ -197,7 +192,7 @@ export function CalendarView(p:ViewProps){
    </View>}
    {wide()?<Button variant="primary" label={t("newEvent")} icon="reeflat-add" disabled={locked()} height={touch?48:36} press={()=>void create().catch(()=>{})}/>:<View role="button" focusable focusVisibleStyle={ring()} disabled={locked()} accessibilityLabel={t("newEvent")} onPress={()=>void create().catch(()=>{})} style={{width:hit(),height:hit(),borderRadius:8,backgroundColor:locked()?theme()["button-disabled-bg"]:theme()["button-primary-bg"]}} class="items-center justify-center"><Icon name="reeflat-add" color={theme()["button-primary-text"]}/></View>}
   </View>
-  {(directoryFailed()||failed().length>0||cold())&&<Scroll horizontal style={{flexGrow:0,height:hit()+4}}>
+  {(directoryFailed()||failed().length>0||cold())&&<Scroll smoothWheel horizontal style={{flexGrow:0,height:hit()+4}}>
    <View class="flex-row items-center" style={{gap:10,paddingHorizontal:12}}>
     {directoryFailed()&&<Button variant="text" label={t("calendarSources")+" · "+t("retry")} height={hit()} press={reload}/>}
     {failed().map(({source})=><Button variant="text" label={t("unableToRead")+source.name[p.locale]+" · "+t("retry")} height={hit()} press={()=>retrySource(source)}/>)}

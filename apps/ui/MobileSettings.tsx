@@ -45,7 +45,7 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
  if(scope.seed.android)void native<{result?:{phase:string}}>("update.snapshot").then(reply=>available.set(["available","ready"].includes(reply.result?.phase??""))).catch(()=>{});
  return <View style={{flex:1,backgroundColor:theme().canvas}}>
  <Header locale={scope.locale()} title={active()==="sync"&&child()||title(active())} back={back} bind={node=>backButton=node}/>
- <View style={{flex:1,display:active()?"none":"flex"}}><Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(),paddingVertical:16,gap:16}}>
+ <View style={{flex:1,display:active()?"none":"flex"}}><Scroll smoothWheel class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(),paddingVertical:16,gap:16}}>
  {settingsGroups.map(group=><View role="group" accessibilityLabel={t(group)} style={{backgroundColor:theme().surface,borderRadius:parseFloat(theme()["card-radius"]),borderCurve:"continuous",overflow:"hidden"}}>
  {tabs.filter(tab=>tab.group===group).map(({key:id,icon},i)=>{
   let node:ViewRef;
@@ -60,7 +60,7 @@ export function MobileSettings(p:Sheet&{start:string;options:Omit<SettingsScope,
  </View></Scroll></View>
  {tabs.map(({key:id,page:Component})=>{
   const visited=mounted.get(id)!;
-  return <View accessibilityElementsHidden={active()!==id} style={{flex:1,pointerEvents:active()===id?"auto":"none",display:active()===id?"flex":"none"}}>{visited()&&(id==="sync"?<Component scope={scope}/>:id==="extensions"?<View style={{flex:1,paddingHorizontal:inset(12),paddingVertical:16}}><Component scope={scope}/></View>:<Scroll class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(12),paddingVertical:16,gap:16}}><Component scope={scope}/></View></Scroll>)}</View>;
+  return <View accessibilityElementsHidden={active()!==id} style={{flex:1,pointerEvents:active()===id?"auto":"none",display:active()===id?"flex":"none"}}>{visited()&&(id==="sync"?<Component scope={scope}/>:id==="extensions"?<View style={{flex:1,paddingHorizontal:inset(12),paddingVertical:16}}><Component scope={scope}/></View>:<Scroll smoothWheel class="flex-1"><View style={{width:windowSize().width,paddingHorizontal:inset(12),paddingVertical:16,gap:16}}><Component scope={scope}/></View></Scroll>)}</View>;
  })}
  </View>;
 }

@@ -1,4 +1,4 @@
-import {LayerHost} from "./LayerHost";
+import {FormOutlet} from "./FormRequests";
 import {cleanup,host,mount,signal,View} from "nsh";
 import {Board} from "./Canvas";
 import {ResourceList,type ResourceRow} from "./ResourceControls";
@@ -32,7 +32,7 @@ function Witness(){
   plugins={[{key:"calendar",name:title,installed:true,bundled:true,enabled:true,registered:true,trustedBuiltin:true,views:[{key:"main",hosts:["desktopCanvas"],title:{zh:"月份",en:"Month"}}]}]}
   top={0} settings={()=>{}} edit setEdit={()=>{}} attach={()=>{}} change={async fields=>{host.post("ready",fields);}}/>
  </View>
- <LayerHost/>
+ <FormOutlet/>
  </View>;
 }
 mount(Witness);

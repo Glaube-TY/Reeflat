@@ -1,10 +1,10 @@
-import {Image,Text,View,signal,computed,windowSize,type ViewRef} from "nsh";
+import {Image,Text,View,signal,computed,cleanup,type ViewRef} from "nsh";
 import {appearanceTokens as theme,semanticIcons} from "./native-appearance";
 import {icons} from "./icons";
 import {feedback} from "./Notifications";
-import {layers,presentLayer,focusRing} from "./LayerHost";
+import {AlertDialog,Button as NativeButton,ContextMenu,Menu,MenuItem,MenuSeparator,Submenu,Tooltip} from "nsh/base";
+import type {JSX} from "nsh/jsx-runtime";
 import {menuGroups,type Locale} from "./workbench";
-import type {Point,Anchor} from "./layers";
 import {buttonPaint,controlColors} from "./control-colors";
 import {ring,touch} from "./FormControls";
 export const shellTitlebar=signal(0);
@@ -28,73 +28,77 @@ export function Button(props:ButtonProps){
  const small=()=>props.variant==="icon";
  const paint=computed(()=>buttonPaint(theme(),props));
  const disabled=()=>props.busy||props.disabled;
- return <View class={props.alignStart?"flex-row items-center":"flex-row items-center justify-center"} focusable={!disabled()} role="button" testID={props.testID??props.label} accessibilityLabel={props.label} accessibilityState={{selected:props.selected,busy:props.busy,disabled:disabled()}} disabled={disabled()}
-  ref={node=>props.bind?.(node)} onFocus={props.focus} onPress={()=>{if(!disabled())run(props.press);}} focusVisibleStyle={ring(2)}
+ return <NativeButton tooltip={small()&&!touch()?<Tooltip style={{paddingHorizontal:8,paddingVertical:5,backgroundColor:theme()["menu-bg"],borderRadius:6,borderWidth:1,borderColor:theme()["menu-border"],boxShadow:theme()["menu-shadow"]}}><Text style={{fontSize:12,color:theme().text}}>{props.label}</Text></Tooltip>:undefined} class={props.alignStart?"flex-row items-center":"flex-row items-center justify-center"} selected={props.selected} busy={props.busy} testID={props.testID??props.label} accessibilityLabel={props.label} disabled={disabled()}
+  ref={node=>props.bind?.(node)} onFocusIn={props.focus} onPress={()=>{if(!disabled())run(props.press);}} focusVisibleStyle={ring(2)}
   style={{minWidth:touch()?48:undefined,minHeight:touch()?48:undefined,width:props.width??(small()?parseFloat(theme()["icon-button-size"]):undefined),height:props.height??(parseFloat(theme()[small()?"icon-button-size":"control-height"])),paddingHorizontal:small()?0:props.variant==="text"?6:12,borderRadius:parseFloat(theme()["button-radius"]),borderCurve:"continuous",gap:8,flexShrink:0,backgroundColor:paint().background,borderWidth:props.variant?0:1,borderColor:paint().border}}
   hoverStyle={paint().hover}
   activeStyle={paint().active}>
    {props.icon&&<Icon name={props.icon} size={props.size} color={paint().color}/>}
    {!small()&&<Text style={{fontSize:props.fontSize??parseFloat(theme()["type-font-size"]),fontWeight:props.variant==="primary"||props.medium||props.selected?500:400,color:paint().color}}>{props.label}</Text>}
    {props.trailingIcon&&<Icon name={props.trailingIcon} size={props.size} color={paint().color}/>}
- </View>;
+ </NativeButton>;
 }
 export function confirmAction(locale:Locale,message:string,label:string,submit:Action,origin?:ViewRef,decline?:()=>void){
- let accepted=false;
- const focus=focusRing(),cancel=()=>layers.dismiss("programmatic");
- presentLayer({key:"confirmation",kind:"confirm",placement:"center",titlebar:shellTitlebar(),focusables:focus.items,focusedIndex:focus.index,returnFocus:()=>{origin?.focus();if(!accepted)decline?.();},
- content:()=><View style={{width:Math.min(420,windowSize().width-48),borderRadius:parseFloat(theme()["dialog-radius"]),borderCurve:"continuous",borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"],padding:20,gap:20}}>
-  <Text style={{fontSize:parseFloat(theme()["type-font-size"]),lineHeight:20,color:theme().text}}>{message}</Text>
-  <View class="flex-row justify-end" style={{gap:8}}>
-   <Button bind={node=>focus.register("cancel",node)} focus={()=>focus.focus("cancel")} label={locale==="zh"?"取消":"Cancel"} press={cancel}/>
-   <Button bind={node=>focus.register("ok",node)} focus={()=>focus.focus("ok")} variant="danger" label={label} press={async()=>{accepted=true;if(await cancel())await submit();else accepted=false;}}/>
-  </View>
- </View>});
+ run(async()=>{
+  const result=await AlertDialog.show({title:message,actions:[
+   {id:"cancel",label:locale==="zh"?"取消":"Cancel",role:"cancel"},
+   {id:"accept",label,role:"destructive"}
+  ]});
+  origin?.focus();
+  if(result.action==="accept")await submit();
+  else decline?.();
+ });
 }
-export interface Item {label:string;icon?:string;press?:Action;disabled?:boolean;danger?:boolean;children?:Item[];divider?:boolean;checked?:boolean}
-export function contextMenu(source:"button"|"panel"|"sidebar"|"canvas",point:Point,items:Item[],global:Item[],locale:Locale,origin?:ViewRef,onCancel?:()=>void,largeTargets=false){
- let selected=false;
- const policy=menuGroups(source,items.length);
- const rows=policy.more?[...items,{label:locale==="zh"?"更多":"More",children:global,divider:true}]:policy.workbench?global:items;
- function show(options:Item[],position:Point,anchor?:Anchor,parent?:ViewRef){
-  const child=!!anchor;
-  const refs:ViewRef[]=[],current=signal(-1);
-  const move=(step:number)=>{
-   for(let i=0;i<options.length;i++){const index=(current()+step+options.length)%options.length;current.set(index);if(!options[index].disabled){refs[index]?.focus();break;}}
-  };
-  const activate=async(item:Item,index:number)=>{
-   if(item.disabled)return;
-   if(item.children){
-    if(layers.top()?.kind==="submenu")return;
-    const box=await refs[index]?.measure();if(!box)return;
-    show(item.children,position,{x:box.pagePosition.x-7,y:box.pagePosition.y,width:box.bounds.size.width+14,height:box.bounds.size.height},refs[index]);return;
-   }
-   selected=true;
-   if(await layers.dismiss("programmatic")){
-    if(child)await layers.dismiss("programmatic");
-    if(item.press)run(item.press);
-   }
-  };
-  presentLayer({key:child?"workbench-submenu":"workbench-menu",group:"commands",kind:child?"submenu":"menu",placement:child?"anchor-side":"cursor",point:child?undefined:position,anchor,
-   returnFocus:()=>{if(!child&&!selected)onCancel?.();(parent??origin)?.focus();},initialFocus:()=>move(1),
-   content:()=><View role="menu" style={{minWidth:180,padding:6,borderWidth:1,borderColor:theme()["menu-border"],backgroundColor:theme()["menu-bg"],borderRadius:parseFloat(theme()["menu-radius"]),borderCurve:"continuous",boxShadow:theme()["menu-shadow"]}}>
-    {options.map((item,index)=>{
-     const paint=()=>item.danger?controlColors(theme()).menuDanger:controlColors(theme()).menu;
-     return <>
-    {item.divider&&<View style={{height:1,backgroundColor:theme().border,marginVertical:5,marginHorizontal:2}}/>}
-    <View role="menuitem" focusable disabled={item.disabled} accessibilityLabel={item.label} ref={node=>refs[index]=node} onFocus={()=>current.set(index)}
-     class="flex-row items-center justify-between" style={{minHeight:largeTargets||touch()?48:parseFloat(theme()["menu-item-height"]),paddingHorizontal:12,borderRadius:parseFloat(theme().radius),borderCurve:"continuous",opacity:item.disabled?parseFloat(theme()["disabled-opacity"]):1}}
-     hoverStyle={item.disabled?undefined:{backgroundColor:paint().hover}} activeStyle={item.disabled?undefined:{backgroundColor:paint().active}} focusVisibleStyle={ring(1)} onPress={()=>run(()=>activate(item,index))}
-     onMouseEnter={()=>{if(item.children)run(()=>activate(item,index));}}
-     captureKeys={["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Enter"]} onKeyDown={event=>{
-      if(event.key==="ArrowDown"||event.key==="ArrowUp")move(event.key==="ArrowDown"?1:-1);
-      if(event.key==="Enter"||event.key==="ArrowRight"&&item.children)run(()=>activate(item,index));
-      if(event.key==="ArrowLeft"&&child)void layers.dismiss("programmatic");
-     }}>
-     <View class="flex-row items-center" style={{gap:8}}>{item.icon&&<Icon name={item.icon} size={16} color={paint().color}/>}<Text style={{fontSize:parseFloat(theme()["type-font-size"]),color:paint().color}}>{item.label}</Text></View>
-     {item.checked!==undefined&&<View style={{width:16,marginLeft:12}}>{item.checked&&<Icon name="reeflat-check" size={16} color={paint().color}/>}</View>}
-     {item.children&&<Icon name="reeflat-chevron-right" color={paint().color} size={10}/>}
-    </View></>;})}
-   </View>});
+export interface Item {label:string;closeOnSelect?:boolean;icon?:string;press?:Action;disabled?:boolean;danger?:boolean;children?:Item[];divider?:boolean;checked?:boolean}
+type CommandsProps={
+ source:"button"|"panel"|"sidebar"|"canvas";
+ children:JSX.Element;
+ items:()=>Item[];
+ workspace?:()=>Item[];
+ locale:Locale;
+ fill?:boolean;
+ disabled?:boolean;
+ header?:JSX.Element;
+ opened?:()=>void;
+ closed?:()=>void;
+};
+export function Commands(props:CommandsProps){
+ let alive=true;
+ cleanup(()=>{alive=false;});
+ function rows(){
+  const items=props.items(),policy=menuGroups(props.source,items.length);
+  const global=props.workspace?.()??[];
+  if(policy.more&&global.length)return [...items,{label:props.locale==="zh"?"更多":"More",children:global,divider:true}];
+  return policy.workbench&&!policy.more?global:items;
  }
- show(rows,point);
+ function entries(items:Item[]):JSX.Element{
+  return items.map(item=>{
+   const paint=()=>item.danger?controlColors(theme()).menuDanger:controlColors(theme()).menu;
+   const row=<MenuItem closeOnSelect={item.closeOnSelect} disabled={item.disabled} accessibilityLabel={item.label} destructive={item.danger} checked={item.checked}
+    class="flex-row items-center" style={{minHeight:touch()?48:parseFloat(theme()["menu-item-height"]),paddingHorizontal:12,gap:8,borderRadius:parseFloat(theme().radius),opacity:item.disabled?parseFloat(theme()["disabled-opacity"]):1}}
+    hoverStyle={{backgroundColor:paint().hover}} activeStyle={{backgroundColor:paint().active}} focusStyle={{backgroundColor:paint().hover}} focusVisibleStyle={ring(1)}
+    onSelect={()=>{if(alive&&!props.disabled&&!item.disabled&&item.press)run(item.press);}}>
+    {item.icon&&<Icon name={item.icon} size={16} color={paint().color}/>}
+    <Text style={{flexGrow:1,fontSize:parseFloat(theme()["type-font-size"]),color:paint().color}}>{item.label}</Text>
+    {item.checked&&<Icon name="reeflat-check" size={16} color={paint().color}/>}
+    {item.children&&<Icon name="reeflat-chevron-right" size={10} color={paint().color}/>}
+   </MenuItem>;
+   return <>{item.divider&&<MenuSeparator style={{height:1,backgroundColor:theme().border,marginVertical:5,marginHorizontal:2}}/>}
+    {item.children?<Submenu trigger={row} back={<Text style={{padding:12,color:theme().text}}>{item.label}</Text>}>{entries(item.children)}</Submenu>:row}</>;
+  });
+ }
+ const popup=()=>({minWidth:180,padding:6,borderWidth:1,borderColor:theme()["menu-border"],backgroundColor:theme()["menu-bg"],borderRadius:parseFloat(theme()["menu-radius"]),boxShadow:theme()["menu-shadow"]});
+ return props.source==="button"?
+  <Menu trigger={props.children} header={props.header} popupStyle={popup()} onOpen={props.opened} onClose={props.closed}>{entries(rows())}</Menu>:
+  <ContextMenu class={props.fill?"flex-1":undefined} disabled={props.disabled} trigger={props.children} onOpen={props.opened} onClose={props.closed} header={props.header} popupStyle={popup()}>{entries(rows())}</ContextMenu>;
+}
+export function CommandButton(props:{items:()=>Item[];locale:Locale;label:string;icon?:SymbolName;disabled?:boolean;size?:number}){
+ return <Commands source="button" items={props.items} locale={props.locale} disabled={props.disabled}>
+  <View role="button" testID={props.label} accessibilityLabel={props.label} focusable disabled={props.disabled} focusVisibleStyle={ring(1)}
+   tooltip={touch()?undefined:<Tooltip style={{padding:6,backgroundColor:theme()["menu-bg"],borderRadius:6}}><Text style={{color:theme().text,fontSize:12}}>{props.label}</Text></Tooltip>}
+   class="items-center justify-center" hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} activeStyle={{backgroundColor:theme()["button-active-bg"]}}
+   style={{height:touch()?48:props.size??32,width:touch()?48:props.size??32,borderRadius:6}}>
+   <Icon name={props.icon??"reeflat-more"} color={theme()["text-secondary"]}/>
+  </View>
+ </Commands>;
 }

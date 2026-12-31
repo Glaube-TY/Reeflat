@@ -19,5 +19,5 @@ mount(()=>{
  cleanup(()=>{globalThis.requestAnimationFrame=request;globalThis.cancelAnimationFrame=cancel;});
  cleanup(host.on("sample",()=>host.post("ready",{requests,callbacks,pending:pending.size,selected:selected()})));
  cleanup(host.on("close",()=>visible.set(false)));
- return <View>{visible()&&<EffortSlider dark={false} zh touch={false} stops={["","low","high"]} value={selected()} onChange={selected.set}/>}</View>;
+ return <View>{visible()&&<EffortSlider zh touch={false} stops={["","low","high"]} value={selected()} onChange={selected.set}/>}</View>;
 });

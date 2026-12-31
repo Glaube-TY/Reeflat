@@ -105,7 +105,7 @@ export function noteMerge(api:NotesClient,value:OpenNote,locale:"zh"|"en",disabl
   </View>)}
  </View>;
  const close=noteDialog(t("mergeChanges"),800,()=><>
-  {comparison()?<Scroll style={{height:Math.max(96,Math.min(366,windowSize().height-240))}}>
+  {comparison()?<Scroll smoothWheel style={{height:Math.max(96,Math.min(366,windowSize().height-240))}}>
    {whole(comparison()!)?wholeReview(comparison()!):<>
    <Text style={{color:theme().text,paddingBottom:8}}>{message(locale,"markdown.reviewAndEditTheFinalTextThenSave")}</Text>
    {conflicts().map(key=><View style={{gap:8,padding:12,marginBottom:8,borderWidth:1,borderRadius:6,borderColor:theme().border}}>

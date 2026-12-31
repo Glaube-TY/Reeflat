@@ -1,6 +1,6 @@
 import {View,Text,effect,signal,untracked,cleanup,type ViewRef} from "nsh";
 import {SettingSwitch} from "../../../apps/ui/SettingsControls";
-import {ColorPicker} from "../../../apps/ui/SharedControls";
+import {ColorChoice} from "../../../apps/ui/SharedControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {taskTags} from "./validation";
 import type {Organization,OrganizationKind,TaskRow} from "./client";
@@ -39,7 +39,7 @@ export function OrganizationManager(p:{ctx:TaskContext;kind:OrganizationKind}){
   const draft=signal(row.name),commit=()=>draft()!==row.name&&save(row,{name:draft()});
   return <View class="flex-row items-center flex-wrap" style={{gap:4}}>
    <View style={{flexGrow:1,minWidth:120}}><Field ctx={c} label={t("name")} value={draft()} disabled={c.locked} change={draft.set} submit={commit} blur={commit}/></View>
-   {kind!=="section"&&kind!=="saved-view"&&<ColorPicker touch={c.touch} label={t("color")+row.name} locale={c.locale} value={row.color??""} disabled={c.locked} onChange={color=>void save(row,{color})}/>}
+   {kind!=="section"&&kind!=="saved-view"&&<ColorChoice touch={c.touch} label={t("color")+row.name} locale={c.locale} value={row.color??""} disabled={c.locked} onChange={color=>void save(row,{color})}/>}
    <Action ctx={c} only label={t("moveUp")} icon="reeflat-chevron-up" disabled={c.locked||index===0} press={()=>save(row,{sortKey:Math.max(0,list.rows()[index-1].sortKey-1)})}/>
    {kind==="project"&&<>
     <Action ctx={c} only label={t(row.favorite?"unfavorite":"favoriteList")} icon="reeflat-flag" active={!!row.favorite} disabled={c.locked} press={()=>save(row,{favorite:!row.favorite})}/>

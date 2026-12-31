@@ -1,7 +1,8 @@
 import {View,Text,Scroll,signal,windowSize,type ViewRef} from "nsh";
 import {appearanceTokens as theme} from "./native-appearance";
 import {assistant} from "./assistant";
-import {Button,Icon,confirmAction,ring} from "./ShellControls";
+import {Button,confirmAction,ring} from "./ShellControls";
+import {Checkbox} from "./FormControls";
 import {AgentInput,AgentSelect,agentDialog,controlHeight,agentTouch} from "./AgentControls";
 import {Label,message,type SettingsScope} from "./SettingsControls";
 import {effortLabel,effortLevels} from "../../plugins/assistant/src/EffortSlider";
@@ -103,12 +104,9 @@ function ProviderModelChoices(scope:SettingsScope,provider:()=>Model,busy:()=>bo
   const configured=selected(row.id),model=configured??row,expanded=()=>editing()===row.id;
   return <View>
    <View class="flex-row items-center" style={{minHeight:controlHeight(scope),borderRadius:6,backgroundColor:configured?theme()["row-selected-bg"]:"transparent"}}>
-    <View role="checkbox" accessibilityState={{checked:!!configured}} accessibilityLabel={model.name||row.id} focusable focusVisibleStyle={ring()} disabled={busy()} onPress={()=>void choose(model,!configured)} class="flex-row items-center" style={{flex:1,gap:8,paddingHorizontal:8,minHeight:controlHeight(scope),paddingVertical:4}}>
-     <View class="items-center justify-center" style={{width:18,height:18,borderRadius:3,borderWidth:1,borderColor:configured?theme().accent:theme()["text-secondary"],backgroundColor:configured?theme().accent:theme()["input-bg"]}}>
-      {!!configured&&<Icon name="reeflat-check" size={14} color={theme()["button-primary-text"]}/>}
-     </View>
+    <Checkbox checked={!!configured} accessibilityLabel={model.name||row.id} disabled={busy()} onChange={({checked})=>void choose(model,checked)} style={{flex:1,paddingHorizontal:8,minHeight:controlHeight(scope),paddingVertical:4}}>
      <View style={{flex:1}}><Label bold text={model.name||row.id} color={configured?theme().accent:theme().text}/>{!!model.name&&model.name!==row.id&&<Label small text={row.id}/>}</View>
-    </View>
+    </Checkbox>
     {!!configured&&<View style={{paddingHorizontal:8}}><Button variant="text" label={t("settings.configureModel")} height={controlHeight(scope)} disabled={busy()} trailingIcon={expanded()?"reeflat-chevron-up":"reeflat-chevron-down"} size={14} press={()=>expand(model)}/></View>}
    </View>
    {!!configured&&expanded()&&editor(model)}
@@ -122,7 +120,7 @@ function ProviderModelChoices(scope:SettingsScope,provider:()=>Model,busy:()=>bo
   <AgentInput scope={scope} search inline label={t("settings.searchModels")} placeholder={t("settings.searchModels")} bind={node=>search=node} value={query()} set={query.set}/>
   {!catalog()&&!failure()&&<Label small text={t("settings.fetchingModels")}/>}
   {!!failure()&&<View class="flex-row items-center flex-wrap"><Label small text={failure()}/><Button variant="text" height={controlHeight(scope)} label={t("settings.retryFetch")} disabled={busy()} press={refresh}/></View>}
-  {!!options().length&&<Scroll style={{maxHeight:Math.min(330,windowSize().height*.46)}}>{options().map(option)}</Scroll>}
+  {!!options().length&&<Scroll smoothWheel style={{maxHeight:Math.min(330,windowSize().height*.46)}}>{options().map(option)}</Scroll>}
   {!options().length&&!!catalog()&&<Label small text={t(query()?"settings.noMatchingModels":"settings.noModelsReturnedByTheProvider")}/>}
   <View style={{gap:4,paddingTop:8,borderTopWidth:1,borderColor:theme()["border-soft"]}}>
    <Button alignStart variant="text" color={theme().text} height={controlHeight(scope)} icon={manual()?"reeflat-chevron-down":"reeflat-chevron-right"} size={14} label={t("settings.addAModelManually")} press={()=>manual.set(!manual())}/>
@@ -235,7 +233,7 @@ export function ProviderManager(scope:SettingsScope,providers:()=>Model[],reload
     <Label bold text={draft().models?.length?t("settings.modelsAdded",draft().models!.length):t("settings.models")}/>
     <Button bind={node=>choices=node} variant="text" fontSize={13} color={theme()["text-secondary"]} height={actionHeight()} disabled={busy()||!draft().id} label={t("settings.chooseModels")} press={async()=>{if(await close())ProviderModelChoices(scope,draft,busy,choice=>persist(false,choice),choices);}}/>
    </View>
-   {!!chosen()&&<View class="flex-row items-center" style={{gap:4}}>
+   {!!draft().models?.length&&<View class="flex-row items-center" style={{gap:4}}>
     <ModelPicker scope={scope} label={t("settings.chooseTestModel")} providers={[draft()]} selection={chosen()} onChange={selection.set} disabled={busy()}/>
     <Button variant="text" fontSize={13} color={theme()["text-secondary"]} height={actionHeight()} label={t("settings.testConnection")} disabled={busy()} press={test}/>
    </View>}

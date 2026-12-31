@@ -1,11 +1,9 @@
 import {View,Text,signal,computed,effect,cleanup,host,untracked,type ViewRef} from "nsh";
-import {layerOpen} from "../../../../apps/ui/LayerHost";
-import type {Point} from "../../../../apps/ui/layers";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
-import {ring,type Item} from "../../../../apps/ui/ShellControls";
+import {ring,Commands,type Item} from "../../../../apps/ui/ShellControls";
 import {revalidation,resourceDisplay,type ResourceDisplay} from "../../../../apps/ui/shared-controls";
-import {ResourceList,resourceMenu,displayActions,resourceWindow,type ResourceCursor,type ResourceRow} from "../../../../apps/ui/ResourceControls";
+import {ResourceList,displayActions,resourceWindow,type ResourceCursor,type ResourceRow} from "../../../../apps/ui/ResourceControls";
 import {translate as message} from "../../../../apps/ui/language";
 import {pickLauncherIcon,storeLauncherIcon} from "../../../../apps/ui/view-resources";
 import {resourceRead,resourceObject} from "../../../../sdk/plugin/resource-client";
@@ -27,7 +25,7 @@ export function LauncherView(p:ViewProps){
  const busy=signal(false),reading=signal(false),error=signal(""),revision=signal(0),browser=signal(false),touch=signal(host.params.touch===true);
  const rows=computed(()=>page()?.source===source()?pages.rows().map(row=>({...row,iconEpoch:icons().get(row.id)})):[]);
  function cancel(){pages.cancel();scanned.set(0);reading.set(false);controller.abort();}
- let root:ViewRef,rootFocused=false,cursor:ResourceCursor|undefined,prefs:{value:Record<string,unknown>;state:string}|undefined;
+ let root:ViewRef,cursor:ResourceCursor|undefined,prefs:{value:Record<string,unknown>;state:string}|undefined;
  let capabilities:string[]=[],controller=new AbortController(),live=true,deferred=false;
  const writable=()=>live&&p.available&&!p.readOnly;
  const release=p.session.protect(async()=>!busy(),()=>!busy());
@@ -156,25 +154,17 @@ export function LauncherView(p:ViewProps){
   items.push({label:t("refresh"),icon:"reeflat-refresh",divider:!sources.length,disabled:reading(),press:()=>{error.set("");revision.set(revision()+1);void reload();}});
   return items;
  }
- async function menu(node:ViewRef,point?:Point,row?:ResourceRow){
-  if(busy()||!live||layerOpen("workbench-menu"))return;
-  if(row&&(source()!=="custom"||row.kind==="local")&&writable())return action(row,"system-menu");
-  const position=point??(await node.measure())?.pagePosition;
-  if(!position||!live||layerOpen("workbench-menu"))return;
+ function menuActions(row?:ResourceRow){
   const custom=source()==="custom",chosen=custom?rows().find(item=>item.id===selected()):undefined;
-  const items=row&&custom&&row.kind!=="local"?[...shortcuts(row),...actions()]:actions(chosen);
-  resourceMenu(node,position,items,p.locale,touch());
+  return row&&custom&&row.kind!=="local"?[...shortcuts(row),...actions()]:actions(chosen);
  }
- return <View class="flex-1" ref={node=>root=node} focusable focusVisibleStyle={ring()} accessibilityLabel={t("quickLaunch")} style={{padding:6,gap:4,backgroundColor:theme().surface}}
-  onTouchStartCapture={event=>{if(event.pointerType==="touch")touch.set(true);}}
-  onFocus={()=>rootFocused=true} onBlur={()=>rootFocused=false}
-  onLongPress={event=>{if(touch())void menu(root,event.pagePosition);}} onContextMenu={event=>void menu(root,event.pagePosition)}
-  captureKeys={["shift+f10"]} onKeyDown={event=>{if(rootFocused&&(event.key==="ContextMenu"||event.key==="F10"&&event.modifiers.shift))void menu(root);}}>
+ return <Commands fill source="panel" items={menuActions} disabled={busy()||!p.available} locale={p.locale}><View class="flex-1" ref={node=>root=node} focusable focusVisibleStyle={ring()} accessibilityLabel={t("quickLaunch")} style={{padding:6,gap:4,backgroundColor:theme().surface}}
+  onTouchStartCapture={event=>{if(event.pointerType==="touch")touch.set(true);}}>
   {scanned()>0&&<View class="flex-row items-center" style={{gap:8}}><Text style={{color:theme()["text-secondary"]}}>{t("loadingShortcuts")+" "+scanned()}</Text><View role="button" focusable focusVisibleStyle={ring()} class="justify-center" style={{minHeight:touch()?48:36}} onPress={cancel}><Text style={{color:theme().accent}}>{message(p.locale,"sdk.cancel")}</Text></View></View>}
   {(error()||!!pages.error())&&<Text role="alert" style={{padding:8,fontSize:14,color:theme().danger}}>{error()||t("cannotReadShortcutsExistingSettingsAreKept")}</Text>}
   <ResourceList items={rows()} viewport={pages.viewport} tree={false} fitWidth={!pages.more()&&!pages.back()} browser={browser()} touch={touch()} label={t("shortcutIcons")} selected={selected()} display={display()} busy={busy()}
    scope={JSON.stringify([source(),page()?.state,revision()])}
    select={id=>selected.set(id)} bind={value=>cursor=value} expandLabel={()=>""} activate={row=>void action(row)}
-   menu={(row,node,point)=>void menu(node,point,row)} icon={(id,pixelSize)=>resourceRead(invoke,"icon",{source:source(),id,pixelSize},controller.signal)}/>
- </View>;
+   menu={row=>void action(row,"system-menu")} commands={row=>(source()!=="custom"||row.kind==="local")&&writable()?undefined:menuActions(row)} locale={p.locale} icon={(id,pixelSize)=>resourceRead(invoke,"icon",{source:source(),id,pixelSize},controller.signal)}/>
+ </View></Commands>;
 }

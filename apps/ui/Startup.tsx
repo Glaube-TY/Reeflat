@@ -1,8 +1,8 @@
+import {showForm,closeForm,activeRequest} from "./FormRequests";
 import {View,Text,Scroll,cleanup,host,signal,windowSize,type ViewRef} from "nsh";
 import {Tooltip} from "nsh/base";
 import {appearanceTokens as theme,type AppearanceSeed} from "./native-appearance";
-import {Button,Icon,confirmAction,contextMenu,ring,run,shellTitlebar,type SymbolName} from "./ShellControls";
-import {presentLayer,layers,focusRing} from "./LayerHost";
+import {Button,Icon,confirmAction,Commands,ring,run,shellTitlebar,type SymbolName} from "./ShellControls";
 import {translate} from "./language";
 import type {Locale} from "./workbench";
 export type HostSeed=AppearanceSeed&{safeMode?:boolean;picker?:string[];spaceName?:string;origin?:string;port?:string;spacePath?:string;desktop?:boolean;browser?:boolean;coarse?:boolean;mobile?:boolean;android?:boolean};
@@ -24,7 +24,7 @@ export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>unknown
  cleanup(()=>{cancelDrag();live=false;clearInterval(poll);});
  function key(label:string,icon:SymbolName,action:string){
   const close=action==="close";
-  return <View ref={node=>{if(action==="assistant")props.assistantBind?.(node);}} role="button" testID={"titlebar-"+action} focusable accessibilityLabel={label} class="items-center justify-center" style={controlSlot} focusVisibleStyle={ring()}
+  return <View ref={node=>{if(action==="assistant")props.assistantBind?.(node);}} role="button" tooltip={<Tooltip style={{padding:6,borderRadius:6,backgroundColor:theme()["menu-bg"]}}><Text style={{fontSize:12,color:theme().text}}>{label}</Text></Tooltip>} testID={"titlebar-"+action} focusable accessibilityLabel={label} class="items-center justify-center" style={controlSlot} focusVisibleStyle={ring()}
    hoverStyle={{backgroundColor:theme()[close?"titlebar-close-bg":"titlebar-hover-bg"]}} activeStyle={{backgroundColor:theme()["titlebar-active-bg"]}}
    onMouseEnter={()=>{if(close)hoverClose.set(true);}} onMouseLeave={()=>{if(close)hoverClose.set(false);}}
    onPress={()=>run(()=>action==="assistant"?props.assistant?.():control(action))}>
@@ -47,14 +47,13 @@ export function Titlebar(props:{name:string;locale:Locale;assistant?:()=>unknown
  </View>;
 }
 export function serviceRecovery(locale:Locale,retry:()=>Promise<void>,desktop:boolean){
- if(layers.top())return;
+ if(activeRequest())return;
  const t=(key:string)=>translate(locale,"workbench."+key);
- const focus=focusRing();
- presentLayer({key:"service-recovery",kind:"modal",placement:"center",titlebar:desktop?shellTitlebar():0,focusables:focus.items,focusedIndex:focus.index,
+ showForm({key:"service-recovery",titlebar:desktop?shellTitlebar():0,
   content:()=><View role="dialog" style={{width:Math.min(windowSize().width*.92,392),padding:18,gap:8,borderRadius:12,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"]}}>
    <Text role="alert" style={{fontSize:14,lineHeight:21,color:theme().text}}>{t("unableToLoadTheInterfacePleaseRetry")}</Text>
-   <Button bind={node=>focus.register("retry",node)} focus={()=>focus.focus("retry")} label={t("retry")} press={async()=>{if(await layers.dismiss("programmatic"))await retry();}}/>
-   <Button bind={node=>focus.register("cancel",node)} focus={()=>focus.focus("cancel")} variant="text" label={t("cancel")} press={()=>layers.dismiss("programmatic")}/>
+   <Button label={t("retry")} press={async()=>{if(await closeForm())await retry();}}/>
+   <Button variant="text" label={t("cancel")} press={()=>closeForm()}/>
   </View>});
 }
 export function spaceFailure(reason:unknown,locale:Locale){
@@ -80,16 +79,6 @@ export function DataSpacePicker(props:{seed:HostSeed;locale:Locale;language:(val
  const notice=signal(""),recent=signal(props.seed.picker??[]),busy=signal(false);
  const zh=()=>props.locale==="zh",t=(key:string)=>translate(props.locale,"workbench."+key);
  const narrow=()=>windowSize().width<=720;
- let languageButton:ViewRef;
- async function languages(){
-  const anchor=await languageButton.measure();
-  if(!anchor)return;
-  const {pagePosition:{x,y},bounds:{size}}=anchor;
-  contextMenu("button",{x:x+size.width-180,y:y+size.height+4},[
-   {label:"简体中文",press:()=>props.language("zh")},
-   {label:"English",press:()=>props.language("en")},
-  ],[],props.locale,languageButton);
- }
  const choose=async(action:string)=>{
   if(busy())return;
   busy.set(true);
@@ -121,17 +110,19 @@ export function DataSpacePicker(props:{seed:HostSeed;locale:Locale;language:(val
      <Text style={{fontSize:12,lineHeight:18,color:theme()["text-muted"]}}>{focused()?row.path:recentPath(row.path,recent())}</Text>
     </View>
    </View>
-   <View tooltip={tooltip(removeLabel())} style={{opacity:hovered()||focused()?1:0,pointerEvents:hovered()||focused()?"auto":"none"}} focusWithinStyle={{opacity:1}}>
+   <View style={{opacity:hovered()||focused()?1:0,pointerEvents:hovered()||focused()?"auto":"none"}} focusWithinStyle={{opacity:1}}>
     <Button label={removeLabel()+" "+title} variant="icon" color={theme()["text-muted"]} size={14} icon="reeflat-close" press={remove}/>
    </View>
   </View>;
  }
  return <View class="flex-1" style={{backgroundColor:theme().canvas}}>
   <Titlebar name={props.seed.spaceName||"Reeflat"} locale={props.locale} fullscreen={()=>{}}/>
-  <Scroll class="flex-1">
+  <Scroll smoothWheel class="flex-1">
    <View style={{width:Math.min(1024,windowSize().width),alignSelf:"center",paddingVertical:24,paddingHorizontal:narrow()?20:40}}>
     <View class="flex-row items-center justify-end" style={{height:36}}>
-     <Button width={104} variant="text" bind={node=>languageButton=node} trailingIcon="reeflat-chevron-down" size={12} label={zh()?"简体中文":"English"} press={languages}/>
+     <Commands source="button" locale={props.locale} items={()=>[{label:"简体中文",press:()=>props.language("zh")},{label:"English",press:()=>props.language("en")}]}>
+      <View class="flex-row items-center" role="button" focusable testID={zh()?"简体中文":"English"} accessibilityLabel={zh()?"简体中文":"English"} style={{padding:8,gap:6}}><Text style={{color:theme().text}}>{zh()?"简体中文":"English"}</Text><Icon name="reeflat-chevron-down" size={12}/></View>
+     </Commands>
     </View>
     <View style={{flexDirection:narrow()?"column":"row",marginTop:narrow()?24:Math.min(112,windowSize().height*.12),gap:narrow()?32:48}}>
      <View style={{flex:narrow()?undefined:1,alignItems:"flex-start",gap:16}}>

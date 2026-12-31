@@ -1,4 +1,3 @@
-import { signal, type ViewRef } from "nsh";
 import type { RichNodeJSON } from "nsh/base";
 
 export function markdownDocument(source: string): RichNodeJSON {
@@ -56,30 +55,6 @@ export function sharedDraft(source: string) {
       return settle();
     },
     snapshot: () => ({ local, pending, composing })
-  };
-}
-
-export function layerStack() {
-  type Layer = { kind: string; origin: Pick<ViewRef, "focus">; restore: () => void };
-  const stack = signal<Layer[]>([]);
-  const top = () => stack()[stack().length - 1];
-  return {
-    top,
-    push(kind: string, origin: Layer["origin"], restore = () => {}) {
-      stack.set([...stack(), { kind, origin, restore }]);
-    },
-    close(kind: string) {
-      const current = top();
-      if (!current || current.kind !== kind) return false;
-      stack.set(stack().slice(0, -1));
-      const underneath = top();
-      requestAnimationFrame(() => {
-        if (top() !== underneath) return;
-        current.origin.focus();
-        current.restore();
-      });
-      return true;
-    }
   };
 }
 

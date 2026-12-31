@@ -135,6 +135,54 @@ export async function invoke<T>(operationId:string,input:object={},abort?:AbortS
  }finally{abort?.removeEventListener("abort",cancel);}
 }
 export const allocate=()=>invoke<string>("identity.allocate");
+type SidebarWrite={state:string;key:string;width:number};
+export function sidebarBindings(request:(change?:SidebarWrite)=>Promise<Sidebar>){
+ let queue=Promise.resolve();
+ return (key:string,fallback:number,apply:(width:number)=>void,cache?:{peek():Sidebar|undefined;save(value:Sidebar):void})=>{
+  let saved=cache?.peek(),requested=fallback,turn=0,flight:Promise<void>|undefined;
+  function reflect(){
+   if(saved)cache?.save(saved);
+   apply(saved?.widths[key]??fallback);
+  }
+  async function read(){
+   if(flight)return flight;
+   const ticket=++turn;
+   const result=await request();
+   if(ticket===turn){saved=result;reflect();}
+  }
+  function commit(width:number){
+   requested=Math.round(width);
+   apply(requested);
+   if(flight)return flight;
+   turn++;
+   const access=authorization();
+   flight=queue.then(async()=>{
+    try{
+     saved??=await request();
+     let retry=false;
+     while(access===authorization()){
+      const next=requested,before=saved.widths[key];
+      try{saved=await request({key,state:saved.state,width:next});}
+      catch(reason){
+       saved=await request();
+       if(retry||!(reason instanceof Error)||reason.message!=="conflict"||saved.widths[key]!==before)throw reason;
+       retry=true;
+       continue;
+      }
+      if(next===requested)return;
+      retry=false;
+     }
+     throw Error("cancelled");
+    }finally{flight=undefined;reflect();}
+   });
+   queue=flight.catch(()=>{});
+   return flight;
+  }
+  if(saved)reflect();
+  return {ready:saved?Promise.resolve():read(),read,commit};
+ };
+}
+export const bindSidebar=sidebarBindings(change=>change?invoke<Sidebar>("platform.ui.sidebars.write",change):invoke<Sidebar>("platform.ui.sidebars.read"));
 export function panelKey(member:Member,plugins:readonly Plugin[]){
  const plugin=plugins.find(row=>row.key===member.moduleKey);
  return JSON.stringify([member.panelId,member.moduleKey,member.viewKey,plugin?.installationId,plugin?.revision]);

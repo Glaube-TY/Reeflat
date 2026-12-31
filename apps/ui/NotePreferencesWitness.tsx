@@ -1,10 +1,10 @@
+import {FormOutlet} from "./FormRequests";
 import {cleanup,host,mount,signal,Text,View,type ViewRef} from "nsh";
 import {createNotesClient,type NotesSettingsSnapshot} from "../../plugins/notes/src/client";
 import {noteDefaults} from "../../plugins/notes/src/preferences";
 import {notePreferences,noteSettings} from "../../plugins/notes/src/Settings";
 import {NotesSidebar} from "../../plugins/notes/src/Sidebar";
 import {Editor,type MarkdownHandle} from "./markdown/Editor";
-import {LayerHost} from "./LayerHost";
 import {Button} from "./ShellControls";
 
 function Witness(){
@@ -36,8 +36,8 @@ function Witness(){
   <NotesSidebar api={api} locale="zh" touch={false} single={false} version="active" visible preferences={prefs} id={child.fileId}
    disabled={false} importing={false} importError="" importNote={async()=>{}} imported={false} openImported={()=>{}}
    bind={()=>{}} outline={()=><View/>} query={()=>{}} fold={()=>{}} create={()=>{}} addTag={()=>{}} back={()=>{}}
-   select={()=>{}} first={()=>{}} menu={()=>{}}/>
-  <LayerHost/>
+   select={()=>{}} first={()=>{}} menu={async()=>{}}/>
+  <FormOutlet/>
  </View>;
  let origin:ViewRef,editor:MarkdownHandle,mounts=0,writes=0;
  cleanup(host.on("focus",()=>editor.navigate(source().length)));
@@ -52,7 +52,7 @@ function Witness(){
    fontSize={prefs.typography().fontSize} lineHeight={prefs.typography().lineHeight} readingInset={prefs.typography().readingWidth===600?120:30}
    source={source()} onChange={next=>{source.set(next);writes++;}} countEnabled={prefs.values().show_char_count}
    count={count=><View><Text>双链 · 已保存</Text>{prefs.values().show_char_count&&<Text>{"字符 "+count}</Text>}</View>}/>
-  <LayerHost/>
+  <FormOutlet/>
  </View>;
 }
 mount(Witness);

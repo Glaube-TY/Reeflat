@@ -108,6 +108,16 @@ test("共享主题写回与本机偏好隔离",async()=>{
  expect(await store.read("windows","reeflat.appearanceMode")).toBe("light");
 });
 
+async function respond(app:Awaited<ReturnType<typeof open>>,trigger:string,response:string){
+ const count=app.dialogs().length;
+ app.onDialog(request=>request.buttons.includes(response)?response:null);
+ if(trigger==="escape")await app.keyboard.press(trigger);
+ else await app.press("id:"+trigger);
+ await app.waitUntil(()=>app.dialogs().length===count+1);
+ expect(app.dialogs()[count].buttons).toContain(response);
+ app.onDialog(()=>null);
+}
+
 async function settingsApp(width=1280,initial="",recoverPreferences=false,postUpdate?:{outcome:string;targetVersion:string},language:"en"|"zh"="zh",updater?:{snapshot:()=>object;install?:()=>object},market?:(operation:string,input:Record<string,string>&{refresh:boolean})=>Promise<unknown>){
  const writes:unknown[]=[],device:unknown[]=[];
  let versionReads=0;
@@ -344,10 +354,13 @@ async function settingsApp(width=1280,initial="",recoverPreferences=false,postUp
  await app.waitFor("id:settings-tab-general");
  return {app,writes,device,versionReads:()=>versionReads};
 }
-test("Tab 不切分区，子确认独占辅助树且 Escape 只关闭最上层",async()=>{
+test("Tab 不切分区，系统确认取消后焦点仍在当前设置",async()=>{
  const {app,writes}=await settingsApp(1280,"maintenance");
  try{
   const tab="id:settings-tab-general";
+  const fields=app.layout("id:settings-fields-general")!;
+  expect(fields.width).toBe(app.layout("id:settings-content-general")!.width);
+  expect(fields.width>app.layout("id:settings-surface")!.width*.6).toBe(true);
   for(const key of ["tab","shift+tab","f2"]){
    await app.keyboard.press(key);
    expect(app.accessibility(tab)?.selected).toBe(true);
@@ -355,12 +368,8 @@ test("Tab 不切分区，子确认独占辅助树且 Escape 只关闭最上层",
   await app.press("id:settings-tab-data");
   await app.press("id:分析本机空间");
   await app.waitFor("id:清理过期文件");
-  await app.press("id:清理过期文件");
-  await app.waitFor("id:确认清理");
-  expect(JSON.stringify(app.accessibility()).includes("分析本机空间")).toBe(false);
-  for(const key of ["tab","shift+tab"])for(let i=0;i<4;i++)await app.keyboard.press(key);
-  await app.keyboard.press("escape");
-  await app.waitUntil(()=>!app.shows("id:确认清理"));
+  await respond(app,"清理过期文件","取消");
+  expect(app.dialogs().at(-1)?.buttons).toEqual(["取消","确认清理"]);
   expect(app.accessibility("id:settings-tab-data")?.selected).toBe(true);
   expect(writes).toEqual([{context:"ctx",reclaim:false}]);
  }finally{app.dispose();}
@@ -372,9 +381,9 @@ test("本机空间先分析再确认，取消及扫描不完整时不清理",asy
   expect(writes).toEqual([]);await app.press("id:分析本机空间");
   await app.waitFor("text:候选 3 项 · 可回收 4.0 GiB");
   expect(app.shows("text:最早待处理项已保留 30 天")).toBe(true);
-  await app.press("id:清理过期文件");await app.waitFor("id:取消");await app.press("id:取消");
+  await respond(app,"清理过期文件","取消");
   expect(writes).toEqual([{context:"ctx",reclaim:false}]);
-  await app.press("id:清理过期文件");await app.waitFor("id:确认清理");await app.press("id:确认清理");
+  await respond(app,"清理过期文件","确认清理");
   await app.waitFor("text:已移除 2 项 · 已释放 4.0 GiB");
   expect(writes).toEqual([{context:"ctx",reclaim:false},{context:"ctx",reclaim:true}]);
   expect(app.shows("id:清理过期文件")).toBe(false);
@@ -397,8 +406,7 @@ test("独立存储只清理确认的上传残留，弱存储和无残留时隐�
    expect(writes).toEqual([{context:"ctx",action:"analyze"}]);
    expect(app.shows("id:清理上传残留")).toBe(initial==="sync-clean");
    if(initial!=="sync-clean")continue;
-   await app.scroll("id:sync-detail",1200);await app.press("id:清理上传残留");await app.waitFor("id:确认清理");
-   expect(writes.length).toBe(1);await app.press("id:确认清理");await app.waitFor("text:已移除 1 项 · 已释放 2.0 KiB");
+   await app.scroll("id:sync-detail",1200);expect(writes.length).toBe(1);await respond(app,"清理上传残留","确认清理");await app.waitFor("text:已移除 1 项 · 已释放 2.0 KiB");
    expect(writes).toEqual([{context:"ctx",action:"analyze"},{context:"ctx",action:"reclaim"}]);
    await app.scroll("id:sync-detail",-1200);await app.press("id:立即同步");await app.waitFor("text:同步清单过大。请分批提交。");
   }finally{app.dispose();}
@@ -600,9 +608,9 @@ test("取消迁移预检和旧位置离线新建均无副作用",async()=>{
   const {app,writes}=await settingsApp(1280,offline?"sync-offline":"sync-online");
   try{
    const action=offline?"id:以本机副本新建空间":"id:切换同步方式";
-   await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor(action);await app.press(action);
-   await app.waitFor(offline?"id:确认新建独立空间":"text:待发送 0 项 · 冲突 0 项");
-   await app.keyboard.press("escape");
+   await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor(action);
+   if(offline)await respond(app,"以本机副本新建空间","取消");
+   else{await app.press(action);await app.waitFor("text:待发送 0 项 · 冲突 0 项");await app.keyboard.press("escape");}
    expect(writes).toEqual([]);
   }finally{app.dispose();}
  }
@@ -611,8 +619,7 @@ test("确认新建后显示独立空间位置，不重复创建",async()=>{
  const {app,writes}=await settingsApp(1280,"sync-offline");
  try{
   await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:以本机副本新建空间");
-  await app.press("id:以本机副本新建空间");await app.waitFor("id:确认新建独立空间");
-  await app.press("id:确认新建独立空间");await app.waitFor("text:example-directory");
+  await respond(app,"以本机副本新建空间","确认新建独立空间");await app.waitFor("text:example-directory");
   expect(app.shows("id:复制空间标识")).toBe(false);
   expect(app.shows("id:以本机副本新建空间")).toBe(false);
   expect(writes).toEqual([{context:"ctx",action:"copy"}]);
@@ -701,8 +708,7 @@ test("账号子页可返回，编号、购买记录和两种设备权限各自�
   await app.press("id:sync-service");await app.waitFor("text:生效中");
   await app.press("id:sync-back");await app.press("id:sync-device-1");
   for(const action of ["撤销对此空间的访问","从账号移除此设备"]){
-   await app.waitFor("id:"+action);await app.press("id:"+action);
-   await app.keyboard.press("escape");
+   await app.waitFor("id:"+action);await respond(app,action,"取消");
    expect(writes).toEqual([]);
   }
  }finally{app.dispose();}
@@ -738,9 +744,29 @@ test("助理管理供应商、配置模型、偏好与更换接口的关闭保�
   await app.press("label:上一页偏好");
   await app.waitUntil(()=>app.value("id:偏好")==="蓝…蓝");
   await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("id:assistant-memory"));
-  await app.press("id:管理供应商");await app.waitFor("id:选择模型");await app.press("id:选择模型");
+  await app.press("id:管理供应商");await app.waitFor("label:选择测试模型");
+  await app.press("label:选择测试模型");await app.waitFor("role:adjustable");
+  const sliderY=()=>app.layout("role:adjustable")!.y;
+  const anchoredY=sliderY();
+  for(const [effort,level] of [["低","1"],["默认","0"]]){
+   await app.press("label:"+effort);
+   await app.waitUntil(()=>app.accessibility("role:adjustable")?.value===level);
+   expect(sliderY()).toBe(anchoredY);
+  }
+  await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("role:adjustable"));
+  await app.press("id:选择模型");
   await app.waitFor("text:extra");await app.press("id:模型设置");await app.waitFor("id:上下文上限");
+  const address=app.value("id:接口地址");
+  for(const key of ["tab","shift+tab"])for(let round=0;round<12;round++)await app.keyboard.press(key);
+  expect(app.value("id:接口地址")).toBe(address);
+  await app.compose("id:上下文上限","ni");
+  await app.keyboard.press("escape");
+  expect(app.shows("id:provider-models")).toBe(true);
+  await app.compose("id:上下文上限","");
   await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("id:provider-models"));
+  expect(app.shows("id:assistant-provider")).toBe(true);
+  await respond(app,"移除供应商","取消");
+  expect(app.shows("id:assistant-provider")).toBe(true);
   await app.type("id:接口地址","/changed");await app.waitFor("text:更换 Base URL 后请重新输入或清除密钥");
   await app.keyboard.press("escape");expect(app.shows("id:assistant-provider")).toBe(true);
   expect(writes).toEqual([]);
@@ -781,9 +807,7 @@ test("维护决议失败刷新、退役、显式激活与导入二次确认",asy
   await app.waitFor("id:维护窗口");await app.scroll("id:sync-detail",1200);await app.press("id:维护窗口");
   const confirm=async(label:string)=>{
    await app.waitFor("id:"+label);
-   await app.press("id:"+label);
-   await app.waitFor("id:取消");
-   await app.press("id:"+label+" >> nth=1");
+   await respond(app,label,label);
   };
   await confirm("封存旧版写入");
   await app.waitFor("text:维护状态已改变。请刷新后核对。");
@@ -791,7 +815,7 @@ test("维护决议失败刷新、退役、显式激活与导入二次确认",asy
   await confirm("退役设备");
   await confirm("启用 Sync v2");
   await app.waitFor("id:导入差异");
-  await app.press("id:导入差异");await app.waitFor("id:取消");await app.press("id:取消");
+  await respond(app,"导入差异","取消");
   expect(writes.length).toBe(4);
   await confirm("导入差异");
   await app.waitFor("text:待审核 · 3 条差异");
@@ -850,7 +874,7 @@ test("宿主集合分页排序搜索与增删改恢复，不重发未知操作",
   await press("新建记录");await press("保存记录");await app.waitFor("text:请核对字段值");
   await app.type("id:title","潮汐");await app.type("id:amount","42");await press("保存记录");await press("核对结果");
   await press("编辑");await press("保存记录");await press("重读并放弃修改");await press("保存记录");
-  await press("删除");await press("确认删除");await press("已删除");await press("恢复");await press("确认恢复");await press("返回列表");
+  await respond(app,"删除","确认删除");await press("已删除");await app.waitFor("id:恢复");await respond(app,"恢复","确认恢复");await press("返回列表");
   await app.type("id:搜索记录","潮");await press("查找");await app.waitFor("text:title · 潮汐");
   expect(writes).toEqual(["create","update","update","delete","restore"]);
   for(const fragment of ['"cursor":"more"','"orderBy":"amount"','"query":"潮"','"expectedRevision":3','"action":"outcome","requestId":"request"'])expect(JSON.stringify(device).includes(fragment)).toBe(true);
@@ -1004,7 +1028,7 @@ test("扩展与集市按内容槽排列，拉宽设置导航后恢复单列",asy
   await app.waitUntil(()=>!!second()&&second().x>first().x);
   expect([second().y,second().height]).toEqual([first().y,first().height]);
   expect(first().width>=352&&first().height>170).toBe(true);
-  await app.drag("role:adjustable[settings-nav]",{x:190,y:0});
+  await app.drag("role:splitter[settings-nav]",{x:190,y:0});
   await app.waitUntil(()=>grid().width<720&&first().width===grid().width);
   expect(second().y>=first().y+first().height).toBe(true);
   expect(second().height>first().height).toBe(true);
@@ -1045,7 +1069,7 @@ test("浏览集市无需信任，明示存量影响并允许本机暂停和恢�
    await app.waitFor("text:阅读 · reader · 1.0.0");
    await app.press("id:确认信任");await app.waitFor("id:暂停运行");
    if(action==="信任"){
-    await app.press("id:暂停运行");await app.waitFor("id:确认暂停");await app.press("id:确认暂停");
+    await respond(app,"暂停运行","确认暂停");
     await app.waitFor("id:恢复运行");
    }
   }
@@ -1055,7 +1079,7 @@ test("浏览集市无需信任，明示存量影响并允许本机暂停和恢�
 test("设置窗导航、主题回执、保活草稿与子弹窗关闭",async()=>{
  const {app,writes,device}=await settingsApp();
  try{
-  await app.waitUntil(()=>app.layout("id:settings")?.x===140);
+  await app.waitUntil(()=>app.layout("id:settings-surface")?.x===140);
   await app.press("id:settings-tab-data");await app.waitFor("id:打开其他空间");
   await app.press("id:settings-tab-sync");await app.waitFor("text:Example");await app.press("id:sync-space");await app.waitFor("id:高级与维护");await app.press("id:高级与维护");
   await app.waitFor("id:维护窗口");await app.scroll("id:sync-detail",1200);await app.press("id:维护窗口");
@@ -1073,11 +1097,10 @@ test("设置窗导航、主题回执、保活草稿与子弹窗关闭",async()=>
   await app.press("id:settings-tab-network");await app.waitFor("id:服务端口");expect(device).toEqual(["read"]);expect(app.shows("id:保存")).toBe(true);
   await app.press("id:settings-tab-api");await app.waitFor("id:前往管理");await app.press("id:前往管理");
   await app.waitFor("text:example.read");expect(device).toEqual(["read"]);await app.keyboard.press("escape");
-  await app.waitUntil(()=>!app.shows("id:operation-access"));await app.waitFor("id:前往管理");expect(device).toEqual(["read"]);await app.keyboard.press("escape");
-  await app.waitFor("id:继续编辑");await app.press("id:继续编辑");
+  await app.waitUntil(()=>!app.shows("id:operation-access"));await app.waitFor("id:前往管理");expect(device).toEqual(["read"]);await respond(app,"escape","继续编辑");
   await app.press("id:settings-tab-network");await app.waitFor("id:服务端口");expect(device).toEqual(["read"]);expect(app.shows("id:保存")).toBe(true);
   expect(writes.length).toBe(1);
-  await app.keyboard.press("escape");await app.waitFor("id:放弃修改");await app.press("id:放弃修改");
+  await respond(app,"escape","放弃修改");
   await app.waitUntil(()=>!app.shows("id:settings"));
   expect(writes.length).toBe(1);
  }finally{app.dispose();}
@@ -1142,7 +1165,7 @@ test("分类与详情逐级返回，宽度变化保留网络草稿且不自动�
   await app.setViewport(600,800);await app.waitFor("id:settings-back");
   expect(app.shows("id:保存")).toBe(true);
   await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("id:settings-back"));
-  await app.keyboard.press("escape");await app.waitFor("id:放弃修改");await app.press("id:放弃修改");
+  await respond(app,"escape","放弃修改");
   await app.waitUntil(()=>!app.shows("id:settings"));
   expect(writes).toEqual([]);expect(device).toEqual(["read"]);
  }finally{app.dispose();}

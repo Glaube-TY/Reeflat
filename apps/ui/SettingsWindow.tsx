@@ -1,9 +1,11 @@
+import {AlertDialog} from "nsh/base";
+import {showForm,closeForm,activeRequest} from "./FormRequests";
 import {View,Text,Scroll,signal,effect,windowSize,type ViewRef} from "nsh";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,Button,ring,run,type SymbolName} from "./ShellControls";
-import {SidebarSeparator} from "./SharedControls";
-import {layers,presentLayer,focusRing} from "./LayerHost";
-import {invoke,sessionProjection,type Sidebar} from "./workbench";
+import {ResizablePanelGroup,ResizablePanel} from "nsh/base";
+import {splitterClass,splitterStyle} from "./SharedControls";
+import {bindSidebar,sessionProjection,type Sidebar} from "./workbench";
 import {settingsWidth,message,native,Label,type SettingsScope,type Page,type Content} from "./SettingsControls";
 import {AgentSettings} from "./AgentSettings";
 import {General,DataSpace} from "./GeneralSettings";
@@ -31,17 +33,18 @@ export function settingsTab(index:number,key:string,composing:boolean){
  if(key==="End")return tabs.length-1;
  return (index+(key==="ArrowRight"||key==="ArrowDown"?1:-1)+tabs.length)%tabs.length;
 }
- export function discardChanges(zh:()=>boolean,top:number,focus:()=>void,next:()=>void){
-  const buttons=focusRing();
-  presentLayer({key:"discard-settings",kind:"confirm",placement:"center",titlebar:top,focusables:buttons.items,focusedIndex:buttons.index,returnFocus:focus,content:()=>
-   <View style={{padding:20,gap:20,width:Math.min(420,settingsWidth()),borderRadius:10,backgroundColor:theme().surface}}>
-    <Label text={zh()?"放弃尚未保存的修改？":"Discard unsaved changes?"}/>
-    <View class="flex-row justify-end" style={{gap:8}}>
-     <Button label={zh()?"继续编辑":"Keep editing"} bind={node=>buttons.register("edit",node)} focus={()=>buttons.focus("edit")} press={()=>layers.dismiss("programmatic")}/>
-     <Button variant="danger" label={zh()?"放弃修改":"Discard changes"} bind={node=>buttons.register("discard",node)} focus={()=>buttons.focus("discard")} press={async()=>{if(await layers.dismiss("programmatic"))next();}}/>
-    </View>
-   </View>});
- }
+export function discardChanges(zh:()=>boolean,top:number,focus:()=>void,next:()=>void){
+ const owner=activeRequest();
+ run(async()=>{
+  const decision=await AlertDialog.show({title:zh()?"放弃尚未保存的修改？":"Discard unsaved changes?",actions:[
+   {id:"edit",role:"cancel",label:zh()?"继续编辑":"Keep editing"},
+   {id:"discard",role:"destructive",label:zh()?"放弃修改":"Discard changes"}
+  ]});
+  if(activeRequest()!==owner)return;
+  if(decision.action==="discard")next();
+  else focus();
+ });
+}
 export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pending"|"writing"|"update">,top:number,restore:()=>void,initial?:string){
  const start=tabs.find(tab=>tab.key===initial)?.key??(narrow()?"":"general");
  const route=signal(start),mountedTabs=new Map(tabs.map(({key})=>[key,signal(key===start)])),width=signal(168),available=signal(false);
@@ -51,8 +54,8 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  const t=message(scope),zh=()=>scope.locale()==="zh";
  const nodes=new Map<string,ViewRef>();
  const preference=sessionProjection<Sidebar>("settings",scope.current().context);
- let back:ViewRef,saved=preference.peek(),discard=false,prior=start||"general";
- const focus=()=>{if(layers.top()?.key==="settings")(detail()?back:nodes.get(selected()||prior))?.focus();};
+ let back:ViewRef,discard=false,prior=start||"general";
+ const focus=()=>{if(activeRequest()?.key==="settings")(detail()?back:nodes.get(selected()||prior))?.focus();};
  const size=settingsWidth;
  const railLimit=()=>Math.max(120,Math.min(360,size()-420));
  const railWidth=()=>narrow()?0:Math.min(width(),railLimit());
@@ -78,22 +81,13 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
   if(reason==="escape"&&selected()==="sync"&&scope.syncNavigation?.back?.())return false;
   if(reason==="escape"&&detail()){select("");return false;}
   if(discard||!dirty(true))return true;
-  protect(()=>{discard=true;void layers.dismiss("programmatic");});
+  protect(()=>{discard=true;void closeForm();});
   return false;
  }
  const sidebar="settings-nav";
- async function read(){
-  saved=await invoke<Sidebar>("platform.ui.sidebars.read");preference.save(saved);width.set(saved.widths[sidebar]??168);
- }
- if(saved)width.set(saved.widths[sidebar]??168);else run(read);
+ const navigationWidth=bindSidebar(sidebar,168,width.set,preference);
+ run(navigationWidth.ready);
  if(scope.seed.desktop)void native<{result?:{phase:string}}>("update.snapshot").then(reply=>available.set(["available","ready"].includes(reply.result?.phase??""))).catch(()=>{});
- function save(next:number){
-  run(async()=>{
-   if(!saved)return read();
-   try{saved=await invoke<Sidebar>("platform.ui.sidebars.write",{state:saved.state,key:sidebar,width:Math.round(next)});preference.save(saved);}
-   catch(error){await read();throw error;}
-  });
- }
  function navigation(){
   function row(tab:SettingsTab,index:number){
     const {key,icon,title}=tab,active=()=>key===selected();
@@ -108,7 +102,7 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
     {narrow()&&<Icon name="reeflat-chevron-right" color={theme()["text-secondary"]}/>}
    </View>;
   }
-  return <View role={narrow()?"group":"tablist"} accessibilityLabel={t("settings.settingsCategories")} style={{width:narrow()?size()-2:railWidth()-1,gap:narrow()?16:4,paddingHorizontal:narrow()?14:12,paddingVertical:12}}>
+  return <View role={narrow()?"group":"tablist"} accessibilityLabel={t("settings.settingsCategories")} style={{width:"100%",gap:narrow()?16:4,paddingHorizontal:narrow()?14:12,paddingVertical:12}}>
    {narrow()?settingsGroups.map(group=><View role="group" accessibilityLabel={t(group)} style={{backgroundColor:theme().surface,borderRadius:parseFloat(theme()["card-radius"]),borderCurve:"continuous",overflow:"hidden"}}>
     {tabs.filter(tab=>tab.group===group).map(row)}
    </View>):tabs.map(row)}
@@ -117,20 +111,21 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  function Panel(props:{tab:SettingsTab}){
   const {key,page:Component}=props.tab,mounted=mountedTabs.get(key)!;
   effect(()=>{if(selected()===key)mounted.set(true);});
-  return <View role="tabpanel" accessibilityElementsHidden={selected()!==key} style={{display:selected()===key?"flex":"none",pointerEvents:selected()===key?"auto":"none",flex:1}}>{key==="sync"?mounted()&&<Component scope={scope}/>:key==="extensions"?<View testID="settings-content-extensions" style={{flex:1,minHeight:0,width:Math.max(0,size()-2-railWidth()),paddingHorizontal:narrow()?16:28,paddingTop:narrow()?12:16}}>{mounted()&&<Component scope={scope}/>}</View>:<Scroll testID={"settings-content-"+key}>
-   <View style={{width:size()-2-railWidth(),paddingHorizontal:narrow()?16:28,paddingVertical:narrow()?12:16,gap:narrow()?16:20}}>{mounted()&&<Component scope={scope}/>}</View>
+  return <View role="tabpanel" accessibilityElementsHidden={selected()!==key} style={{display:selected()===key?"flex":"none",pointerEvents:selected()===key?"auto":"none",flex:1}}>{key==="sync"?mounted()&&<Component scope={scope}/>:key==="extensions"?<View testID="settings-content-extensions" style={{flex:1,minHeight:0,width:"100%",paddingHorizontal:narrow()?16:28,paddingTop:narrow()?12:16}}>{mounted()&&<Component scope={scope}/>}</View>:<Scroll smoothWheel style={{flex:1,width:"100%"}} testID={"settings-content-"+key}>
+   <View testID={"settings-fields-"+key} style={{width:"100%",paddingHorizontal:narrow()?16:28,paddingVertical:narrow()?12:16,gap:narrow()?16:20}}>{mounted()&&<Component scope={scope}/>}</View>
   </Scroll>}</View>;
  }
- presentLayer({key:"settings",kind:"modal",placement:"center",titlebar:top,beforeClose,initialFocus:focus,returnFocus:()=>requestAnimationFrame(restore),
- content:()=><View role="dialog" style={{flexDirection:narrow()?"column":"row",width:size(),height:Math.min(680,windowSize().height-top-48),borderRadius:16,borderCurve:"continuous",overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border,boxShadow:theme()["dialog-shadow"]}}>
+ showForm({key:"settings",titlebar:top,beforeClose,initialFocus:focus,returnFocus:()=>requestAnimationFrame(restore),
+ content:()=><View testID="settings-surface" style={{flexDirection:narrow()?"column":"row",width:size(),height:Math.min(680,windowSize().height-top-48),borderRadius:16,borderCurve:"continuous",overflow:"hidden",backgroundColor:theme().canvas,borderWidth:1,borderColor:theme().border,boxShadow:theme()["dialog-shadow"]}}>
   {narrow()&&<View class="flex-row items-center" style={{gap:12,height:52,paddingHorizontal:16,borderBottomWidth:1,borderColor:theme()["border-soft"]}}>
    {!!selected()&&<Button variant="icon" label={t("workbench.mobileBack")} icon="reeflat-chevron-left" width={32} height={32} testID="settings-back" bind={node=>back=node} press={()=>{if(selected()!=="sync"||!scope.syncNavigation?.back?.())select("");}}/>}
    <Text role="header" testID="settings-heading" style={{flex:1,fontSize:16,fontWeight:600,color:theme().text}}>{selected()==="sync"&&child()||t(tabs.find(tab=>tab.key===selected())?.title??"settings.settings")}</Text>
   </View>}
-  <View accessibilityElementsHidden={detail()} style={{display:detail()?"none":"flex",pointerEvents:detail()?"none":"auto",flex:narrow()?1:undefined,width:narrow()?size()-2:railWidth(),borderRightWidth:narrow()?0:1,borderColor:theme()["border-soft"]}}>
-   <Scroll class="flex-1">{navigation()}</Scroll>
-   {!narrow()&&<View style={{position:"absolute",right:-4,top:0,bottom:0,width:8,flexDirection:"row"}}><SidebarSeparator name={sidebar} width={railWidth()} min={120} max={railLimit()} container={size()} onResize={width.set} onCommit={save}/></View>}
-  </View>
-  {tabs.map(tab=><Panel tab={tab}/>)}
+  <ResizablePanelGroup class="flex-1" handleAccessibilityLabel={sidebar} handleClass={splitterClass} handleStyle={splitterStyle()}>
+   <ResizablePanel visible={!detail()} fixed={!narrow()} size={narrow()?null:railWidth()} minSize={120} maxSize={narrow()?null:railLimit()} onResize={({size})=>run(navigationWidth.commit(size))}>
+    <Scroll smoothWheel class="flex-1">{navigation()}</Scroll>
+   </ResizablePanel>
+   <ResizablePanel minSize={0} visible={!!selected()}>{tabs.map(tab=><Panel tab={tab}/>)}</ResizablePanel>
+  </ResizablePanelGroup>
  </View>});
 }

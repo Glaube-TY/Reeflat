@@ -1,6 +1,6 @@
 import {expect,open,test} from "nsh/test";
 
-test("推理强度只在交互中绘帧，静止、退后台和关闭时停止",async()=>{
+test("推理强度原生滑杆支持键盘和档位按钮，不启动脚本动画",async()=>{
  const app=await open("./EffortSliderWitness.tsx",{width:300,height:150,platform:"windows",clock:{},host:{handlers:{ready:true}}});
  try{
   const clock=app.clock!;
@@ -12,7 +12,9 @@ test("推理强度只在交互中绘帧，静止、退后台和关闭时停止",
   const start=await sample();
   await clock.runFor(1000);
   const idle=await sample();
-  await app.press("label:高");
+  expect(app.accessibility("role:adjustable")?.value).toBe("1");
+  await app.keyboard.press("Tab");
+  await app.keyboard.press("ArrowRight");
   await clock.runFor(500);
   const moved=await sample();
   await clock.runFor(1000);
@@ -30,7 +32,10 @@ test("推理强度只在交互中绘帧，静止、退后台和关闭时停止",
   const end=await sample();
   expect(idle).toEqual(start);
   expect(moved.selected).toBe("high");
-  expect(moved.callbacks>idle.callbacks).toBe(true);
+  expect(moved.callbacks).toBe(idle.callbacks);
+  expect(moved.requests).toBe(idle.requests);
+  expect(hidden.selected).toBe("low");
+  expect(closed.selected).toBe("high");
   expect(settled).toEqual(moved);
   expect(background).toEqual(hidden);
   expect(end).toEqual(closed);

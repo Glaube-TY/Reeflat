@@ -5,10 +5,11 @@ import {translate,type MessageKey} from "../../i18n/messages.mts";
 import {assetRuntime} from "../../../../apps/ui/view-resources";
 import {appearanceTokens as theme} from "../../../../apps/ui/native-appearance";
 import {controlColors} from "../../../../apps/ui/control-colors";
-import {SidebarSeparator} from "../../../../apps/ui/SharedControls";
+import {ResizablePanelGroup,ResizablePanel} from "nsh/base";
+import {splitterClass,splitterStyle} from "../../../../apps/ui/SharedControls";
 import {StreamList,streamWindow,type WindowRequest} from "../../../../apps/ui/StreamList";
-import {Icon,contextMenu,ring,run,type Item} from "../../../../apps/ui/ShellControls";
-import {invoke,type Sidebar} from "../../../../apps/ui/workbench";
+import {Icon,Commands,CommandButton,ring,run,type Item} from "../../../../apps/ui/ShellControls";
+import {bindSidebar} from "../../../../apps/ui/workbench";
 import {editorProtection} from "../../../../apps/ui/view-host";
 import type {ViewProps} from "../../../../apps/ui/PluginView";
 import {createTasksClient,isTaskRow,type TaskWindow,type TaskBatchRow,type TaskRow,type TaskPreferences,type taskValues} from "../client";
@@ -33,7 +34,7 @@ export function needsTaskRefresh(rendered:number|undefined,version:number,failed
 export function TasksView(p:ViewProps){
  const api=createTasksClient(p.session.operation,assetRuntime);
  const zh=p.locale==="zh",t=labels(zh),touch=p.surface().mount!=="desktop",collection=signal<TaskCollection>("all"),navigation=signal(false),expanded=signal(false),scope=signal("");
- const sidebar=signal(244),width=signal(0),compact=()=>width()<=600,side=()=>compact()?width():Math.min(sidebar(),width()*.45),pane=()=>width()-(compact()?0:side());
+ const sidebar=signal(244),width=signal(0),compact=()=>width()<=600,pane=signal(0);
  const search=signal(""),query=signal(""),filters=signal<TaskFilters>({}),group=signal<TaskQuery["group"]>(undefined),clock=signal(new Date()),revision=signal(0);
  const window=streamWindow<TaskRow,TaskWindow>(row=>row.taskId),{page,rows,busy:reading}=window;
  const busy=signal(false),failed=()=>!!window.error(),problem=signal<unknown>(undefined);
@@ -44,7 +45,7 @@ export function TasksView(p:ViewProps){
  const ctx:TaskContext={api,t,touch,get compact(){return compact();},get locale(){return p.locale;},get version(){return p.contentRevision+revision();},get locked(){return p.readOnly||!p.available||busy();},run:execute,before:commit,inspect};
  const projects=organizations(ctx,"project"),tags=organizations(ctx,"tag"),views=organizations(ctx,"saved-view"),sections=organizations(ctx,"section");
  const key="tasks-sidebar",showQuick=()=>!["completed","trash"].includes(collection());
- let saved:Sidebar|undefined,preferences:TaskPreferences|undefined,preferencesFlight:Promise<void>|undefined,quick:ViewRef,live=true,composing=false,dirty=false;
+ let preferences:TaskPreferences|undefined,preferencesFlight:Promise<void>|undefined,quick:ViewRef,live=true,composing=false,dirty=false;
  let titleRange:TaskTitleRange|undefined;
  let flight:Promise<boolean>|undefined,flush=async()=>true,sequence=0,lastChanged="",prior="",searching=false,searchTimer:ReturnType<typeof setTimeout>|undefined;
  const origin=signal(false),started=signal(false);
@@ -99,12 +100,8 @@ export function TasksView(p:ViewProps){
   cleanup(()=>clearInterval(timer));
  });
  cleanup(()=>{live=false;sequence++;window.cancel();clearTimeout(searchTimer);protect(false);});
- void invoke<Sidebar>("platform.ui.sidebars.read").then(value=>{saved=value;sidebar.set(value.widths[key]??244);},()=>{});
- async function resize(next:number){
-  if(!saved)return;
-  try{saved=await invoke<Sidebar>("platform.ui.sidebars.write",{key,state:saved.state,width:Math.round(next)});}
-  catch{saved=await invoke<Sidebar>("platform.ui.sidebars.read");sidebar.set(saved.widths[key]??244);}
- }
+ const taskWidth=bindSidebar(key,244,sidebar.set);
+ void taskWidth.ready.catch(()=>{});
  const initial=api.preferences().then(value=>{if(live){preferences=value;if(value.value.collection&&taskCollections.includes(value.value.collection))collection.set(value.value.collection);}},problem.set);
  async function execute<T>(work:()=>Promise<T>):Promise<T>{
   if(ctx.locked)throw Error("conflict");
@@ -254,9 +251,6 @@ export function TasksView(p:ViewProps){
    {icon:"reeflat-delete",label:t("moveToTrash"),danger:true,disabled:ctx.locked||!!row.seriesId,press:()=>command("delete-task",id)}
   ];
  }
- async function menu(node:ViewRef,items:Item[],workspace?:Item[]){
-  const at=await node.measure();if(at)contextMenu(workspace?.length?"panel":"button",{x:at.pagePosition.x,y:at.pagePosition.y+at.bounds.size.height},items,workspace??[],p.locale,node);
- }
  const name=(value:TaskCollection)=>translate(p.locale,names[value]);
  const nav=(value:TaskCollection)=><Action ctx={ctx} icon={icons[value]} label={name(value)} active={!scope()&&collection()===value} press={()=>navigate(value)}/>;
  let searchRef:ViewRef;
@@ -267,7 +261,7 @@ export function TasksView(p:ViewProps){
  }
  const manager=(kind:"project"|"tag"|"section"|"saved-view",only=true,launcher?:ViewRef,close?:()=>Promise<boolean>)=><Action ctx={ctx} only={only} caption={t("organizationDetail."+kind)} label={t("manageOrganization."+kind)} icon={only?kind==="section"?"reeflat-add":"reeflat-settings":kind==="tag"?"reeflat-tag":kind==="saved-view"?"reeflat-settings":"reeflat-folder-open"} press={async node=>{if(!close||await close())await manage(ctx,launcher??node,kind);}}/>;
  function sidebarPanel(){
-  return <View style={{width:side(),padding:12,borderRightWidth:compact()?0:1,borderColor:theme()["border-soft"]}}>
+  return <View class="flex-1" style={{padding:12}}>
    <View class="flex-row items-center" style={{gap:4,marginBottom:8,minHeight:touch?48:36}}>
     {compact()&&<Action ctx={ctx} label={t("backToTasks")} only icon="reeflat-chevron-left" press={()=>navigation.set(false)}/>}
     <View style={{flex:1,borderRadius:6,backgroundColor:theme()["accent-soft"]}}><Action ctx={ctx} label={t("addTask")} icon="reeflat-add" accent grow disabled={ctx.locked} press={focusQuick}/></View>
@@ -278,7 +272,7 @@ export function TasksView(p:ViewProps){
      style={{flex:1,height:touch?44:34}}/>
     {!!search()&&<Action ctx={ctx} only icon="reeflat-close" label={zh?"清除搜索":"Clear search"} press={()=>{input("");searchRef.focus();}}/>}
    </View>
-   <Scroll style={{flex:1}}><View style={{gap:4}}>
+   <Scroll smoothWheel style={{flex:1}}><View style={{gap:4}}>
     {(["inbox","plan","today","upcoming","all"] as const).map(nav)}
     <Action ctx={ctx} label={t("otherCollections")} icon={expanded()?"reeflat-chevron-down":"reeflat-chevron-right"} press={()=>expanded.set(!expanded())}/>
     {(expanded()||["someday","deferred"].includes(collection()))&&<>{nav("someday")}{nav("deferred")}</>}
@@ -300,7 +294,7 @@ export function TasksView(p:ViewProps){
     {nav("completed")}{nav("trash")}
     <Action ctx={ctx} label={t("manage")} icon="reeflat-settings" press={node=>popup(ctx,node,t("manageListsAndTags"),close=><>{manager("project",false,node,close)}{manager("section",false,node,close)}{manager("tag",false,node,close)}{manager("saved-view",false,node,close)}</>,480,undefined,"center")}/>
    </View>
-   {!compact()&&<View class="absolute" style={{right:-4,top:0,bottom:0}}><SidebarSeparator name={t("resizeTaskSidebar")} width={sidebar()} container={width()} min={160} max={640} onResize={sidebar.set} onCommit={resize}/></View>}
+
   </View>;
  }
  function groupKey(row:TaskRow){
@@ -334,7 +328,8 @@ export function TasksView(p:ViewProps){
    press={shift=>select?choose(row,shift):complete(row)}/>;
   return <View>
    {!!label&&(!index||!rows()[index-1]||groupKey(rows()[index-1])!==groupKey(row))&&<Text style={{padding:8,fontSize:13,fontWeight:600,color:muted()}}>{label}</Text>}
-   <View class="flex-row items-center" onMouseEnter={()=>hover.set(true)} onMouseLeave={()=>hover.set(false)} onContextMenu={event=>contextMenu("panel",event.pagePosition,actions(row),p.workspaceMenu?.()??[],p.locale,origin)}
+   <Commands source="panel" items={()=>actions(row)} workspace={p.workspaceMenu} locale={p.locale} disabled={!p.available}>
+   <View class="flex-row items-center" onMouseEnter={()=>hover.set(true)} onMouseLeave={()=>hover.set(false)}
     style={{paddingHorizontal:8,minHeight:touch?48:36,gap:touch?4:8,borderRadius:6,backgroundColor:(selecting()?selection().checked.has(id):detail()===id)?theme()["row-selected-bg"]:hover()?theme()["row-hover-bg"]:"transparent"}}>
     {selecting()&&check(true,selection().checked.has(id))}{check(false,done)}
     <View role="button" ref={node=>origin=node} focusable focusVisibleStyle={ring()} accessibilityLabel={row.title} class="flex-row items-center" style={{flex:1,minHeight:touch?44:32,gap:8}}
@@ -344,8 +339,8 @@ export function TasksView(p:ViewProps){
      {!compact()&&taskTags(row.tagIds).filter(id=>id!==filters().tagId).slice(0,1).map(id=><Text style={{...line(),maxWidth:80,fontSize:12,color:muted()}}>{tags.rows().find(tag=>tag.tagId===id)?.name??""}</Text>)}
      {date(row)}
     </View>
-    <View style={{position:touch||hover()?undefined:"absolute",right:touch||hover()?undefined:4,opacity:touch||hover()?1:0}}><Action ctx={ctx} label={t("actions")+row.title} icon="reeflat-more" only press={node=>menu(node,actions(row))}/></View>
-   </View>
+    <View style={{position:touch||hover()?undefined:"absolute",right:touch||hover()?undefined:4,opacity:touch||hover()?1:0}}><CommandButton items={()=>actions(row)} locale={p.locale} label={t("actions")+row.title} disabled={!p.available}/></View>
+   </View></Commands>
   </View>;
  }
  const chips=()=>Object.entries(filters()).filter(([key])=>!["sort","descending"].includes(key)).map(([key,value])=>{
@@ -359,7 +354,7 @@ export function TasksView(p:ViewProps){
     {compact()&&<Action ctx={ctx} label={t("taskNavigation")} icon="reeflat-chevron-left" only press={async()=>{if(await commit())navigation.set(true);}}/>}
     <Text style={{...line(),flex:1,fontSize:20,fontWeight:600}}>{scope()||name(collection())}</Text>
     <Action ctx={ctx} only icon="reeflat-settings" label={t(compact()?"listSettings":"filterAndSort")} press={node=>popup(ctx,node,t("filterAndSort"),close=><Filters ctx={ctx} current={filters()} query={request()} actions={common().filter((_,i)=>i!==0&&(i!==4||!showQuick()))} apply={apply} close={close}/>,480,undefined,"filter")}/>
-    {!compact()&&<Action ctx={ctx} only label={t("taskOptions")} icon="reeflat-more" press={node=>menu(node,common(),p.workspaceMenu?.())}/>}
+    {!compact()&&<CommandButton label={t("taskOptions")} items={common} locale={p.locale} disabled={!p.available}/>}
    </View>
    {!!chips()&&<View class="flex-row items-center" style={{paddingHorizontal:16}}><Text style={{...line(),flex:1,color:muted()}}>{chips()}</Text><Action ctx={ctx} label={t("clearFilters")} press={()=>apply({})}/></View>}
    {selecting()&&!progress()&&<BatchTools ctx={ctx} rows={selectedRows()} trash={collection()==="trash"} apply={batch} exit={()=>clear()}/>}
@@ -407,13 +402,19 @@ export function TasksView(p:ViewProps){
   </View>;
  }
  const showMain=computed(()=>!compact()||!navigation());
- return <View class="flex-1 flex-row" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>{const measured=event.bounds.size.width;if(measured>0)width.set(measured);}}>
-  {(!compact()||navigation())&&sidebarPanel()}
+ return <ResizablePanelGroup class="flex-1" style={{overflow:"hidden",backgroundColor:theme().surface}} onLayout={event=>{const measured=event.bounds.size.width;if(measured>0)width.set(measured);}}
+  handleAccessibilityLabel={t("resizeTaskSidebar")} handleClass={splitterClass} handleStyle={splitterStyle()}>
+  <ResizablePanel visible={!compact()||navigation()} fixed={!compact()} size={compact()?null:sidebar()} minSize={160} maxSize={compact()?null:Math.min(640,width()*.45)}
+   onResize={({size})=>run(taskWidth.commit(size))}>
+   {(!compact()||navigation())&&sidebarPanel()}
+  </ResizablePanel>
+  <ResizablePanel minSize={0} visible={showMain()} onLayout={event=>pane.set(event.bounds.size.width)}>
   {showMain()&&<View class="flex-1">
    {!!problem()&&<View class="flex-row items-center" style={{paddingHorizontal:16,paddingVertical:8}}><Text role="alert" style={{flex:1,color:theme().danger}}>{taskError(problem(),zh)}</Text>
     {api.uncertain&&<Action ctx={ctx} label={t("checkSave")} press={async()=>{const saved=await api.reconcile();if(isTaskRow(saved)&&saved.title===title())quickTitle("");problem.set(undefined);revision.set(revision()+1);}}/>}
    </View>}
    <View class="flex-1 flex-row">{(!detail()||pane()>719)&&list()}{!!detail()&&details()}</View>
   </View>}
- </View>;
+  </ResizablePanel>
+ </ResizablePanelGroup>;
 }

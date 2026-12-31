@@ -1,3 +1,4 @@
+import {showForm,closeForm,activeRequest} from "../../../apps/ui/FormRequests";
 import {View,Text,Scroll,signal,windowSize,safeAreaInsets,keyboardFrame,type ViewRef} from "nsh";
 import {controlColors} from "../../../apps/ui/control-colors";
 import {Input,Select} from "../../../apps/ui/FormControls";
@@ -5,7 +6,6 @@ import type {JSX} from "nsh/jsx-runtime";
 import {translate,type MessageKey} from "../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {shellTitlebar,Icon,ring,run} from "../../../apps/ui/ShellControls";
-import {layers,presentLayer} from "../../../apps/ui/LayerHost";
 import type {TasksClient,TaskRow} from "./client";
 
 export type TaskContext={api:TasksClient;touch:boolean;compact:boolean;locale:"zh"|"en";version:number;locked:boolean;
@@ -43,12 +43,11 @@ export function Action(p:Press){
 }
 export async function popup(ctx:TaskContext,origin:ViewRef,label:string,content:(close:()=>Promise<boolean>)=>JSX.Element,width=360,beforeClose?:()=>boolean|Promise<boolean>,position:"anchor"|"center"|"filter"="anchor"){
  const measured=await origin.measure();if(!measured)return;
- const key="tasks-"+label,close=async()=>layers.top()?.key===key&&await layers.dismiss("programmatic");
+ const key="tasks-"+label,close=async()=>activeRequest()?.key===key&&await closeForm();
  const safe=safeAreaInsets(),bottom=ctx.compact&&position!=="center";
- presentLayer({key,kind:bottom||position!=="anchor"?"modal":"popover",titlebar:shellTitlebar(),keyboard:true,placement:bottom?"bottom":position==="anchor"?"anchor":"center",anchor:{...measured.pagePosition,...measured.bounds.size},returnFocus:()=>origin.focus(),beforeClose,
+ showForm({key,sheet:bottom?"bottom":undefined,anchor:!bottom&&position==="anchor"?origin:undefined,titlebar:shellTitlebar(),returnFocus:()=>origin.focus(),beforeClose,
  content:()=><View role="dialog" accessibilityLabel={label} style={{width:bottom?windowSize().width:Math.min(width,windowSize().width-32),maxHeight:Math.max(80,windowSize().height-Math.max(safe().top,shellTitlebar())-Math.max(keyboardFrame().height,safe().bottom)-36),borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"],borderCurve:"continuous",borderTopLeftRadius:bottom?20:10,borderTopRightRadius:bottom?20:10,borderBottomLeftRadius:bottom?0:10,borderBottomRightRadius:bottom?0:10}}>
-  {bottom&&<View style={{alignSelf:"center",width:36,height:4,marginTop:8,borderRadius:2,backgroundColor:theme().border}}/>}
-  <Scroll style={{flexShrink:1}}><View style={{gap:8,padding:position==="center"?20:12}}>{content(close)}</View></Scroll>
+    <Scroll smoothWheel style={{flexShrink:1}}><View style={{gap:8,padding:position==="center"?20:12}}>{content(close)}</View></Scroll>
  </View>});
 }
 export function Field(p:{ctx:TaskContext;label:string;value:string;disabled?:boolean;change:(value:string)=>void;submit?:()=>unknown;blur?:()=>unknown;placeholder?:string;bind?:(node:ViewRef)=>void}){
@@ -58,14 +57,11 @@ export function Field(p:{ctx:TaskContext;label:string;value:string;disabled?:boo
   style={{height:size(p.ctx)}}/>;
 }
 export function Choice(p:{ctx:TaskContext;label:string;value:string;disabled?:boolean;items:[string,string][];change:(value:string)=>unknown;initial?:boolean}){
- const open=signal(false),focused=signal(false);
- function toggle(value:boolean){open.set(value);layers.childPopup(value);}
- return <View onKeyDown={event=>{if(!p.disabled&&!open()&&!event.repeat&&!event.isComposing&&["Enter"," ","ArrowDown"].includes(event.key))toggle(true);}}>
-  <Select open={open()} onFocusIn={()=>focused.set(true)} onFocusOut={()=>focused.set(false)} onOpenChange={event=>toggle(event.open)} ref={node=>{if(p.initial&&node)requestAnimationFrame(()=>node.focus());}} accessibilityLabel={p.label} disabled={p.disabled} items={p.items.map(([value,title])=>({value,title}))} value={p.value} onChange={event=>{if(event.value!==null)run(()=>p.change(event.value!));}}
-  trigger={<View class="flex-row items-center" style={{height:p.ctx.touch?44:size(p.ctx)-2,paddingHorizontal:10}}><Text style={{...line(),flex:1,color:p.disabled?muted():theme().text}}>{p.items.find(([key])=>key===p.value)?.[1]??p.label}</Text><Icon name="reeflat-chevron-down" size={14}/></View>}
+ const focused=signal(false);
+ return <Select onFocusIn={()=>focused.set(true)} onFocusOut={()=>focused.set(false)} ref={node=>{if(p.initial&&node)requestAnimationFrame(()=>node.focus());}} accessibilityLabel={p.label} disabled={p.disabled} items={p.items.map(([value,title])=>({value,title}))} value={p.value} onChange={event=>{if(event.value!==null)run(()=>p.change(event.value!));}}
+  trigger={<View class="flex-row items-center" style={{minHeight:size(p.ctx),paddingHorizontal:10}}><Text style={{...line(),flex:1,color:p.disabled?muted():theme().text}}>{p.items.find(([key])=>key===p.value)?.[1]??p.label}</Text><Icon name="reeflat-chevron-down" size={14}/></View>}
   style={{height:p.ctx.touch?48:size(p.ctx),borderColor:focused()&&p.initial?colors().focus:theme()["input-border"]}}
-  itemStyle={{minHeight:size(p.ctx)}}/>
- </View>;
+  itemStyle={{minHeight:size(p.ctx)}}/>;
 }
 export function Caption(p:{label:string;icon?:string}){
  return <View class="flex-row items-center" style={{gap:6}}>{p.icon&&<Icon name={p.icon} size={14} color={muted()}/>}<Text style={{fontSize:13,fontWeight:600,color:muted()}}>{p.label}</Text></View>;

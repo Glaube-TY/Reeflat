@@ -85,8 +85,10 @@ test("桌面铃铛侧浮层和移动底部面板的通知操作可达，失败�
    const bell=app.layout("label:通知中心")!;
    await app.press("label:通知中心");
    await app.waitFor("label:标为已读");
-   const surface=app.layout("id:notification-center")!;
-   expect(mobile?surface.y+surface.height===760:surface.x>=bell.x+bell.width).toBe(true);
+   await app.waitUntil(()=>{
+    const surface=app.layout("id:notification-surface");
+    return !!surface&&(mobile?Math.abs(surface.y+surface.height-760)<1:surface.x>=bell.x+bell.width);
+   });
    const check=(selector:string)=>{
     const box=app.layout(selector)!,minimum=mobile?48:44;
     expect(box.width>=minimum&&box.height>=minimum&&!box.clipped&&!box.hidden).toBe(true);
@@ -112,7 +114,7 @@ test("桌面铃铛侧浮层和移动底部面板的通知操作可达，失败�
    expect(app.shows("text:历史提醒")).toBe(true);
    expect(app.count("text:2020年12月28日")).toBe(1);
    await app.press("id:notification-close");
-   await app.waitUntil(()=>!app.shows("id:notification-center"));
+   await app.waitUntil(()=>!app.shows("id:notification-surface"));
   }finally{app.dispose();}
  }
 });
@@ -125,7 +127,7 @@ test("通知流随来源停用和恢复就地更新",async()=>{
   await app.waitFor("text:待处理提醒");
   enable(false);
   await app.waitUntil(()=>!app.shows("text:待处理提醒"));
-  expect(app.shows("id:notification-center")).toBe(true);
+  expect(app.shows("id:notification-surface")).toBe(true);
   enable(true);
   await app.waitFor("text:待处理提醒");
  }finally{app.dispose();}
@@ -154,7 +156,7 @@ test("通知激活按投递号去重，过期或缺少目标拒绝，按 around 
   await send("5",{center:true});
   await app.waitUntil(()=>receipts.length===5);
   expect(receipts[4]).toBe("5-opened");
-  expect(app.shows("id:notification-center")).toBe(true);
+  expect(app.shows("id:notification-surface")).toBe(true);
  }finally{app.dispose();}
 });
 

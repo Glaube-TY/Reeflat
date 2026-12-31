@@ -1,6 +1,6 @@
+import {showForm,closeForm} from "./FormRequests";
 import {Scroll,Text,View,windowSize,signal} from "nsh";
 import {appearanceTokens as theme} from "./native-appearance";
-import {layers,presentLayer} from "./LayerHost";
 import {Button,confirmAction} from "./ShellControls";
 import type {Geometry} from "./layout";
 import {readWorkbench,type Locale,type Workbench} from "./workbench";
@@ -9,18 +9,18 @@ type Entry={panelId:string;name:string};
 type Options={locale:Locale;top:number};
 
 function dialog(props:Options,title:string,body:()=>import("nsh/jsx-runtime").JSX.Element){
- const close=()=>layers.dismiss("programmatic");
- presentLayer({key:"canvas-management",kind:"modal",placement:"center",titlebar:props.top,content:()=>
+ const close=()=>closeForm();
+ showForm({key:"canvas-management",titlebar:props.top,content:()=>
   <View testID="canvas-management" style={{width:Math.min(440,windowSize().width-24),padding:16,gap:12,borderRadius:parseFloat(theme()["dialog-radius"]),borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"]}}>
    <View class="flex-row items-center" style={{gap:8}}>
     <Text style={{flex:1,color:theme().text,fontSize:16,fontWeight:600}}>{title}</Text>
     <Button variant="icon" icon="reeflat-close" label={props.locale==="zh"?"关闭":"Close"} press={close}/>
    </View>
-   <Scroll style={{maxHeight:Math.max(48,windowSize().height-props.top-128)}}>{body()}</Scroll>
+   <Scroll smoothWheel style={{maxHeight:Math.max(48,windowSize().height-props.top-128)}}>{body()}</Scroll>
   </View>});
 }
 async function accept(action:()=>unknown){
- if(await layers.dismiss("programmatic"))await action();
+ if(await closeForm())await action();
 }
 export function noSpace(props:Options,edit:()=>void,create?:()=>void){
  const zh=props.locale==="zh";

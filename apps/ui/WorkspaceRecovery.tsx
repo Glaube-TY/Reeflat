@@ -1,7 +1,7 @@
+import {showForm,closeForm,requestOpen} from "./FormRequests";
 import {Input} from "./FormControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {feedback} from "./Notifications";
-import {layers,presentLayer,focusRing,layerOpen} from "./LayerHost";
 import {Scroll,View,Text,signal,windowSize,effect,cleanup,untracked,type ViewRef} from "nsh";
 import {Button,confirmAction,shellTitlebar} from "./ShellControls";
 import {Label,type SettingsScope} from "./SettingsControls";
@@ -134,12 +134,12 @@ export function RecoveryEntry(props:{scope:SettingsScope}){
 }
 function reviewChanges(p:ReviewOptions,origin?:ViewRef){
  const key="workspace-review";
- if(layerOpen(key))return;
+ if(requestOpen(key))return;
  const reminder=feedback.visible().find(item=>item.key===key);
  if(reminder)feedback.close(reminder.id);
- const focus=focusRing(),sheet=()=>p.mobile||windowSize().width<=600;
+ const sheet=()=>p.mobile||windowSize().width<=600;
  let close:ViewRef;
- presentLayer({key,kind:"modal",placement:sheet()?"bottom":"center",keyboard:true,titlebar:shellTitlebar(),initialFocus:()=>close?.focus(),returnFocus:()=>origin?.focus(),focusables:focus.items,focusedIndex:focus.index,
+ showForm({key,sheet:sheet()?"bottom":undefined,titlebar:shellTitlebar(),initialFocus:()=>close?.focus(),returnFocus:()=>origin?.focus(),
  content:()=>{
   const zh=p.locale()==="zh",recovery=p.recovery;
   const rows=()=>recovery.entries(p.current()),failed=()=>recovery.failed(p.current());
@@ -179,7 +179,7 @@ function reviewChanges(p:ReviewOptions,origin?:ViewRef){
      await p.reload();
     }catch{problem.set(true);await recovery.refresh(p.current());}
    }
-   const action=(id:string,label:string,press:()=>unknown,danger=false)=><Button bind={node=>focus.register(row.requestId+id,node)} focus={()=>focus.focus(row.requestId+id)} label={label} height={44} disabled={recovery.checking()||!saved()||failed()||problem()} variant="text" color={danger?theme().danger:undefined} press={press}/>;
+   const action=(id:string,label:string,press:()=>unknown,danger=false)=><Button label={label} height={44} disabled={recovery.checking()||!saved()||failed()||problem()} variant="text" color={danger?theme().danger:undefined} press={press}/>;
    const adopt=zh?"采用已保存状态":"Use saved state",discard=zh?"放弃输入":"Discard input";
    return <View style={{paddingVertical:10,gap:6,borderTopWidth:1,borderColor:theme()["border-soft"]}}>
     <Label bold text={name}/><Label text={status}/>
@@ -206,30 +206,30 @@ function reviewChanges(p:ReviewOptions,origin?:ViewRef){
      await recovery.adopt(current,row);
      recovery.resolved?.(row.requestId);
      await transact(current,"change",fields,requestId,recovery);
-     await layers.dismiss("programmatic");
+     await closeForm();
      await p.reload();
     }catch{error.set(true);await recovery.refresh(p.current());}
     finally{working.set(false);}
    };
-   presentLayer({key:"workspace-name",kind:"modal",placement:sheet()?"bottom":"center",keyboard:true,titlebar:shellTitlebar(),beforeClose:reason=>!composing&&(!working()||reason==="programmatic"),initialFocus:()=>field?.focus(),
+   showForm({key:"workspace-name",sheet:sheet()?"bottom":undefined,titlebar:shellTitlebar(),beforeClose:reason=>!composing&&(!working()||reason==="programmatic"),initialFocus:()=>field?.focus(),
     content:()=> <View style={{width:Math.min(420,windowSize().width-32),backgroundColor:theme()["dialog-bg"],borderRadius:12,padding:16,gap:12}}>
      <Label bold text={zh?"编辑工作区名称":"Edit workspace name"}/>
-     <Input ref={node=>field=node} value={value()} accessibilityLabel={zh?"工作区名称":"Workspace name"} maxLength={1024} onChange={event=>value.set(event.value)} onCompositionChange={event=>{composing=event.composing;layers.composition(composing);}} style={{height:44}}/>
+     <Input ref={node=>field=node} value={value()} accessibilityLabel={zh?"工作区名称":"Workspace name"} maxLength={1024} onChange={event=>value.set(event.value)} onCompositionChange={event=>{composing=event.composing;}} style={{height:44}}/>
      <Label small text={zh?"提交会清除原拒绝记录，并作为新更改发送。":"Submitting clears the rejected request and sends a new change."}/>
      {error()&&<Label danger text={zh?"请核对保存状态。":"Check the save status."}/>}
      <Button height={44} variant="primary" label={zh?"提交新更改":"Submit new change"} disabled={working()||error()} press={submit}/>
-     <Button height={44} label={zh?"返回":"Back"} disabled={working()} press={()=>layers.dismiss("programmatic")}/>
+     <Button height={44} label={zh?"返回":"Back"} disabled={working()} press={()=>closeForm()}/>
     </View>});
   }
   return <View role="dialog" testID="workspace-review" style={{width:Math.min(560,windowSize().width-32),height:Math.min(440,windowSize().height-shellTitlebar()-64),borderRadius:12,padding:16,gap:8,backgroundColor:theme()["dialog-bg"]}}>
    <View class="flex-row items-center justify-between"><Label bold text={zh?"核对工作区更改":"Review workspace changes"}/>
-    <Button height={44} width={44} variant="icon" icon="reeflat-close" label={zh?"关闭":"Close"} bind={node=>{close=node;focus.register("close",node);}} focus={()=>focus.focus("close")} press={()=>layers.dismiss("programmatic")}/></View>
-   <Scroll class="flex-1">
+    <Button height={44} width={44} variant="icon" icon="reeflat-close" label={zh?"关闭":"Close"} bind={node=>close=node} press={()=>closeForm()}/></View>
+   <Scroll smoothWheel class="flex-1">
     {(failed()||problem())&&<Label danger text={translate(p.locale(),"workbench.cannotConfirmRetainedChangesCheckState")}/>}
     {!rows().length&&!failed()&&!problem()&&!recovery.checking()&&<Label text={zh?"没有待核对的更改":"No changes to review"}/>}
     {rows().map(entry)}
    </Scroll>
-   <Button height={44} bind={node=>focus.register("check",node)} focus={()=>focus.focus("check")} label={translate(p.locale(),"workbench.checkState2")} disabled={recovery.checking()} press={check}/>
+   <Button height={44} label={translate(p.locale(),"workbench.checkState2")} disabled={recovery.checking()} press={check}/>
   </View>;
  }});
 }

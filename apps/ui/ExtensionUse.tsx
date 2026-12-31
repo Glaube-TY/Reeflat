@@ -201,7 +201,7 @@ export async function openCollections(scope:SettingsScope,title:string,target:Ta
      <View class="flex-1"><Label text={summary(row)}/></View>
      {!deleted()&&has("update")&&<Button variant="text" disabled={blocked()} label={text("编辑","Edit")} press={()=>run(()=>edit(row))}/>}
      {has(deleted()?"restore":"delete")&&<Button variant="text" disabled={blocked()} label={deleted()?text("恢复","Restore"):text("删除","Delete")} press={()=>remove(row)}/>}
-    </View>}/>:<Scroll style={{flex:1}}>{editor()}</Scroll>}</>;
+    </View>}/>:<Scroll smoothWheel style={{flex:1}}>{editor()}</Scroll>}</>;
  }
  dialog(scope,"extension-use",title,680,()=> <>
   <Body/>

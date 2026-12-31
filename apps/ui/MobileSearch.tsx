@@ -76,7 +76,7 @@ export function MobileSearch(p:{locale:Language;records:Plugin[];favorites:strin
  <Input variant="joined" ref={node=>field=node} accessibilityLabel={t("workbench.mobileSearch")} placeholder={t("workbench.mobileSearch")} value={input()} disabled={busy()} onFocus={()=>focused.set(true)} onBlur={()=>focused.set(false)} onChange={event=>input.set(event.value)} onCompositionChange={event=>composing.set(event.composing)} onSubmit={()=>{if(!composing())batch?.start();}} style={{flex:1,height:48,paddingHorizontal:8,fontSize:16,color:theme().text,backgroundColor:"transparent",borderWidth:0}}/>
  {!!input()&&<Tool icon="reeflat-close" label={t("search.clear")} press={()=>{input.set("");field.focus();}}/>}
  </View></View>
- <Scroll class="flex-1" ref={node=>scroll=node}><View style={{width:windowSize().width,paddingHorizontal:inset(),paddingBottom:16}}>
+ <Scroll smoothWheel class="flex-1" ref={node=>scroll=node}><View style={{width:windowSize().width,paddingHorizontal:inset(),paddingBottom:16}}>
  {failed()&&<Heading text={t("search.unavailable")}/>}
  {matches().length>0&&<View><Heading text={t(term()?"search.entries":"search.common")}/>
  <View style={tile()}>{matches().slice(0,expanded()?undefined:5).map((entry,i)=>

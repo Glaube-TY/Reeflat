@@ -1,20 +1,18 @@
-import {Image,View,Text,Scroll,windowSize,signal,type ViewRef} from "nsh";
-import {Select} from "./FormControls";
+import {Image,View,Text,windowSize,signal,computed} from "nsh";
+import {Button as NativeButton,Popover} from "nsh/base";
+import {Select,Combobox,controlPopup} from "./FormControls";
 import {documentImage} from "./document-images";
 import {appearanceTokens as theme,semanticIcons} from "./native-appearance";
 import {translate,type Language} from "./language";
-import {layers,presentLayer} from "./LayerHost";
-import {Button,ring,shellTitlebar} from "./ShellControls";
-import {Field} from "./SettingsControls";
+import {Button,Icon,ring} from "./ShellControls";
 import catalog from "./generated-emoji/emoji-catalog.json";
 import symbols from "./icons/catalog.json";
 
 const groups=["all","smileys","people","components","animals","food","travel","activities","objects","symbols","flags"];
 const semantic=symbols.icons.map(item=>({value:item.name,name:item.label.en,zh:item.label.zh,keywords:item.name,group:-1}));
-export function iconOptions(emoji:boolean,group:string,search:string){
- const query=search.trim().toLowerCase();
- return (emoji?catalog:semantic).filter(item=>(!emoji||!group||item.group===Number(group))&&
-  (!query||[item.name,item.zh,item.keywords,item.value].join(" ").toLowerCase().includes(query)));
+export function iconOptions(emoji:boolean,group:string,locale:Language){
+ return (emoji?catalog:semantic).filter(item=>!emoji||group===""||item.group===Number(group))
+  .map(item=>({value:item.value,title:locale==="zh"?item.zh:item.name,keywords:[item.name,item.zh,item.value,item.keywords]}));
 }
 export function DocumentIcon(p:{value:string|null;size?:number}){
  function source(){
@@ -27,50 +25,41 @@ export function DocumentIcon(p:{value:string|null;size?:number}){
  }
  return <Image src={source().src} style={{width:p.size??16,height:p.size??16,tintColor:source().tint}}/>;
 }
-let sequence=0;
 export function DocumentIconPicker(p:{label:string;locale:Language;value:string|null;disabled:boolean;touch:boolean;onSelect:(value:string|null)=>Promise<boolean>}){
- const key="document-icon-"+ ++sequence,t=(name:string)=>translate(p.locale,"sdk."+name);
- let trigger:ViewRef;
- async function open(){
-  if(p.disabled||layers.snapshot().some(row=>row.key===key))return;
-  const bounds=await trigger.measure();
-  if(!bounds)return;
-  const emoji=signal(true),group=signal(""),query=signal(""),limit=signal(96),busy=signal(false),error=signal(false);
-  const options=()=>iconOptions(emoji(),group(),query());
-  const width=()=>p.touch?Math.min(384,windowSize().width-24):Math.min(360,windowSize().width-64);
-  const cell=()=>p.touch?44:36;
-  const columns=()=>Math.max(1,Math.floor((width()-20)/(cell()+4)));
-  let search:ViewRef;
-  async function choose(value:string|null){
-   if(busy()||p.disabled)return;
-   busy.set(true);error.set(false);
-   try{
-    if(!await p.onSelect(value))throw Error("unconfirmed");
-    busy.set(false);
-    if(layers.top()?.key===key)await layers.dismiss("programmatic");
-   }catch{error.set(true);}finally{busy.set(false);}
-  }
-  presentLayer({key,kind:"popover",placement:"anchor",titlebar:shellTitlebar(),anchor:{...bounds.pagePosition,...bounds.bounds.size,x:p.touch?(windowSize().width-width())/2:bounds.pagePosition.x},
-   initialFocus:()=>search?.focus(),returnFocus:()=>trigger.focus(),beforeClose:()=>!busy(),content:()=>(
-   <View style={{width:width(),padding:12,gap:8,backgroundColor:theme().surface,borderRadius:10}}>
-    <View class="flex-row" style={{gap:12}}>{[true,false].map(mode=><Button label={t(mode?"emoji":"icons")} variant="ghost" height={p.touch?44:36} disabled={busy()} medium={emoji()===mode} color={emoji()===mode?theme().accent:theme()["text-muted"]} press={()=>{emoji.set(mode);limit.set(96);}}/>)}</View>
-    <Field bind={node=>search=node} label={t("searchEmojiOrIcons")} value={query()} disabled={busy()} set={value=>{query.set(value);limit.set(96);}}/>
-    {emoji()&&<Select trigger={<View class="flex-row items-center" style={{height:34,paddingHorizontal:10}}><Text style={{flex:1,color:theme().text}}>{t("emojiCategory."+groups[group()===""?0:Number(group())+1])}</Text><Image src={semanticIcons()["reeflat-chevron-down"]} style={{width:14,height:14,tintColor:theme().text}}/></View>} itemStyle={{padding:6}} style={{width:width()-24}} accessibilityLabel={t("emojiCategory")} items={groups.map((name,index)=>({title:t("emojiCategory."+name),value:index?String(index-1):""}))} value={group()} disabled={busy()} onChange={event=>{group.set(event.value??"");limit.set(96);}}/>}
-    <Scroll style={{height:Math.min(288,Math.max(72,windowSize().height-shellTitlebar()-250))}}>
-     <View class="flex-row flex-wrap" style={{gap:4}}>
-      {options().slice(0,limit()).map(item=><View role="button" focusable disabled={busy()} accessibilityLabel={p.locale==="zh"?item.zh:item.name} focusVisibleStyle={ring()} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} class="items-center justify-center" onPress={()=>void choose(item.value)}
-       style={{height:cell(),width:Math.floor((width()-20)/columns())-4,borderRadius:6,backgroundColor:item.value===p.value?theme()["accent-soft"]:"transparent"}}>
-       <DocumentIcon value={item.value} size={28}/>
-      </View>)}
-      {!options().length&&<Text style={{color:theme()["text-secondary"]}}>{t("noMatchingIcons")}</Text>}
-     </View>
-    </Scroll>
-    <View class="flex-row" style={{gap:12,justifyContent:"space-between"}}>
-     {options().length>limit()&&<Button label={t("loadMore")} color={theme()["text-muted"]} disabled={busy()} height={p.touch?44:36} variant="text" press={()=>limit.set(limit()+96)}/>}
-     <Button label={t("useDefault")} color={theme()["text-muted"]} disabled={busy()} height={p.touch?44:36} variant="text" press={()=>choose(null)}/>
-    </View>
-    {error()&&<Text role="alert" style={{color:theme().danger}}>{t("changeUnconfirmedCheckTheSaveStatus")}</Text>}
-   </View>)});
+ const t=(name:string)=>translate(p.locale,"sdk."+name);
+ const open=signal(false),emoji=signal(true),group=signal(""),busy=signal(false),error=signal(false);
+ const options=computed(()=>open()?iconOptions(emoji(),group(),p.locale):[]);
+ const size=()=>p.touch?48:36;
+ const disabled=()=>busy()||p.disabled;
+ async function choose(value:string|null){
+  if(disabled()||!open())return;
+  busy.set(true);error.set(false);
+  try{
+   if(await p.onSelect(value))open.set(false);else error.set(true);
+  }catch{error.set(true);}finally{busy.set(false);}
  }
- return <View role="button" focusable accessibilityLabel={p.label} ref={node=>trigger=node} disabled={p.disabled} onPress={()=>void open()} class="items-center justify-center" focusVisibleStyle={ring()} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} style={{width:p.touch?44:33,height:p.touch?44:33,borderRadius:6}}><DocumentIcon value={p.value} size={26}/></View>;
+ return <Popover open={open()} align="start" offset={4} margin={8} closeOnEscape={!busy()} closeOnPressOutside={!busy()}
+  onOpenChange={event=>{if(!busy()&&(!event.open||!p.disabled)){error.set(false);open.set(event.open);}}}
+  popupStyle={{...controlPopup(),width:Math.min(360,Math.max(1,windowSize().width-16)),padding:12,gap:8}}
+  trigger={<NativeButton accessibilityLabel={p.label} disabled={disabled()} class="items-center justify-center" focusVisibleStyle={ring()} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} style={{width:size(),minHeight:size(),borderRadius:6}}>
+   <DocumentIcon value={p.value} size={26}/>
+  </NativeButton>}>
+  <View class="flex-row items-center" style={{gap:8}}>
+   {[true,false].map(mode=><Button label={t(mode?"emoji":"icons")} variant="ghost" height={size()} disabled={disabled()} selected={emoji()===mode} press={()=>emoji.set(mode)}/>)}
+  </View>
+  {emoji()&&<Select accessibilityLabel={t("emojiCategory")} items={groups.map((name,index)=>({title:t("emojiCategory."+name),value:index?String(index-1):""}))}
+   value={group()} disabled={disabled()} onChange={event=>group.set(event.value??"")} trigger={<View class="flex-row items-center" style={{minHeight:size(),paddingHorizontal:10}}>
+    <Text style={{flex:1,color:theme().text}}>{t("emojiCategory."+groups[group()===""?0:Number(group())+1])}</Text>
+    <Icon name="reeflat-chevron-down" size={14}/>
+   </View>}/>}
+  <Combobox accessibilityLabel={t("searchEmojiOrIcons")} placeholder={t("searchEmojiOrIcons")} disabled={disabled()}
+   items={options()} value={[]} autoFocus={!p.touch} onChange={({value})=>{if(value.length)void choose(value[0]);}}
+   triggerButton={<View class="items-center justify-center" style={{width:size(),minHeight:size()}}><Icon name="reeflat-chevron-down" size={14}/></View>}
+   empty={<Text style={{color:theme()["text-secondary"]}}>{t("noMatchingIcons")}</Text>}
+   renderItem={item=><View class="flex-row items-center" style={{gap:10,minWidth:0}}>
+    <DocumentIcon value={item.value} size={24}/><Text style={{flex:1,color:theme().text,numberOfLines:1,textOverflow:"ellipsis"}}>{item.title}</Text>
+   </View>}/>
+  <Button label={t("useDefault")} disabled={disabled()} height={size()} variant="text" press={()=>choose(null)}/>
+  {error()&&<Text role="alert" style={{color:theme().danger}}>{t("changeUnconfirmedCheckTheSaveStatus")}</Text>}
+ </Popover>;
 }

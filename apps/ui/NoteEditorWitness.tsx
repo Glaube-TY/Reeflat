@@ -1,3 +1,4 @@
+import {FormOutlet} from "./FormRequests";
 import {cleanup,host,mount,signal,Text,View} from "nsh";
 import {OperationError} from "../../packages/contracts/src/index";
 import {createNotesClient} from "../../plugins/notes/src/client";
@@ -5,7 +6,6 @@ import {noteDraft} from "../../plugins/notes/src/draft";
 import {createNote} from "../../plugins/notes/src/markdown";
 import {Editor,type MarkdownHandle} from "./markdown/Editor";
 import {noteResources} from "../../plugins/notes/src/Resources";
-import {LayerHost} from "./LayerHost";
 
 function Witness(){
  const fileId="01000000-0000-7000-8000-000000000001",stamp="2026-01-01T00:00:00.000Z";
@@ -62,7 +62,7 @@ function Witness(){
  const draft=noteDraft(client,()=>true,key=>key,true,()=>{}),stage=signal(""),ready=signal(false);
  if(host.params?.library){
   const resources=noteResources(client,"en",()=>fileId,markdown=>{stage.set(markdown);return true;},()=>false,async()=>{},()=>true,()=>[]);
-  return <View class="flex-1">{resources.tools()}<Text>{stage()}</Text><LayerHost/></View>;
+  return <View class="flex-1">{resources.tools()}<Text>{stage()}</Text><FormOutlet/></View>;
  }
  let editor:MarkdownHandle;
  cleanup(host.on("focus",()=>editor.navigate(1)));

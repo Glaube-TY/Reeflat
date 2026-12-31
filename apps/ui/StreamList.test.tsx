@@ -1,4 +1,4 @@
-import {test,expect} from "nsh/test";
+import {test,expect,open} from "nsh/test";
 import {streamWindow,type WindowRequest,type WindowPage} from "./StreamList";
 
 test("十万条正反取页、末键回收与按可见行刷新",async()=>{
@@ -85,4 +85,20 @@ test("仅支持前进游标的第三方能回看相邻页且不重放全量",asy
  expect(model.rows()).toEqual(["97","98","99"]);
  await model.next();
  expect([calls,model.rows()[0]]).toEqual([103,"98"]);
+});
+
+test("同键替换、上方增高、头插和裁窗保持读位，末尾独立追随",async()=>{
+ const app=await open("./StreamListWitness.tsx",{width:560,height:224,platform:"windows"});
+ try{
+  await app.press("id:jump");
+  await app.waitFor("id:row-5");
+  const top=app.layout("id:row-5")!.y;
+  const bottom=app.layout("id:reply-19")!.y;
+  for(const action of ["grow","replace","prepend","trim","append"]){
+   await app.press("id:"+action);
+   expect(app.layout("id:row-5")?.y).toBe(top);
+  }
+  expect(app.layout("id:reply-20")?.y).toBe(bottom);
+  expect(app.shows("text:updated")).toBe(true);
+ }finally{app.dispose();}
 });

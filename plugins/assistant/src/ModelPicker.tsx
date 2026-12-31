@@ -1,7 +1,7 @@
-import {colorScheme,View,Scroll,Text,signal,windowSize,type ViewRef} from "nsh";
+import {showForm,closeForm,activeRequest} from "../../../apps/ui/FormRequests";
+import {View,Scroll,Text,signal,windowSize,type ViewRef} from "nsh";
 import {translate} from "../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
-import {presentLayer,layers} from "../../../apps/ui/LayerHost";
 import {Button,Icon,ring,run,shellTitlebar} from "../../../apps/ui/ShellControls";
 import {AgentInput,agentTouch,controlHeight} from "../../../apps/ui/AgentControls";
 import {Label,type SettingsScope} from "../../../apps/ui/SettingsControls";
@@ -31,9 +31,9 @@ export function ModelPicker(p:PickerProps){
  const title=()=>chosen()?.name??chosen()?.id??translate(zh(),"assistant.chooseModel");
  let trigger:ViewRef;
  async function open(){
-  const opener=trigger,parent=layers.top();
+  const opener=trigger,parent=activeRequest();
   const rect=await opener.measure();
-  if(!rect||trigger!==opener||layers.top()!==parent)return;
+  if(!rect||trigger!==opener||activeRequest()!==parent)return;
   p.onOpen?.();
   const query=signal(""),searchable=showModelSearch(p.providers),nodes=new Map<string,ViewRef>();
   let search:ViewRef;
@@ -47,12 +47,12 @@ export function ModelPicker(p:PickerProps){
   function select(providerId:string,modelId:string){
    if(p.selection?.providerId!==providerId||p.selection.modelId!==modelId)p.onChange({providerId,modelId});
   }
-  presentLayer({key:"assistant-model",kind:"popover",placement:"anchor",keyboard:true,titlebar:shellTitlebar(),anchor:{...rect.pagePosition,...rect.bounds.size},returnFocus:()=>requestAnimationFrame(()=>{if(trigger===opener&&layers.top()===parent)opener.focus();}),initialFocus:()=>searchable&&!agentTouch(scope)?search?.focus():move("",1),content:()=>
+  showForm({key:"assistant-model",titlebar:shellTitlebar(),anchor:opener,returnFocus:()=>requestAnimationFrame(()=>{if(trigger===opener&&activeRequest()===parent)opener.focus();}),initialFocus:()=>searchable&&!agentTouch(scope)?search?.focus():move("",1),content:()=>
    <View style={{width:Math.min(300,windowSize().width-24),padding:8,borderRadius:10,backgroundColor:theme()["dialog-bg"],borderWidth:1,borderColor:theme().border}}>
     {searchable&&<View captureKeys={["ArrowUp","ArrowDown"]} onKeyDown={event=>{if(!event.isComposing)move("",event.key==="ArrowUp"?-1:1);}}>
      <AgentInput search inline scope={scope} bind={node=>search=node} value={query()} set={query.set} label={translate(zh(),"assistant.searchModels")} placeholder={translate(zh(),"assistant.searchModelsOrProviders")} submit={()=>{const first=groups()[0];if(query().trim()&&first)select(first.provider.id,first.models[0].id);}}/>
     </View>}
-    <Scroll style={{maxHeight:Math.min(windowSize().height*.46,330),paddingVertical:4}}>
+    <Scroll smoothWheel style={{maxHeight:Math.min(windowSize().height*.46,330),paddingVertical:4}}>
      {!groups().length&&<Label small text={translate(zh(),query()?"assistant.noMatchingModels":"assistant.addModelsInSettingsFirst")}/>}
      {groups().map(({provider,models})=><View style={{gap:2}}>
       <Label small bold text={provider.name}/>
@@ -65,9 +65,9 @@ export function ModelPicker(p:PickerProps){
       })}
      </View>)}
     </Scroll>
-    {!!chosen()?.efforts?.length&&<EffortSlider dark={scope.appearance.mode()==="dark"||scope.appearance.mode()==="system"&&colorScheme()==="dark"} stops={["",...chosen()!.efforts!]} value={p.selection?.reasoningEffort??""} zh={zh()} touch={agentTouch(scope)} onChange={effort=>p.onChange({...p.selection!,reasoningEffort:effort||undefined})}/>}
+    {!!chosen()?.efforts?.length&&<EffortSlider stops={["",...chosen()!.efforts!]} value={p.selection?.reasoningEffort??""} zh={zh()} touch={agentTouch(scope)} onChange={effort=>p.onChange({...p.selection!,reasoningEffort:effort||undefined})}/>}
     {!!p.onManage&&<View style={{alignItems:"flex-end",borderTopWidth:1,borderColor:theme()["border-soft"],paddingTop:4}}>
-     <Button variant="text" height={controlHeight(scope)} color={theme()["text-secondary"]} label={translate(zh(),"assistant.manageProviders")} press={async()=>{if(await layers.dismiss("programmatic"))p.onManage?.();}}/>
+     <Button variant="text" height={controlHeight(scope)} color={theme()["text-secondary"]} label={translate(zh(),"assistant.manageProviders")} press={async()=>{if(await closeForm())p.onManage?.();}}/>
     </View>}
    </View>});
  }

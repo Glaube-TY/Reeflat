@@ -1,9 +1,8 @@
 import {expect,open,test} from "nsh/test";
-import {dragSession,layoutJournal,menuGroups,verifyBaseline,workbenchReceiver,type Workbench,permits,readPlugins,initialLayout,panelInitialLayout,duplicateLayout,placedLayout,type Plugin} from "./workbench";
+import {sidebarBindings,type Sidebar,dragSession,layoutJournal,menuGroups,verifyBaseline,workbenchReceiver,type Workbench,permits,readPlugins,initialLayout,panelInitialLayout,duplicateLayout,placedLayout,type Plugin} from "./workbench";
 import {panelMinimum,normalizedMinimum,canvasMinimum,placePanel,solveCanvas,overlaps,canvasPoint,moveLayout,resizeDirections,resizeLayout,tilePanels} from "./layout";
 import {light,dark} from "./kestrel";
 import {badgeColors} from "./notification-feed";
-import {placeLayer} from "./layers";
 
 test("几何拖动只预览，松手一次提交，撤销重做遇到失败仍保留原记录",async()=>{
  const history=layoutJournal<number>(),saved:number[]=[];
@@ -126,6 +125,34 @@ test("八向缩放边界、磁吸阈值、等比缩放、平铺与菜单权限�
  for(const source of ["sidebar","panel","canvas"] as const)expect(menuGroups(source,1)).toEqual({workbench:true,more:true});
  expect(menuGroups("button",1)).toEqual({workbench:false,more:false});
 });
+test("侧栏串行写入，键盘连调保留末次，其他侧栏冲突只重试一次",async()=>{
+ let snapshot:Sidebar={state:"0",widths:{}},inFlight=0,peak=0,conflicts=0,shown=0;
+ const widths:number[]=[];
+ const bind=sidebarBindings(async change=>{
+  if(!change)return snapshot;
+  peak=Math.max(peak,++inFlight);
+  await Promise.resolve();
+  inFlight--;
+  if(change.state!==snapshot.state){conflicts++;throw Error("conflict");}
+  widths.push(change.width);
+  snapshot={state:String(widths.length),widths:{...snapshot.widths,[change.key]:change.width}};
+  return snapshot;
+ });
+ const desktop=bind("workspace-sidebar",192,width=>shown=width),notes=bind("notes-sidebar",244,()=>{});
+ await Promise.all([desktop.ready,notes.ready]);
+ await Promise.all([notes.commit(254),desktop.commit(202),desktop.commit(212),desktop.commit(222)]);
+ expect([widths,peak,conflicts,shown]).toEqual([[254,222],1,1,222]);
+ const first=desktop.commit(232);
+ await Promise.resolve();
+ await Promise.all([first,desktop.commit(242),desktop.commit(252)]);
+ expect([widths,shown]).toEqual([[254,222,232,252],252]);
+ snapshot={state:"other",widths:{...snapshot.widths,"workspace-sidebar":282}};
+ let denied=false;
+ try{await desktop.commit(262);}catch{denied=true;}
+ expect([denied,shown,conflicts,widths.length]).toEqual([true,282,2,4]);
+ await desktop.commit(292);
+ expect([shown,widths.at(-1),snapshot.widths["notes-sidebar"]]).toEqual([292,292,254]);
+});
 test("跨端首次打开面板采用声明尺寸而不覆盖已有本机布局",()=>{
  const view={preferredWidth:.75,preferredHeight:.88};
  const first=panelInitialLayout(0,null,view);
@@ -215,7 +242,7 @@ test("并排面板独立挂载，十次打开设置不重读工作台或内容",
  }finally{app.dispose();}
 });
 
-test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何居中",async()=>{
+test("主壳真实挂载、右键菜单无暗幕，系统确认取消后返回工作台",async()=>{
  const calls:string[]=[];
  const app=await open("./App.tsx",{width:1280,height:800,colorScheme:"light",platform:"windows",host:{handlers:{
   ready:()=>JSON.stringify({desktop:true,spaceName:"Example",safe:true,language:"zh",mode:"light"}),
@@ -247,7 +274,7 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
    expect(app.shows("text:不可用的面板")).toBe(true);
   }
   await app.setViewport(820,640);
-  await app.drag("role:adjustable[workspace-sidebar]",{x:320,y:0});
+  await app.drag("role:splitter[workspace-sidebar]",{x:320,y:0});
   expect(app.layout("id:workspace-island")!.width<=820-589).toBe(true);
   const writes=calls.filter(action=>action.endsWith(".write")).length;
   await app.setViewport(760,640);
@@ -274,8 +301,8 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   await app.waitUntil(()=>!app.shows("id:settings-tab-general"));
   expect(layoutReads()).toBe(beforeSettings);
   await app.rightClick("text:不可用的面板");
-  await app.waitFor("id:workbench-menu");
-  expect(app.viewStyle("id:layer-backdrop")?.backgroundColor??"#00000000").toBe("#00000000");
+  await app.waitFor("text:编辑工作台界面");
+  expect(app.shows("id:dialog-backdrop")).toBe(false);
   await app.press("text:编辑工作台界面");
   await app.waitFor("id:清空工作台");
   expect(app.shows("id:调整组件层级")).toBe(false);
@@ -286,27 +313,21 @@ test("主壳真实挂载、右键菜单、透明背景和确认暗幕与几何�
   expect(app.shows("text:组件置顶")||app.shows("text:组件置底")).toBe(false);
   expect(app.shows("text:更多")).toBe(true);
   await app.keyboard.press("escape");
+  const requests:string[][]=[];
+  app.onDialog(dialog=>{requests.push(dialog.buttons);return "取消";});
   await app.press("id:清空工作台");
-  await app.waitFor("id:confirmation");
-  expect(app.viewStyle("id:layer-backdrop")?.backgroundColor).toBe("#0f172a47");
-  await app.waitUntil(()=>app.layout("id:confirmation")?.x===430);
-  expect(app.layout("id:layer-backdrop")?.y).toBe(34);
-  expect(app.layout("id:confirmation")?.y).toBe(358);
+  await app.waitUntil(()=>requests.length===1);
+  expect(requests).toEqual([["取消","清空工作台"]]);
+  await app.waitFor("id:完成编辑");
+  expect(app.shows("text:不可用的面板")).toBe(true);
   await app.drag("text:Example >> nth=0",{x:48,y:0});
-  expect(JSON.stringify(app.accessibility()).includes("最小化")).toBe(false);
   await app.press("id:titlebar-minimize");
   await app.press("id:titlebar-toggle-maximize");
   await app.press("id:titlebar-close");
   expect(calls.filter(action=>["drag","minimize","toggle-maximize","close"].includes(action))).toEqual(["drag","minimize","toggle-maximize","close"]);
-  expect(app.shows("id:confirmation")).toBe(true);
-  await app.keyboard.press("escape");
-  await app.waitUntil(()=>!app.shows("id:confirmation"));
-  expect(app.accessibility("role:button[最小化]")?.name).toBe("最小化");
-  await app.waitFor("id:完成编辑");
   await app.press("id:完成编辑");
-  expect(app.shows("id:confirmation")).toBe(false);
+  expect(requests.length).toBe(1);
  }finally{app.dispose();}
- expect(placeLayer("palette",{width:1280,height:800},{width:280,height:180},34).y).toBe(90);
 });
 test("三个选目录入口直接交给宿主，无效目录留在启动页",async()=>{
  const actions:string[]=[];
@@ -374,7 +395,7 @@ test("侧栏变宽后八向手柄布局随画布调整，拖移组件只在松�
   }}});
   try{
    await app.waitFor("text:不可用的面板");
-   const divider="role:adjustable[workspace-sidebar]";
+   const divider="role:splitter[workspace-sidebar]";
    await app.waitFor(divider);
    await app.drag(divider,{x:64,y:0});
    expect(sideChanges).toEqual([256]);
@@ -382,17 +403,11 @@ test("侧栏变宽后八向手柄布局随画布调整，拖移组件只在松�
    await app.press("text:编辑工作台界面");
    await app.waitFor("id:layout-mask");await app.press("id:layout-mask");
    const mask=app.layout("id:layout-mask")!;
-   const handles:{x:number;y:number}[]=[];
-   const visit=(nodes:ReturnType<typeof app.layoutTree>)=>{
-    for(const node of nodes){
-     if(node.type==="view"&&node.frame.width===30&&node.frame.height===30&&node.children.some(child=>child.type==="canvas")){
-      const x=node.frame.x+15-mask.x,y=node.frame.y+15-mask.y;
-      if(x>=-2&&y>=-2&&x<=mask.width+2&&y<=mask.height+2)handles.push({x,y});
-     }
-     visit(node.children);
-    }
-   };
-   visit(app.layoutTree());
+   const handles=resizeDirections.map(direction=>{
+    const frame=app.layout("id:resize-"+direction)!;
+    expect([frame.width,frame.height]).toEqual([30,30]);
+    return {x:frame.x+15-mask.x,y:frame.y+15-mask.y};
+   });
    for(const direction of resizeDirections){
     const d=direction.toLowerCase();
     const x=d.includes("left")?0:d.includes("right")?mask.width:mask.width/2;

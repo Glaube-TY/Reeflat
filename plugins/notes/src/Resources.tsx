@@ -1,10 +1,10 @@
+import {showForm,closeForm,activeRequest} from "../../../apps/ui/FormRequests";
 import {View,Text,Image,Scroll,platform,signal,effect,cleanup,windowSize,type ViewRef} from "nsh";
 import type {TextViewImage} from "nsh/base";
 import type {JSX} from "nsh/jsx-runtime";
 import {assetDataURL,AssetImportError,type Asset,type ResolvedReference} from "./assets";
 import {translate} from "../i18n/messages.mts";
 import type {NotesClient,NoteRow} from "./client";
-import {layers,presentLayer} from "../../../apps/ui/LayerHost";
 import {Button,shellTitlebar,Icon} from "../../../apps/ui/ShellControls";
 import {InsufficientSpace,formatCapacity,pickAttachments,exportAttachment,openAttachment} from "../../../apps/ui/view-resources";
 import type {ImportFile} from "../../../sdk/plugin/assets-client";
@@ -29,8 +29,8 @@ export function imageCache(api:Pick<NotesClient,"readAsset">){
 }
 export function noteDialog(title:string,width:number,body:()=>JSX.Element,canClose:()=>boolean,closed?:()=>void){
  const key="notes-dialog-"+ ++sequence;
- async function close(){if(layers.top()?.key===key)await layers.dismiss("programmatic");}
- presentLayer({key,kind:"modal",keyboard:true,placement:"center",titlebar:shellTitlebar(),beforeClose:canClose,returnFocus:()=>closed?.(),
+ async function close(){if(activeRequest()?.key===key)await closeForm();}
+ showForm({key,titlebar:shellTitlebar(),beforeClose:canClose,returnFocus:()=>closed?.(),
  content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.min(width,windowSize().width-32),flexShrink:1,maxHeight:windowSize().height-90,gap:12,padding:20,borderRadius:10,backgroundColor:theme()["dialog-bg"]}}>
   <View class="flex-row items-center"><Text style={{flex:1,color:theme().text,fontSize:18,fontWeight:600}}>{title}</Text>
    <Button variant="icon" label="×" icon="reeflat-close" press={close}/></View>{body()}</View>});
@@ -54,7 +54,7 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
    if(fileId===id()&&!reader.signal.aborted)source.set(uri);
   }).catch(()=>{});
   const ratio=typeof info.width==="number"&&typeof info.height==="number"&&info.height>0&&info.width>0?info.width/info.height:240/150;
-  const size={width:Math.min(240,150*ratio),height:Math.min(150,240/ratio)};
+  const size={width:Math.min(240,150*ratio),maxWidth:"100%" as const,aspectRatio:ratio};
   return <View style={size}>{source()?<Image src={source()} accessibilityLabel={info.alt} style={{...size,objectFit:"contain"}}/>:<Text style={{color:theme()["text-secondary"]}}>{info.alt??""}</Text>}</View>;
  }
  function fallback(asset:ResolvedReference){
@@ -81,7 +81,7 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
    }catch{state.set(t("cannotReadTheAttachmentTryAgainLater"));}finally{saving.set(false);}
   }
   noteDialog(t("openAttachment"),420,()=><><Text style={{color:theme().text}}>{asset.title}</Text>
-   {!!thumbnail()&&<Image src={thumbnail()} accessibilityLabel={asset.title} style={{height:180,width:280,objectFit:"contain"}}/>}
+   {!!thumbnail()&&<Image src={thumbnail()} accessibilityLabel={asset.title} style={{width:280,maxWidth:"100%",aspectRatio:14/9,objectFit:"contain"}}/>}
    {!!preview()&&<Text style={{color:theme().text,numberOfLines:8}}>{preview()}</Text>}
    {!!state()&&<Text style={{color:theme()["text-secondary"]}}>{state()}</Text>}
    {platform.os!=="web"&&<Button label={zh?"用其他应用打开":"Open with"} disabled={saving()} press={external}/>}
@@ -173,7 +173,7 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
     {assets&&<Button label={t("importFiles")} disabled={busy()||importing()||disabled()} press={async()=>{await close();await upload(undefined,true);}}/>}
    </View>
    {assets&&!!(error()||progress())&&<Text style={{fontSize:13,color:theme()["text-secondary"]}}>{error()||progress()}</Text>}
-   <Scroll style={{flexShrink:1,height:Math.min(280,windowSize().height*.38,Math.max(1,visibleRows().length+(next()?1:0)+(assets?failures().length:0))*rowHeight())}}>
+   <Scroll smoothWheel style={{flexShrink:1,maxHeight:Math.min(280,windowSize().height*.38)}}>
     {assets&&failures().map(item=><Button label={item.file.name+" · "+t("checkAndContinueImport")} disabled={busy()} press={async()=>{await upload([item.file],false,item);await load();}}/>)}
     {visibleRows().map(row=><View class="flex-row items-center" style={{gap:8,minHeight:rowHeight(),paddingHorizontal:4}} hoverStyle={{backgroundColor:theme()["surface-soft"]}}>
      <Icon name={"assetId" in row&&row.mime.startsWith("image/")?"reeflat-image":"reeflat-notes"}/>
@@ -202,7 +202,7 @@ export function noteResources(api:NotesClient,locale:"zh"|"en",id:()=>string,ins
  return {link,image,tools,files,completions,busy,error,progress};
 }
 
-export function NoteReferences(p:{api:NotesClient;fileId:string;locale:"zh"|"en";touch:boolean;open:(id:string)=>Promise<void>;hover:(id:string,node:ViewRef)=>void;leave:()=>void}){
+export function NoteReferences(p:{api:NotesClient;fileId:string;locale:"zh"|"en";touch:boolean;open:(id:string)=>Promise<void>;preview?:(id:string,trigger:JSX.Element)=>JSX.Element}){
  const t=(key:string)=>translate(p.locale,"notes."+key),expanded=signal(false),outgoing=signal(false),rows=signal<NoteRow[]>([]),next=signal<string|null>(null),failed=signal(false);
  let ticket=0;
  async function read(cursor?:string){
@@ -218,8 +218,8 @@ export function NoteReferences(p:{api:NotesClient;fileId:string;locale:"zh"|"en"
  return <View style={{flexShrink:1}}>
   <Button variant="ghost" height={height()} fontSize={12} color={theme()["text-muted"]} icon={expanded()?"reeflat-chevron-down":"reeflat-chevron-right"} label={t("noteLinks")} press={()=>expanded.set(!expanded())}/>
   {expanded()&&<><View class="flex-row">{[false,true].map(value=><Button variant="ghost" height={height()} selected={value===outgoing()} label={t(value?"outgoingLinks":"backlinks")} press={()=>outgoing.set(value)}/>)}</View>
-   <Scroll style={{height:90}}>
-    {rows().map(row=>{let origin:ViewRef;return <View role="link" focusable ref={node=>origin=node} onMouseEnter={()=>p.hover(row.fileId,origin)} onMouseLeave={p.leave} onPress={()=>void p.open(row.fileId)} style={{minHeight:height(),justifyContent:"center"}}><Text style={{color:theme().accent}}>{row.title}</Text></View>;})}
+   <Scroll smoothWheel style={{maxHeight:90}}>
+    {rows().map(row=>{const link=<View role="link" focusable onPress={()=>void p.open(row.fileId)} style={{minHeight:height(),justifyContent:"center"}}><Text style={{color:theme().accent}}>{row.title}</Text></View>;return p.preview?p.preview(row.fileId,link):link;})}
     {failed()||next()?<Button label={t(failed()?"readAgain":"moreNotes")} press={()=>read(next()??undefined)}/>:!rows().length&&<Text style={{color:theme()["text-secondary"]}}>{t("noReferences")}</Text>}
    </Scroll></>}
  </View>;

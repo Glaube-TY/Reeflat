@@ -1,13 +1,12 @@
 import {View,Text,Scroll,Image,signal,computed,effect,cleanup,untracked,pixelRatio,type ViewRef,type ScrollRef} from "nsh";
 import {Tooltip} from "nsh/base";
-import {Icon,contextMenu,ring,type Item} from "./ShellControls";
+import {Icon,Commands,ring,type Item} from "./ShellControls";
 import {appearanceTokens as theme} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {resourceIconPixels,resourceTile,type ResourceDisplay} from "./shared-controls";
 import {resourceIdentity,resourcePictures} from "./resource-icons";
 import {authorization} from "./workbench";
 import type {ResourceItem} from "../../sdk/plugin/resource-client";
-import type {Point} from "./layers";
 import {streamWindow,type WindowPage} from "./StreamList";
 
 export type ResourceRow=ResourceItem&{depth?:number;expanded?:boolean};
@@ -33,9 +32,6 @@ export function displayActions(display:ResourceDisplay,locale:Language,disabled:
   ...choices("sort",["default","name","type"],["defaultOrder","name","type"]),
   ...choices("descending",[false,true],["ascending","descending"],true)
  ]}];
-}
-export function resourceMenu(origin:ViewRef,point:Point,items:Item[],locale:Language,touch:boolean){
- contextMenu("button",point,items,[],locale,origin,undefined,touch);
 }
 export function ResourceTool(p:{label:string;icon:string;touch:boolean;selected?:boolean;disabled?:boolean;press:(node:ViewRef)=>void}){
  let node:ViewRef;
@@ -96,7 +92,7 @@ export function resourceWindow<T extends ResourceItem,P extends WindowPage<T>>(c
 
 export function ResourceList(p:{items:ResourceRow[];fitWidth?:boolean;browser?:boolean;tree:boolean;touch:boolean;display:ResourceDisplay;scope:string;label:string;busy:boolean;selected:string;
  viewport?:(rows:ResourceRow[],backward:boolean)=>void;
- select:(id:string)=>void;activate:(item:ResourceRow,toggle?:boolean)=>void;expandLabel:(open:boolean)=>string;menu:(item:ResourceRow,node:ViewRef,point?:Point)=>void;icon:(id:string,pixels:number)=>Promise<unknown>;bind:(cursor:ResourceCursor)=>void}){
+ select:(id:string)=>void;activate:(item:ResourceRow,toggle?:boolean)=>void;expandLabel:(open:boolean)=>string;menu:(item:ResourceRow,node:ViewRef)=>void;commands?:(item:ResourceRow)=>Item[]|undefined;locale?:Language;icon:(id:string,pixels:number)=>Promise<unknown>;bind:(cursor:ResourceCursor)=>void}){
  const bounds=signal({width:0,height:0}),offset=signal(0);
  const geometry=computed(()=>resourceGeometry(bounds().width,bounds().height,p.display,p.tree,p.tree&&p.touch,p.fitWidth?p.items.length:undefined));
  let scroll:ScrollRef;
@@ -165,25 +161,27 @@ export function ResourceList(p:{items:ResourceRow[];fitWidth?:boolean;browser?:b
   });
   let held=false;
   const activate=()=>{if(!p.busy)p.activate(entry.row);};
-  const menu=(point?:Point)=>{if(!p.busy){p.select(id);p.menu(entry.row,node,point);}};
+  const menu=()=>{if(!p.busy){p.select(id);p.menu(entry.row,node);}};
+  const commands=()=>p.commands?.(entry.row);
   const indent=()=>Math.min((entry.row.depth??0)*16,Math.max(0,bounds().width-96));
   const position=()=>{
    const g=geometry(),line=Math.floor(entry.index/g.count),slot=entry.index%g.count;
    return {top:g.gap+(g.column?slot:line)*(g.cellHeight+g.gap),left:g.gap+(g.column?line:slot)*(g.cellWidth+g.gap),width:g.cellWidth,height:g.cellHeight};
   };
   return <View class="absolute flex-row" style={{...position(),paddingLeft:p.tree?indent():0,backgroundColor:selected()?theme()["surface-selected"]:"transparent",borderRadius:p.tree?0:6}}>
-   {p.tree&&<View class="items-center justify-center" role="button" accessibilityLabel={p.expandLabel(!!entry.row.expanded)} disabled={entry.row.expanded===undefined} focusVisibleStyle={ring()} onPress={()=>{if(!p.busy)p.activate(entry.row,true);}} style={{width:p.touch?44:18,height:p.touch?44:24,alignSelf:"center"}}>
+   {p.tree&&<View class="items-center justify-center" role="button" accessibilityLabel={p.expandLabel(!!entry.row.expanded)} disabled={entry.row.expanded===undefined} focusVisibleStyle={ring()} onPress={()=>{if(!p.busy)p.activate(entry.row,true);}} style={{width:p.touch?44:18,minHeight:p.touch?44:24,alignSelf:"center"}}>
     <Icon name={entry.row.expanded?"reeflat-chevron-down":"reeflat-chevron-right"} size={14} color={entry.row.expanded===undefined?"transparent":theme()["text-muted"]}/>
    </View>}
+   <Commands fill source="panel" locale={p.locale??"en"} items={()=>commands()??[]} opened={()=>p.select(id)} disabled={p.busy||!commands()}>
    <View ref={ref=>{node=ref;nodes.set(id,ref);}} role="button" accessibilityLabel={entry.row.title} focusable onFocus={()=>p.select(id)} focusVisibleStyle={{...ring(),outlineOffset:p.tree?-2:2}} hoverStyle={{backgroundColor:theme()["row-hover-bg"]}}
     style={{flex:1,flexDirection:p.tree?"row":"column",alignItems:"center",padding:p.tree?0:4,paddingHorizontal:4,gap:p.tree?4:6,borderWidth:p.tree?0:1,borderColor:selected()?theme().accent:"transparent",borderRadius:p.tree?0:6}}
     onTouchStartCapture={()=>held=false}
-    onLongPress={event=>{if(p.touch){held=true;menu(event.pagePosition);}}}
+    onLongPress={commands()?undefined:()=>{if(p.touch){held=true;menu();}}}
     onPress={event=>{if(held||p.busy)return;node.focus();p.select(id);if(opensOnPress(entry.row,event.clickCount,p.touch&&!p.tree,!!p.browser))activate();}}
-    onContextMenu={event=>{if(!held)menu(event.pagePosition);}} captureKeys={["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","Enter","shift+f10"]}
+    onContextMenu={commands()?undefined:()=>{if(!held)menu();}} captureKeys={["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","Enter","shift+f10"]}
     onKeyDown={event=>{
      const key=event.key;
-     if(key==="F10"||key==="ContextMenu"){if(key==="ContextMenu"||event.modifiers.shift)menu();return;}
+     if(!commands()&&(key==="F10"||key==="ContextMenu")){if(key==="ContextMenu"||event.modifiers.shift)menu();return;}
      if(key==="Enter"){activate();return;}
      if(!key.startsWith("Arrow")&&key!=="Home"&&key!=="End")return;
      if(p.tree&&(key==="ArrowRight"||key==="ArrowLeft")){
@@ -194,13 +192,13 @@ export function ResourceList(p:{items:ResourceRow[];fitWidth?:boolean;browser?:b
      }
      move(adjacent(key,entry.index,p.items.length,geometry().count,geometry().column));
     }}>
-    {hasImage()?<Image src={image()!} style={{width:geometry().size,height:geometry().size}}/>:<Icon name={entry.row.kind==="directory"?"reeflat-files":entry.row.kind==="file"?"reeflat-notes":entry.row.kind==="link"?"reeflat-link":"reeflat-launcher"} size={geometry().size} color={theme()["text-muted"]}/>}
-    <Text style={{numberOfLines:p.tree?1:2,fontSize:12.133,lineHeight:18.2,color:p.tree&&selected()?theme().accent:theme().text,textAlign:p.tree?"left":"center",flexShrink:1}}>{entry.row.title}</Text>
-   </View>
+    {hasImage()?<Image src={image()!} style={{width:geometry().size,aspectRatio:1}}/>:<Icon name={entry.row.kind==="directory"?"reeflat-files":entry.row.kind==="file"?"reeflat-notes":entry.row.kind==="link"?"reeflat-link":"reeflat-launcher"} size={geometry().size} color={theme()["text-muted"]}/>}
+    <Text style={{numberOfLines:p.tree?1:2,textOverflow:"ellipsis",fontSize:12.133,lineHeight:18.2,color:p.tree&&selected()?theme().accent:theme().text,textAlign:p.tree?"left":"center",flexShrink:1}}>{entry.row.title}</Text>
+   </View></Commands>
   </View>;
  }
- return <Scroll class="flex-1" accessibilityLabel={p.label} horizontal={geometry().horizontal} ref={ref=>scroll=ref} onLayout={event=>bounds.set(event.bounds.size)} onScroll={event=>{const to=geometry().horizontal?event.offset.x:event.offset.y;if(to!==offset())backward=to<offset();offset.set(to);}}>
-  <View style={{width:geometry().horizontal?length():bounds().width,height:geometry().horizontal?bounds().height:length()}}>
+ return <Scroll smoothWheel class="flex-1" accessibilityLabel={p.label} horizontal={geometry().horizontal} ref={ref=>scroll=ref} onLayout={event=>bounds.set(event.bounds.size)} onScroll={event=>{const to=geometry().horizontal?event.offset.x:event.offset.y;if(to!==offset())backward=to<offset();offset.set(to);}}>
+  <View style={{width:geometry().horizontal?length():"100%",height:geometry().horizontal?"100%":length()}}>
    <Each of={visible()} key={entry=>entry.key}>{entry=><Entry row={entry().row} index={entry().index}/>}</Each>
   </View>
  </Scroll>;

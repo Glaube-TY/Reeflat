@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { createLayerRegistry, placeLayer } from "./layers";
+import {activeRequest,showForm,closeForm} from "./FormRequests";
 import { preferredLanguage, translate } from "./language";
 import { DialogSession, type DialogCall, type Metadata } from "./dialog-session";
 import { protectedDraft } from "./dialog-draft";
@@ -16,50 +16,22 @@ test("双态字阶、语言与不同的强调色和主按钮色", () => {
   expect(translate("en", "__proto__")).toBe("__proto__");
 });
 
-test("外按外放、拖出不关、菜单整体关闭且不穿透", async () => {
-  let clock = 2000;
-  const focused: string[] = [], registry = createLayerRegistry(undefined, () => clock);
-  registry.open({ key: "panel", kind: "modal" });
-  registry.open({ key: "menu", kind: "menu", group: "commands", returnFocus: () => focused.push("anchor") });
-  registry.open({ key: "submenu", kind: "submenu", group: "commands" });
-  expect(registry.press(2, { x: 5, y: 5 }, true)).toBe(false);
-  expect(registry.release(2, { x: 8, y: 8 }, false)).toBe(false);
-  expect(registry.top()?.key).toBe("submenu");
-  registry.press(2, { x: 5, y: 5 }, false);
-  registry.release(2, { x: 13, y: 5 }, false);
-  expect(registry.top()?.key).toBe("submenu");
-  registry.press(3, { x: 5, y: 5 }, false);
-  expect(registry.release(3, { x: 5, y: 5 }, false)).toBe(true);
-  await Promise.resolve();
-  expect(registry.top()?.key).toBe("panel");
-  expect(registry.suppressClick(3)).toBe(true);
-  clock += 1000;
-  expect(registry.suppressClick(3)).toBe(false);
-  expect(focused).toEqual(["anchor"]);
-});
-
-test("组合输入和按住 Escape 不关闭；确认层使父层惰性", async () => {
-  const registry = createLayerRegistry();
-  registry.open({ key:"background", kind:"nonmodal" });
-  registry.open({ key:"confirm", kind:"confirm" });
-  expect(registry.isInert("background")).toBe(true);
-  registry.composition(true);
-  registry.escapeKey(false, false);
-  registry.composition(false);
-  registry.escapeKey(true, false);
-  registry.escapeKey(false, true);
-  registry.escapeKey(false, false, 229);
-  await Promise.resolve();
-  expect(registry.top()?.key).toBe("confirm");
-  registry.escapeKey(false, false);
-  await Promise.resolve();
-  expect(registry.isInert("background")).toBe(false);
-  expect(registry.top()?.key).toBe("background");
-});
-
-test("菜单退让到左侧并避开标题栏", () => {
-  expect(placeLayer("anchor-side",{width:1280,height:800},{width:180,height:240},34,{x:1092,y:146,width:180,height:36}).x).toBe(908);
-  expect(placeLayer("anchor-side", {width:300,height:200}, {width:100,height:120}, 24, {x:245,y:0,width:30,height:20})).toEqual({x:141,y:32,availableWidth:284,availableHeight:160});
+test("提交中打开子请求，迟到的关闭不能误结算新请求",async()=>{
+ let complete:(ok:boolean)=>void=()=>{};
+ const decision=new Promise<boolean>(resolve=>complete=resolve);
+ const parent={key:"edit",beforeClose:()=>decision,content:()=>null};
+ const child={key:"details",content:()=>null};
+ showForm(parent);
+ const pending=closeForm(parent);
+ expect(await closeForm(parent)).toBe(false);
+ showForm(child);
+ complete(true);
+ expect(await pending).toBe(false);
+ expect(activeRequest()===child).toBe(true);
+ expect(await closeForm(child)).toBe(true);
+ expect(await closeForm(child)).toBe(false);
+ expect(activeRequest()===parent).toBe(true);
+ expect(await closeForm(parent)).toBe(true);
 });
 
 test("受保护表单 250 毫秒合并修改，过期保存不丢选区与草稿", async () => {

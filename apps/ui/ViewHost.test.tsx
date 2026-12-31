@@ -1,4 +1,3 @@
-import {createLayerRegistry} from "./layers";
 import {expect,open,test} from "nsh/test";
 import {admitNavigation,navigationQueue,sessionProjection,clearProjections} from "./workbench";
 import {pendingChanges,controlMonitor,surfaceIds,checkControls,summaryPage,invalidatePages,pageKey,pageValue,editorProtection,deliverTo,connectView,pollViews,registerViewSession,sameSurface,navigationReceipt,type Surface} from "./view-host";
@@ -406,16 +405,38 @@ test("串行宿主先完成表单导航，退栈后再发布内容修订",async(
  session.close();
 });
 
-test("选择列表的手势与返回先交给子层，外部点击不取消原表单",async()=>{
- const stack=createLayerRegistry();
- stack.open({key:"form",kind:"modal"});
- stack.childPopup(true);
- expect(stack.press(1,{x:10,y:10},false)).toBe(false);
- expect(stack.escapeKey(false,false)).toBe(true);
- stack.childPopup(false);
- expect(stack.release(1,{x:10,y:10},false)).toBe(false);
- expect(stack.top()?.key).toBe("form");
- expect(await stack.dismiss("escape")).toBe(true);
+test("停用后拒绝旧命令，选择或取消只结算一次",async()=>{
+ const calls:string[]=[];
+ let described=mounted;
+ function session(){
+  return connectView({...mounted},"zh",0,async()=>mounted,()=>{},async<T,>(op:string)=>{
+   calls.push(op);
+   return (op.endsWith(".menu.open")?{id:"menu",items:[{key:"open",title:{zh:"打开",en:"Open"}}]}:described) as T;
+  });
+ }
+ const revoked=session(),stale=await revoked.menu(["open"],{});
+ revoked.isolate();
+ await stale.choices[0].press!();
+ expect(calls.filter(call=>call.endsWith(".menu.invoke")).length).toBe(0);
+ revoked.close();
+ const changed=session(),oldChoice=await changed.menu(["open"],{});
+ described={...mounted,accessGeneration:2,readOnly:true};
+ await changed.refresh();
+ described=mounted;
+ await changed.refresh();
+ await oldChoice.choices[0].press!();
+ expect(calls.filter(call=>call.endsWith(".menu.invoke")).length).toBe(0);
+ changed.close();
+ const current=session(),choice=await current.menu(["open"],{});
+ await choice.choices[0].press!();
+ await choice.choices[0].press!();
+ await choice.cancel();
+ const cancelled=await current.menu(["open"],{});
+ await cancelled.cancel();
+ await cancelled.choices[0].press!();
+ expect(calls.filter(call=>call.endsWith(".menu.invoke")).length).toBe(1);
+ expect(calls.filter(call=>call.endsWith(".menu.close")).length).toBe(1);
+ current.close();
 });
 
 test("仅同一租约队首提交后交付，确认前不切路由，失败和旧回包不能切换",async()=>{

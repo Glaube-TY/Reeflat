@@ -1,7 +1,7 @@
+import {FormOutlet} from "./FormRequests";
 import {host,cleanup,mount,signal,Text,View} from "nsh";
 import {Editor,type MarkdownHandle} from "./markdown/Editor";
 import {TextMergeReview} from "./markdown/MergeReview";
-import {LayerHost} from "./LayerHost";
 import type {EditorMode} from "./editor-options";
 
 function Witness(){
@@ -23,6 +23,6 @@ function Witness(){
  <View role="button" testID="merge" onPress={()=>merge.set(true)}><Text>merge</Text></View>
  {merge()?<TextMergeReview base="旧稿" local="本机" remote="远端" locale="zh" onApply={async body=>{saved.set(body);}}/>:
  <Editor resetToken={documentId()} embedded={embedded()} bind={actions=>{editor=actions;bindings++;}} label="正文" profile="full" locale="zh" options={{mode:mode(),toolbar:!embedded()}} source={source()} image={image=><Text>{"image:"+image.src+":"+image.width}</Text>} onChange={next=>source.set(next)}/>}
- <Text>{saved()}</Text><LayerHost/></View>;
+ <Text>{saved()}</Text><FormOutlet/></View>;
 }
 mount(Witness);

@@ -1,7 +1,7 @@
 import { expect, test } from "nsh/test";
 import { light, dark } from "./kestrel";
 import { icons } from "./icons";
-import { layerStack, markdownDocument, markdownSource, sharedDraft } from "./adapters";
+import { markdownDocument, markdownSource, sharedDraft } from "./adapters";
 
 test("双模色值、字号、边框与图标", () => {
   expect(Object.keys(icons).length).toBe(128);
@@ -85,17 +85,6 @@ test("失焦不能清空撤销后的重做历史", () => {
   expect(draft.snapshot().pending).toBe("远端");
   draft.input("原文你好");
   expect(draft.snapshot().local).toBe("原文你好");
-});
-
-test("只允许关闭最上层", () => {
-  const layers = layerStack();
-  const trigger = { focus() {} };
-  layers.push("dialog", trigger);
-  layers.push("mode", trigger);
-  expect(layers.close("dialog")).toBe(false);
-  expect(layers.close("mode")).toBe(true);
-  expect(layers.close("mode")).toBe(false);
-  expect(layers.top()?.kind).toBe("dialog");
 });
 
 test("保留展示基线、最近提交和焦点内的待采纳快照",()=>{

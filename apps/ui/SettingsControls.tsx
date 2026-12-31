@@ -1,11 +1,11 @@
+import {showForm,closeForm} from "./FormRequests";
 import {View,Text,Scroll,signal,windowSize,host,cleanup,type ViewRef,Clipboard} from "nsh";
 import {controlColors} from "./control-colors";
 import {feedback} from "./Notifications";
-import {Input,Switch,controlSurface,touch} from "./FormControls";
+import {Input,Switch,Select,controlSurface,touch} from "./FormControls";
 import type {JSX} from "nsh/jsx-runtime";
-import {shellTitlebar,Button,Icon,ring,run,contextMenu} from "./ShellControls";
+import {shellTitlebar,Button,Icon,ring,run} from "./ShellControls";
 import {appearanceTokens as theme,type attachAppearance} from "./native-appearance";
-import {layers,presentLayer} from "./LayerHost";
 import {translate} from "./language";
 import type {HostSeed} from "./Startup";
 import {sessionProjection,type Locale,type Workbench,type Preferences} from "./workbench";
@@ -51,7 +51,7 @@ export function Warning(p:{text:string}){
 }
 export const message=(scope:SettingsScope)=>(key:string,...values:(string|number)[])=>translate(scope.locale(),key,values);
 export const native=async<T,>(action:string,input:object={})=>JSON.parse(await host.call<string>(action,JSON.stringify(input),action==="extension.upload"?{timeout:0}:undefined)) as T;
-export const closeDialog=()=>layers.dismiss("programmatic");
+export const closeDialog=()=>closeForm();
 export function Label(p:{text:string;small?:boolean;numeric?:boolean;medium?:boolean;bold?:boolean;danger?:boolean;color?:string}){
  return <Text style={{fontVariant:p.numeric?"tabular-nums":undefined,fontWeight:p.bold?600:p.medium?500:400,fontSize:p.small?12:14,lineHeight:p.small?18:20,color:p.color??(p.danger?theme().danger:p.small?theme()["text-muted"]:theme().text)}}>{p.text}</Text>;
 }
@@ -88,35 +88,29 @@ export function Segments(p:{plain?:boolean;touch?:boolean;syncMobile?:boolean;op
  </View>;
 }
 export function SettingSelect(p:{title:string;stacked?:boolean;options:string[];selected:number;locale:Locale;disabled?:boolean;first?:boolean;change:(index:number)=>unknown}){
- let trigger:ViewRef;
- async function open(){
-  const anchor=await trigger.measure();
-  if(!anchor)return;
-  const {pagePosition:{x,y},bounds:{size}}=anchor;
-  if(touch()){
-   presentLayer({key:"setting-choice",kind:"modal",placement:"bottom",titlebar:shellTitlebar(),returnFocus:()=>trigger.focus(),content:()=><View style={{width:windowSize().width,padding:16,backgroundColor:theme().surface}}>
-    {p.options.map((label,index)=><Button height={44} label={label} selected={index===p.selected} variant="ghost" press={async()=>{if(await closeDialog())await p.change(index);}}/>)}
-   </View>});
-  }else contextMenu("button",{x:x+size.width-180,y:y+size.height+4},p.options.map((label,index)=>({label,checked:index===p.selected,press:()=>p.change(index)})),[],p.locale,trigger);
- }
- const control= <View ref={node=>trigger=node} role="combobox" focusable disabled={p.disabled} accessibilityLabel={p.title} focusVisibleStyle={ring()} class="flex-row items-center justify-between" style={{minWidth:p.stacked?154:compact()?140:settingsWidth()<720?154:182,...controlSurface(true),minHeight:touch()?48:compact()?44:36,paddingHorizontal:12,gap:12}} hoverStyle={p.disabled?undefined:{borderColor:theme()["input-hover-border"]}} activeStyle={p.disabled?undefined:{borderColor:controlColors(theme()).focus}} onPress={()=>run(open)}>
- <Label text={p.options[p.selected]??"…"} color={p.disabled?controlColors(theme()).disabled.color:controlColors(theme()).soft}/><Icon name="reeflat-chevron-down" size={12} color={controlColors(theme()).soft}/></View>;
+ const control=<Select accessibilityLabel={p.title} disabled={p.disabled} value={String(p.selected)}
+  items={p.options.map((title,index)=>({title,value:String(index)}))}
+  onChange={event=>{if(event.value!==null)run(()=>p.change(Number(event.value)));}}
+  style={{minWidth:p.stacked?154:compact()?140:settingsWidth()<720?154:182,minHeight:touch()?48:compact()?44:36}}
+  trigger={<View class="flex-row items-center justify-between" style={{minHeight:touch()?48:compact()?44:36,paddingHorizontal:12,gap:12}}>
+   <Label text={p.options[p.selected]??"…"} color={p.disabled?controlColors(theme()).disabled.color:controlColors(theme()).soft}/><Icon name="reeflat-chevron-down" size={12} color={controlColors(theme()).soft}/>
+  </View>}/>;
  return p.stacked?<View style={{gap:8,width:154}}><Label small text={p.title}/>{control}</View>:<Row title={p.title} first={p.first}>{control}</Row>;
 }
 export function Field(p:{label:string;autoCorrect?:boolean;height?:number;search?:boolean;stretch?:boolean;value:string;set:(value:string)=>void;secret?:boolean;limit?:number;placeholder?:string;disabled?:boolean;error?:string;invalid?:boolean;submit?:()=>unknown;multiline?:boolean;bind?:(node:ViewRef)=>void}){
  return <View style={{gap:4,flexGrow:p.stretch?1:0,flexShrink:1,minWidth:90}}>
- <Input invalid={p.invalid||!!p.error} variant={p.search?"search":undefined} testID={p.label} accessibilityLabel={p.label} ref={node=>p.bind?.(node)} placeholder={p.placeholder??p.label} value={p.value} autoCorrect={p.autoCorrect} masked={p.secret} multiline={p.multiline} maxLength={p.limit} disabled={p.disabled} onChange={event=>p.set(event.value)} onCompositionChange={event=>layers.composition(event.composing)} onSubmit={()=>{if(p.submit)run(p.submit);}} style={{height:p.multiline?92:p.height===44?46:36}}/>
+ <Input invalid={p.invalid||!!p.error} variant={p.search?"search":undefined} testID={p.label} accessibilityLabel={p.label} ref={node=>p.bind?.(node)} placeholder={p.placeholder??p.label} value={p.value} autoCorrect={p.autoCorrect} masked={p.secret} multiline={p.multiline} maxLength={p.limit} disabled={p.disabled} onChange={event=>p.set(event.value)} onSubmit={()=>{if(p.submit)run(p.submit);}} style={{minHeight:p.multiline?92:p.height===44?46:36}}/>
  {p.search&&<View style={{position:"absolute",left:11,top:touch()?16:10}}><Icon name="reeflat-search" size={16} color={theme()["text-muted"]}/></View>}
  {!!p.error&&<Label text={p.error!} small danger/>}</View>;
 }
 export function dialog(scope:SettingsScope,key:string,title:string,width:number,body:()=>Content,beforeClose?:()=>boolean|Promise<boolean>,icon?:()=>Content,origin?:ViewRef,windowed=false){
  let close:ViewRef;
  const size=scope.seed.desktop&&!compact()?32:44;
- presentLayer({key,kind:"modal",placement:"center",titlebar:shellTitlebar(),beforeClose,initialFocus:()=>close?.focus(),returnFocus:()=>requestAnimationFrame(()=>origin?.focus()),content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.max(0,Math.min(width,windowSize().width-48)),height:windowed?Math.max(0,Math.min(580,windowSize().height-120)):undefined,maxHeight:Math.max(0,Math.min(580,windowSize().height-120)),padding:20,borderRadius:10,gap:16,backgroundColor:theme()["dialog-bg"]}}>
+ showForm({key,titlebar:shellTitlebar(),beforeClose,initialFocus:()=>close?.focus(),returnFocus:()=>requestAnimationFrame(()=>origin?.focus()),content:()=><View role="dialog" accessibilityLabel={title} style={{width:Math.max(0,Math.min(width,windowSize().width-48)),height:windowed?Math.max(0,Math.min(580,windowSize().height-120)):undefined,maxHeight:Math.max(0,Math.min(580,windowSize().height-120)),padding:20,borderRadius:10,gap:16,backgroundColor:theme()["dialog-bg"]}}>
  <View class="flex-row items-center" style={{gap:12,borderBottomWidth:icon?1:0,borderColor:theme()["border-soft"],paddingBottom:icon?16:0}}>{icon?.()}<Text style={{flex:1,fontWeight:600,fontSize:16,color:theme().text}}>{title}</Text>
   <Button variant="icon" icon="reeflat-close" label={scope.locale()==="zh"?"关闭":"Close"} bind={node=>close=node} width={size} height={size} color={theme()["text-secondary"]} press={closeDialog}/>
  </View>
- {windowed?<View style={{flex:1,minHeight:0,gap:12}}>{body()}</View>:<Scroll style={{flexShrink:1}}><View style={{width:Math.max(0,Math.min(width,windowSize().width-48)-40),gap:12}}>{body()}</View></Scroll>}</View>});
+ {windowed?<View style={{flex:1,minHeight:0,gap:12}}>{body()}</View>:<Scroll smoothWheel style={{flexShrink:1}}><View style={{gap:12}}>{body()}</View></Scroll>}</View>});
 }
 export function draft(scope:SettingsScope,key:string,dirty:()=>boolean){
  scope.pending.set(key,dirty);

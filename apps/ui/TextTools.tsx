@@ -1,5 +1,5 @@
 import { host, mount, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
+import { Input } from "./FormControls";
 
 mount(() => {
   const scope = globalThis as { logicOnly?: number; viewOnly?: number };

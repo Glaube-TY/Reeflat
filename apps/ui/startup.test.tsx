@@ -24,10 +24,10 @@ test("最近记录悬停显示独立操作，取消移除不调用目录选择",
   expect(app.layout("id:titlebar-close")?.width).toBe(46);
   expect(app.layout("id:titlebar-close")?.height).toBe(titlebarHeight-1);
   await app.hover("text:Notes");
+  app.onDialog(()=>"取消");
   await app.press("id:从最近列表移除 Notes");
-  await app.waitFor("id:仅从列表移除");
-  await app.keyboard.press("escape");
-  await app.waitUntil(()=>!app.shows("id:confirmation"));
+  await app.waitUntil(()=>app.dialogs().length===1);
+  expect(app.dialogs()[0].buttons).toEqual(["取消","仅从列表移除"]);
   expect(actions).toEqual([]);
   await app.press("text:Notes");
   expect(actions).toEqual(["D:/Work/Notes"]);

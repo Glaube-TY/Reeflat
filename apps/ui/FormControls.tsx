@@ -1,5 +1,6 @@
-import {computed,inputModality,platform,signal,split} from "nsh";
-import {Input as NativeInput,Select as NativeSelect,Switch as NativeSwitch,type InputProps,type SelectProps,type SwitchProps} from "nsh/base";
+import {computed,inputModality,platform,signal,split,Text} from "nsh";
+import {Checkbox as NativeCheckbox,Combobox as NativeCombobox,Input as NativeInput,Select as NativeSelect,Switch as NativeSwitch,
+ type CheckboxProps,type ComboboxProps,type InputProps,type SelectProps,type SwitchProps} from "nsh/base";
 import {appearanceTokens as theme} from "./native-appearance";
 
 import {controlColors} from "./control-colors";
@@ -26,7 +27,7 @@ export function Input(props:FieldProps){
   ...(look.variant==="search"?{paddingLeft:36}:{}),
   ...(props.readonly?{backgroundColor:theme()["surface-soft"]}:{})
  }:{padding:0,borderWidth:0,backgroundColor:"transparent"};
- return <NativeInput {...native} value={value()} spellCheck={props.masked?false:look.spellCheck} autoCorrect={props.masked?false:look.autoCorrect}
+ return <NativeInput {...native} value={value()} accessibilityState={{...props.accessibilityState,invalid:look.invalid??props.accessibilityState?.invalid}} spellCheck={props.masked?false:look.spellCheck} autoCorrect={props.masked?false:look.autoCorrect}
   style={[{fontSize:parseFloat(theme()["type-font-size"]),color:soft()?colors().softInput:colors().input},base(),props.style,{placeholderColor:soft()?colors().softPlaceholder:colors().placeholder},touch()&&{minHeight:48},invalid()]}
   hoverStyle={[framed()&&!props.disabled&&!props.readonly&&hover(),props.hoverStyle,invalid()]}
   activeStyle={[framed()&&!props.disabled&&active(),props.activeStyle,invalid()]}
@@ -35,13 +36,38 @@ export function Input(props:FieldProps){
   disabledStyle={[framed()&&disabled(),{color:colors().disabledInput,placeholderColor:colors().disabledInput},props.disabledStyle]}/>;
 }
 
+export function controlPopup(){
+ return {padding:6,borderWidth:1,borderColor:theme()["menu-border"],backgroundColor:theme()["menu-bg"],borderRadius:parseFloat(theme()["menu-radius"]),borderCurve:"continuous" as const,boxShadow:theme()["menu-shadow"]};
+}
+const itemStyle=()=>({fontSize:parseFloat(theme()["type-font-size"]),color:colors().select,padding:8,borderRadius:6});
+const itemClass="focus:bg-primary/20 selected:bg-primary/10 disabled:opacity-50";
 export function Select(props:SelectProps){
  return <NativeSelect {...props} focusable={props.focusable??true}
-  style={[controlSurface(),{height:parseFloat(theme()["control-height"]),borderRadius:parseFloat(theme()["select-radius"])},props.style,touch()&&{minHeight:48}]}
+  style={[controlSurface(),{minHeight:parseFloat(theme()["control-height"]),borderRadius:parseFloat(theme()["select-radius"])},props.style,touch()&&{minHeight:48}]}
   hoverStyle={[!props.disabled&&hover(),props.hoverStyle]} activeStyle={[!props.disabled&&active(),props.activeStyle]}
   focusVisibleStyle={[ring(),props.focusVisibleStyle]} disabledStyle={[disabled(),props.disabledStyle]}
-  popupStyle={[{padding:6,borderWidth:1,borderColor:theme()["menu-border"],backgroundColor:theme()["menu-bg"],borderRadius:parseFloat(theme()["menu-radius"]),borderCurve:"continuous",boxShadow:theme()["menu-shadow"]},props.popupStyle]}
-  itemStyle={[{fontSize:parseFloat(theme()["type-font-size"]),color:colors().select,padding:8},props.itemStyle,touch()&&{minHeight:48}]}/>;
+  popupStyle={[controlPopup(),props.popupStyle]}
+  itemClass={props.itemClass??itemClass} itemStyle={[itemStyle(),props.itemStyle,touch()&&{minHeight:48}]}/>;
+}
+
+export function Combobox(props:ComboboxProps){
+ const [look,native]=split(props,["query"] as const);
+ const query=computed(()=>look.query);
+ return <NativeCombobox {...native} query={query()}
+  style={[controlSurface(),{minHeight:parseFloat(theme()["control-height"])},props.style,touch()&&{minHeight:48}]}
+  hoverStyle={[!props.disabled&&hover(),props.hoverStyle]} focusWithinStyle={[active(),props.focusWithinStyle]} disabledStyle={[disabled(),props.disabledStyle]}
+  inputStyle={[{flex:1,minWidth:0,paddingHorizontal:10,fontSize:parseFloat(theme()["type-font-size"]),color:props.disabled?colors().disabledInput:colors().input,placeholderColor:colors().placeholder},props.inputStyle]}
+  popupStyle={[controlPopup(),props.popupStyle]}
+  itemClass={props.itemClass??itemClass} itemStyle={[itemStyle(),props.itemStyle,touch()&&{minHeight:48}]}/>;
+}
+
+export function Checkbox(props:CheckboxProps){
+ const fill=()=>colors().accentFill;
+ return <NativeCheckbox {...props} class="flex-row items-center" style={[{gap:8},props.style,touch()&&{minHeight:48}]}
+  disabledStyle={[{opacity:parseFloat(theme()["disabled-opacity"])},props.disabledStyle]} focusVisibleStyle={[ring(),props.focusVisibleStyle]}
+  indicatorClass="items-center justify-center"
+  indicatorStyle={[{minWidth:16,minHeight:16,borderRadius:4,borderWidth:1,borderColor:props.checked?fill().background:theme()["text-muted"],backgroundColor:props.checked?fill().background:theme()["input-bg"]},props.indicatorStyle]}
+  indicator={props.checked&&<Text style={{fontSize:12,fontWeight:600,color:fill().color}}>✓</Text>}/>;
 }
 
 export function Switch(props:SwitchProps & {touch?:boolean}){
