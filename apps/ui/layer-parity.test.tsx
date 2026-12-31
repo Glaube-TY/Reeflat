@@ -182,6 +182,21 @@ test("组件按钮无工作台项，子菜单与刷新仅执行一次，撤权�
  }finally{app.dispose();}
 });
 
+test("底边富预览按正文生长，长文限制编辑器高度并留出视口边距",async()=>{
+ for(const previewSource of ["短笔记","长笔记\n".repeat(60)]){
+  const app=await open("./LayerWitness.tsx",{width:820,height:480,platform:"windows",host:{params:{interactions:true,previewSource}}});
+  try{
+   await app.hover("id:note");
+   await app.waitFor("id:markdown-input");
+   const content=app.layout("id:preview-content")!,editor=app.layout("id:markdown-input")!;
+   expect(content.y+content.height<=480-12).toBe(true);
+   expect(content.clipped||editor.clipped).toBe(false);
+   expect(editor.height>=16&&content.height<=480*.7).toBe(true);
+   expect(previewSource.includes("\n")?content.height>180:content.height<140).toBe(true);
+  }finally{app.dispose();}
+ }
+});
+
 test("富预览只在指针抵达时出现，触发器键盘与触控可达",async()=>{
  for(const platform of ["windows","android"] as const){
   const app=await open("./LayerWitness.tsx",{width:640,height:560,platform,host:{params:{interactions:true}}});

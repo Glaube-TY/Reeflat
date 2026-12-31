@@ -12,7 +12,8 @@ export function documentPreview<T>(session:Pick<ViewSession,"protect">,render:(t
  let guard:(()=>Promise<boolean>)|undefined;
  let linked:FormRequest|undefined;
  let intent=0;
- const content=(target:T)=><View style={{width:Math.min(448,windowSize().width-16),height:Math.min(416,windowSize().height*.7),backgroundColor:theme().surface,borderRadius:10,borderWidth:1,borderColor:theme()["border-soft"],overflow:"hidden"}}>
+ const margin=12;
+ const content=(target:T)=><View style={{width:Math.max(0,Math.min(448,windowSize().width-2*margin)),maxHeight:Math.min(416,windowSize().height*.7),backgroundColor:theme().surface,borderRadius:10,borderWidth:1,borderColor:theme()["border-soft"],overflow:"hidden"}}>
   {render(target,save=>guard=save)}
  </View>;
  async function dismiss(){
@@ -31,7 +32,7 @@ export function documentPreview<T>(session:Pick<ViewSession,"protect">,render:(t
    if(!open){if(current()===target)await dismiss();return;}
    if(!activeRequest()&&await dismiss()&&ticket===intent)current.set(target);
   }
-  return <HoverCard placement="right" open={current()===target} openDelay={300} trigger={trigger}
+  return <HoverCard placement="right" margin={margin} open={current()===target} openDelay={300} trigger={trigger}
     onOpenChange={event=>void change(event.open)} popupStyle={{borderRadius:10,boxShadow:theme()["popover-shadow"]}}>
     {current()===target&&content(target)}
    </HoverCard>;

@@ -26,7 +26,7 @@ import {noteMerge} from "../Merge.tsx";
 
 type Compact={id:string;protect:PreviewProtection;open:(id:string)=>Promise<void>};
 export function NotesView(p:ViewProps&{compact?:Compact}){
- const compact=p.compact,zh=p.locale==="zh",t=(key:string,args?:string[])=>translate(p.locale,"notes."+key,args);
+ const compact=p.compact,zh=()=>p.locale==="zh",t=(key:string,args?:string[])=>translate(p.locale,"notes."+key,args);
  const api=createNotesClient(p.session.operation,p.syncPolicy??"local",assetRuntime);
  const width=signal(0),sidebar=signal(244),navigation=signal(false),documentWidth=signal(0),version=signal(0);
  const action=signal<"move"|"delete"|null>(null),merging=signal(false),tagging=signal(false),tag=signal(""),tagError=signal("");
@@ -35,7 +35,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  const refresh=()=>version.set(untracked(version)+1),writable=()=>p.available&&!p.readOnly;
  const visible=()=>p.visible!==false&&p.available;
  const prefs=notePreferences(api,()=>visible()?String(p.contentRevision):undefined);
- const draft=noteDraft(api,writable,t,zh,refresh,()=>navigation.set(false),()=>prefs.values().show_char_count),current=draft.current;
+ const draft=noteDraft(api,writable,t,zh(),refresh,()=>navigation.set(false),()=>prefs.values().show_char_count),current=draft.current;
  const id=signal("");
  effect(()=>id.set(current()?.file.fileId??""));
  const title=()=>String(current()?.note.fields.title??""),icon=()=>current()?.note.fields.icon as string|null??null;
@@ -82,7 +82,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
   const target=prefs.parent(source?parent??null:parent,current()?.note.fields.parentId as string|null??null);
   if(target&&parent===undefined){
    try{await api.children(target);}
-   catch{draft.problem.set(zh?"所在目录已失效，请重新选择。":"Folder unavailable. Choose another folder.");return false;}
+   catch{draft.problem.set(zh()?"所在目录已失效，请重新选择。":"Folder unavailable. Choose another folder.");return false;}
   }
   const created=await draft.create(target,source?String(source.note.fields.title):t("untitled"),source);
   if(created&&alive)titleInput?.focus();
@@ -154,7 +154,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
    if(kind==="rename")titleInput?.focus();else action.set(kind);
   }
   const items:Item[]=favorite||row.conflicted?[{label:t(favorite?.favorite?"removeFromFavorites":"addToFavorites"),disabled:disabled(),press:choose}]:[
-   {label:zh?"收藏状态不可用":"Favorite status unavailable",disabled:true},
+   {label:zh()?"收藏状态不可用":"Favorite status unavailable",disabled:true},
    {label:t("retry"),closeOnSelect:false,press:()=>valid()&&menu(row,update)}];
   items.push({label:t("rename"),disabled:disabled(),press:()=>edit("rename")},{label:t("newChildNote"),disabled:disabled(),press:()=>!disabled()&&create(fileId)},
    {label:t("move"),disabled:disabled(),press:()=>edit("move")},{label:t("delete"),divider:true,danger:true,disabled:disabled(),press:()=>edit("delete")});
@@ -205,17 +205,17 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
  function count(value:number){
   return <View class="flex-row items-center" style={{paddingLeft:20,paddingRight:12,paddingVertical:4,gap:12}}>
    <NoteReferences api={api} fileId={id()} locale={p.locale} touch={touch()} open={open} preview={touch()?undefined:hover?.card}/>
-   <View class="flex-1"/>{prefs.values().show_char_count&&reader.count(value)!==undefined&&<Text style={{fontSize:12,color:theme()["text-muted"]}}>{reader.count(value)} {zh?"字符":"characters"}</Text>}{status()}</View>;
+   <View class="flex-1"/>{prefs.values().show_char_count&&reader.count(value)!==undefined&&<Text style={{fontSize:12,color:theme()["text-muted"]}}>{reader.count(value)} {zh()?"字符":"characters"}</Text>}{status()}</View>;
  }
  const hasDocument=computed(()=>!!id());
- const content=()=><Editor embedded touch={touch()} locale={p.locale} resetToken={id()} label={t("markdownContent")} bind={editor.set}
+ const content=()=><Editor embedded maxRows={compact?12:undefined} touch={touch()} locale={p.locale} resetToken={id()} label={t("markdownContent")} bind={editor.set}
    fontSize={prefs.typography().fontSize} lineHeight={prefs.typography().lineHeight} countEnabled={!compact&&prefs.values().show_char_count}
    stream={reader.stream()} onNavigate={reader.navigate} onWindowEdge={reader.edge} onFind={compact?undefined:reader.find}
    options={compact?{mode:"live",toolbar:false}:undefined} modeTarget={compact?undefined:modes.set} outlineTarget={compact?undefined:outline.set} outlineQuery={query()} onOutlineNavigate={()=>navigation.set(false)}
    status={compact?undefined:status} tools={compact?undefined:resources.tools} readingInset={compact?0:inset()} visible={visible()} count={compact?false:count}
    source={draft.body()} onAdopt={draft.adopt} onDiverge={draft.edit} onChange={draft.edit} onFocusChange={draft.focus} readOnly={controlsDisabled()||!!current()?.window} onCompositionChange={active=>active?draft.composing.set(true):draft.resume()}
    onLink={resources.link} onFiles={resources.files} onSave={draft.save} image={resources.image} onHoverLink={hoverLink} completions={resources.completions}/>;
- if(compact)return <View class="flex-1" style={{padding:16,gap:8}}>
+ if(compact)return <View class="shrink" style={{padding:16,gap:8}}>
   {hasDocument()?<><View role="button" focusable accessibilityLabel={title()} onPress={()=>compact.open(id())} class="flex-row items-center" style={{gap:8,paddingVertical:4}}><DocumentIcon value={icon()}/><Text style={{numberOfLines:1,textOverflow:"ellipsis",flex:1,fontWeight:600,color:theme().text}}>{title()}</Text></View>
    {content()}{(draft.problem()||draft.pending()||current()?.window||p.readOnly)&&status()}</>:draft.problem()?<Button label={t("retry")} press={()=>draft.select(compact.id)}/>:<Text style={{color:theme().text}}>{t("loading2")}</Text>}
  </View>;
@@ -249,7 +249,7 @@ export function NotesView(p:ViewProps&{compact?:Compact}){
       {single()&&<Button variant="icon" icon="reeflat-chevron-left" label={t("noteNavigation")} height={touch()?44:32} width={touch()?44:32} press={()=>void back()}/>}
       {single()?<View class="flex-1"/>:titleRow()}
       {!!p.assistant&&p.available&&!draft.deleted()&&!!current()?.file.revision&&<Button variant="icon" icon="reeflat-assistant" height={touch()?44:32} width={touch()?44:32} label={t("shareWithAssistant")} disabled={draft.pending()||!title().trim()} press={async()=>{const shown=current();if(shown?.file.revision&&!draft.deleted()&&!draft.pending()&&p.available)await p.assistant?.share({pluginKey:"notes",entityId:shown.file.fileId,title:title().slice(0,80)});}}/>}
-      <Button variant="icon" icon="reeflat-search" height={touch()?44:32} width={touch()?44:32} label={zh?"在文档中查找":"Find in document"} press={reader.find}/>
+      <Button variant="icon" icon="reeflat-search" height={touch()?44:32} width={touch()?44:32} label={zh()?"在文档中查找":"Find in document"} press={reader.find}/>
       {modes()?.()}
      </View>
      {single()&&<View class="flex-row items-center">{titleRow()}</View>}

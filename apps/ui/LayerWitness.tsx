@@ -2,6 +2,7 @@ import {FormOutlet,showForm} from "./FormRequests";
 import {Scroll,Text,View,cleanup,host,mount,signal,type ViewRef,type InputRef} from "nsh";
 import {Button,Commands} from "./ShellControls";
 import {documentPreview} from "./DocumentPreview";
+import {Editor} from "./markdown/Editor";
 import {installedTheme} from "./theme-resources";
 import {Input} from "./FormControls";
 import {appearanceTokens,attachAppearance,hostAppearanceStore,type AppearanceSeed} from "./native-appearance";
@@ -22,7 +23,11 @@ function Interactions(){
  const apply=()=>count.set(count()+1);
  const items=()=>[{label:"Refresh",closeOnSelect:false,press:apply},{label:"Apply",press:apply}];
  const workspace=()=>[{label:"Workbench",press:apply}];
- const preview=documentPreview<string>({protect:()=>()=>{}},name=><Text>{"Preview "+name}</Text>);
+ const source=host.params.previewSource;
+ const preview=documentPreview<string>({protect:()=>()=>{}},name=><View testID="preview-content" class="shrink" style={{padding:16,gap:8}}>
+  <Text>{"Preview "+name}</Text>
+  {typeof source==="string"&&<Editor embedded maxRows={12} options={{mode:"live",toolbar:false}} count={false} label="正文" source={source} onChange={()=>{}}/>}
+ </View>);
  let anchor:ViewRef;
  cleanup(host.on("disable",()=>disabled.set(true)));
  return <View class="flex-1" style={{padding:20,gap:10}}>
@@ -34,7 +39,8 @@ function Interactions(){
   <Commands source="panel" items={items} workspace={workspace} locale="en">
    <View role="button" testID="panel" focusable><Text>Panel</Text></View>
   </Commands>
-  {preview.card("Note",<View role="button" testID="note" focusable ref={node=>anchor=node} onPress={()=>void preview.inspect("Note",anchor)}><Text>Note</Text></View>)}
+  {typeof source==="string"&&<View class="flex-1"/>}
+  {preview.card("Note",<View role="button" testID="note" style={{alignSelf:"flex-start"}} focusable ref={node=>anchor=node} onPress={()=>void preview.inspect("Note",anchor)}><Text>Note</Text></View>)}
   <FormOutlet/>
  </View>;
 }

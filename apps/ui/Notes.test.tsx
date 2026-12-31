@@ -12,6 +12,17 @@ import {OperationError} from "../../packages/contracts/src/index";
 import {createNotesClient,isKnownRejection,type NoteRow} from "../../plugins/notes/src/client";
 import {connectView,type Surface} from "./view-host";
 
+test("已打开笔记切换语言时保存状态随即更新",async()=>{
+ const app=await open("./NoteEditorWitness.tsx",{platform:"windows",host:{params:{localized:true},handlers:{}}});
+ try{
+  await app.waitFor("text:已保存");
+  await app.host.send("language","en");await app.waitFor("text:Saved");
+  expect(app.shows("text:已保存")).toBe(false);
+  await app.host.send("language","zh");await app.waitFor("text:已保存");
+  expect(app.shows("text:Saved")).toBe(false);
+ }finally{app.dispose();}
+});
+
 test("资源选择器查看与插入使用独立触控目标",async()=>{
  const app=await open("./NoteEditorWitness.tsx",{width:360,height:620,platform:"android",host:{params:{library:true},handlers:{}}});
  try{

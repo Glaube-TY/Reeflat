@@ -24,11 +24,12 @@ export function Icon(props:{name:string;size?:number;color?:string;builtin?:bool
  return <Image src={source()[props.name as SymbolName]??icons["reeflat-component"]} style={{width:props.size??18,height:props.size??18,tintColor:props.color??theme().text}}/>;
 }
 type ButtonProps={label:string;testID?:string;alignStart?:boolean;disabledColor?:string;press:Action;icon?:SymbolName;trailingIcon?:SymbolName;variant?:"primary"|"danger"|"ghost"|"text"|"icon";busy?:boolean;selected?:boolean;disabled?:boolean;size?:number;fontSize?:number;medium?:boolean;color?:string;height?:number;width?:number;bind?:(node:ViewRef)=>void;focus?:()=>void};
+const iconTooltipStyle=()=>({paddingHorizontal:8,paddingVertical:5,backgroundColor:theme()["menu-bg"],borderRadius:6,borderWidth:1,borderColor:theme()["border-strong"],boxShadow:theme()["menu-shadow"]});
 export function Button(props:ButtonProps){
  const small=()=>props.variant==="icon";
  const paint=computed(()=>buttonPaint(theme(),props));
  const disabled=()=>props.busy||props.disabled;
- return <NativeButton tooltip={small()&&!touch()?<Tooltip style={{paddingHorizontal:8,paddingVertical:5,backgroundColor:theme()["menu-bg"],borderRadius:6,borderWidth:1,borderColor:theme()["menu-border"],boxShadow:theme()["menu-shadow"]}}><Text style={{fontSize:12,color:theme().text}}>{props.label}</Text></Tooltip>:undefined} class={props.alignStart?"flex-row items-center":"flex-row items-center justify-center"} selected={props.selected} busy={props.busy} testID={props.testID??props.label} accessibilityLabel={props.label} disabled={disabled()}
+ return <NativeButton tooltip={small()&&!touch()?<Tooltip style={iconTooltipStyle()}><Text style={{fontSize:12,color:theme().text}}>{props.label}</Text></Tooltip>:undefined} class={props.alignStart?"flex-row items-center":"flex-row items-center justify-center"} selected={props.selected} busy={props.busy} testID={props.testID??props.label} accessibilityLabel={props.label} disabled={disabled()}
   ref={node=>props.bind?.(node)} onFocusIn={props.focus} onPress={()=>{if(!disabled())run(props.press);}} focusVisibleStyle={ring(2)}
   style={{minWidth:touch()?48:undefined,minHeight:touch()?48:undefined,width:props.width??(small()?parseFloat(theme()["icon-button-size"]):undefined),height:props.height??(parseFloat(theme()[small()?"icon-button-size":"control-height"])),paddingHorizontal:small()?0:props.variant==="text"?6:12,borderRadius:parseFloat(theme()["button-radius"]),borderCurve:"continuous",gap:8,flexShrink:0,backgroundColor:paint().background,borderWidth:props.variant?0:1,borderColor:paint().border}}
   hoverStyle={paint().hover}
@@ -95,7 +96,7 @@ export function Commands(props:CommandsProps){
 export function CommandButton(props:{items:()=>Item[];locale:Locale;label:string;icon?:SymbolName;disabled?:boolean;size?:number}){
  return <Commands source="button" items={props.items} locale={props.locale} disabled={props.disabled}>
   <View role="button" testID={props.label} accessibilityLabel={props.label} focusable disabled={props.disabled} focusVisibleStyle={ring(1)}
-   tooltip={touch()?undefined:<Tooltip style={{padding:6,backgroundColor:theme()["menu-bg"],borderRadius:6}}><Text style={{color:theme().text,fontSize:12}}>{props.label}</Text></Tooltip>}
+   tooltip={touch()?undefined:<Tooltip style={iconTooltipStyle()}><Text style={{color:theme().text,fontSize:12}}>{props.label}</Text></Tooltip>}
    class="items-center justify-center" hoverStyle={{backgroundColor:theme()["row-hover-bg"]}} activeStyle={{backgroundColor:theme()["button-active-bg"]}}
    style={{height:touch()?48:props.size??32,width:touch()?48:props.size??32,borderRadius:6}}>
    <Icon name={props.icon??"reeflat-more"} color={theme()["text-secondary"]}/>

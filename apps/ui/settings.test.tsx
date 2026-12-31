@@ -358,6 +358,9 @@ test("Tab 不切分区，系统确认取消后焦点仍在当前设置",async()=
  const {app,writes}=await settingsApp(1280,"maintenance");
  try{
   const tab="id:settings-tab-general";
+  const surface=app.layout("id:settings-surface")!;
+  const backdrop=app.layout("id:dialog-backdrop")!;
+  expect(surface.y*2+surface.height).toBe(backdrop.y*2+backdrop.height);
   const fields=app.layout("id:settings-fields-general")!;
   expect(fields.width).toBe(app.layout("id:settings-content-general")!.width);
   expect(fields.width>app.layout("id:settings-surface")!.width*.6).toBe(true);
@@ -390,6 +393,7 @@ test("本机空间先分析再确认，取消及扫描不完整时不清理",asy
  }finally{app.dispose();}
  const busy=await settingsApp(1280,"maintenance-busy",false,undefined,"en");
  try{
+  expect(busy.app.layout("id:settings-tab-sync")!.width>=192).toBe(true);
   await busy.app.press("id:settings-tab-data");await busy.app.waitFor("id:Analyze local storage");await busy.app.press("id:Analyze local storage");
   await busy.app.waitFor("text:Incomplete scan. Analyze again later.");
   expect(busy.app.shows("text:Some files are in use.")).toBe(true);
@@ -745,6 +749,9 @@ test("助理管理供应商、配置模型、偏好与更换接口的关闭保�
   await app.waitUntil(()=>app.value("id:偏好")==="蓝…蓝");
   await app.keyboard.press("escape");await app.waitUntil(()=>!app.shows("id:assistant-memory"));
   await app.press("id:管理供应商");await app.waitFor("label:选择测试模型");
+  const provider=app.layout("label:供应商配置")!;
+  const parent=app.layout("id:settings-surface")!;
+  expect(Math.abs(provider.y*2+provider.height-parent.y*2-parent.height)<=1).toBe(true);
   await app.press("label:选择测试模型");await app.waitFor("role:adjustable");
   const sliderY=()=>app.layout("role:adjustable")!.y;
   const anchoredY=sliderY();

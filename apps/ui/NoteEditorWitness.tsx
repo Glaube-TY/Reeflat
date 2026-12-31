@@ -2,6 +2,7 @@ import {FormOutlet} from "./FormRequests";
 import {cleanup,host,mount,signal,Text,View} from "nsh";
 import {OperationError} from "../../packages/contracts/src/index";
 import {createNotesClient} from "../../plugins/notes/src/client";
+import {translate} from "../../plugins/notes/i18n/messages.mts";
 import {noteDraft} from "../../plugins/notes/src/draft";
 import {createNote} from "../../plugins/notes/src/markdown";
 import {Editor,type MarkdownHandle} from "./markdown/Editor";
@@ -59,12 +60,14 @@ function Witness(){
   parent=revision++;stored=source;
   return {fileId,requestId,status:"committed",revision,versionId:version()};
  });
- const draft=noteDraft(client,()=>true,key=>key,true,()=>{}),stage=signal(""),ready=signal(false);
+ const locale=signal<"zh"|"en">("zh");
+ const draft=noteDraft(client,()=>true,key=>host.params?.localized?translate(locale(),"notes."+key):key,true,()=>{}),stage=signal(""),ready=signal(false);
  if(host.params?.library){
   const resources=noteResources(client,"en",()=>fileId,markdown=>{stage.set(markdown);return true;},()=>false,async()=>{},()=>true,()=>[]);
   return <View class="flex-1">{resources.tools()}<Text>{stage()}</Text><FormOutlet/></View>;
  }
  let editor:MarkdownHandle;
+ cleanup(host.on("language",value=>locale.set(value==="en"?"en":"zh")));
  cleanup(host.on("focus",()=>editor.navigate(1)));
  void draft.select(fileId).then(()=>{ready.set(true);stage.set("opened");});
  cleanup(host.on("external",async value=>{
@@ -104,7 +107,7 @@ function Witness(){
   const saved=await draft.save(),reopened=await client.read(fileId);
   stage.set([saved,draft.merge(),parent,reopened.note.fields.title,reopened.note.body,draft.current()?.note.body].join("|"));
  }));
- return <View class="flex-1"><Text>{stage()}</Text>
+ return <View class="flex-1"><Text>{stage()}</Text>{host.params?.localized&&<Text>{draft.status()}</Text>}
   {ready()&&<Editor bind={actions=>editor=actions} resetToken={fileId} label="正文" options={{mode:"source"}} source={draft.body()} onAdopt={draft.adopt} onDiverge={draft.edit} onChange={draft.edit} onFocusChange={draft.focus} onCompositionChange={active=>active?draft.composing.set(true):draft.resume()}/>}
  </View>;
 }

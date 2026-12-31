@@ -24,7 +24,7 @@ export function clockLabel(locale:Language,stamp:number){
  const pad=(value:number)=>String(value).padStart(2,"0");
  return locale==="zh"?monthDay(date)+" "+pad(date.getHours())+":"+pad(date.getMinutes()):new Intl.DateTimeFormat("en",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}).format(date);
 }
-export function FeedbackHost(props:{locale:Language;titlebar?:number;mobile?:boolean}){
+export function FeedbackHost(props:{locale:Language;mobile?:boolean}){
  const safe=safeAreaInsets();
  let expanded=false,focused=false;
  effect(()=>{
@@ -33,8 +33,8 @@ export function FeedbackHost(props:{locale:Language;titlebar?:number;mobile?:boo
   const timer=setInterval(()=>feedback.advance(expanded||focused),100);
   return ()=>clearInterval(timer);
  });
- return <Overlay style={{pointerEvents:"box-none",...(props.mobile?{bottom:Math.max(64+safe().bottom,keyboardFrame().height+8)}:{top:(props.titlebar??0)+16}),right:16,width:Math.min(parseFloat(tokens()["toast-width"]),Math.max(0,windowSize().width-32))}}>
-  <ToastStack placement={props.mobile?"bottomRight":"topRight"} motion={feedback.motion} closeOnEscape={false}
+ return <Overlay style={{pointerEvents:"box-none",bottom:props.mobile?Math.max(64+safe().bottom,keyboardFrame().height+8):16,right:16,width:Math.min(parseFloat(tokens()["toast-width"]),Math.max(0,windowSize().width-32))}}>
+  <ToastStack placement="bottomRight" motion={feedback.motion} closeOnEscape={false}
    onExpandedChange={event=>expanded=event.expanded} onFocusIn={()=>focused=true} onFocusOut={()=>focused=false}>
    <Each of={feedback.mounted()} key={entry=>entry.id}>{entry=>{
     const message=()=>entry().key.startsWith("action-")?actionFailureText(props.locale,entry().text):entry().text;

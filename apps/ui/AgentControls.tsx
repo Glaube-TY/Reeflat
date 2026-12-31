@@ -13,7 +13,7 @@ export const heading=(text:string)=><Text style={{fontSize:13,fontWeight:500,col
 export function agentDialog(key:string,title:string,width:number,body:()=>Content,beforeClose:()=>boolean|Promise<boolean>,origin?:ViewRef,focus?:()=>void){
  const size=()=>Math.min(width,windowSize().width-44);
  showForm({key,titlebar:shellTitlebar(),initialFocus:focus,beforeClose,returnFocus:()=>origin?.focus(),content:()=>
-  <View accessibilityLabel={title} style={{width:size(),maxHeight:Math.min(parseFloat(theme()["dialog-max-height"]),windowSize().height*.8,windowSize().height-shellTitlebar()-48),borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"],overflow:"hidden"}}>
+  <View accessibilityLabel={title} style={{width:size(),maxHeight:Math.min(parseFloat(theme()["dialog-max-height"]),windowSize().height*.8,windowSize().height-shellTitlebar()-48),borderRadius:10,borderWidth:1,borderColor:theme().border,backgroundColor:theme()["dialog-bg"],boxShadow:theme()["dialog-shadow"],overflow:"hidden"}}>
    <Scroll smoothWheel style={{flexShrink:1}}><View style={{paddingHorizontal:20,paddingVertical:16,gap:key==="provider-models"?4:key==="assistant-provider"?windowSize().width<=648?6:12:12}}>{body()}</View></Scroll>
   </View>});
 }

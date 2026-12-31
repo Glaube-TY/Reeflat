@@ -206,7 +206,8 @@ test("空列表、一条和一百二十八条长文本恢复项下壳体、设�
     if(count){
      await app.waitFor("id:feedback-action");
      const button=app.layout("id:feedback-action")!;
-     expect(button.height>=44&&(mobile?button.y+button.height<=744:button.y>=Number(desktop)*34)).toBe(true);
+     expect(button.height>=44&&button.y+button.height<=(mobile?744:784)).toBe(true);
+     if(!mobile)expect(button.x>500&&button.y>400).toBe(true);
     }
     const shell=targets.map(measure);
     if(count){

@@ -57,8 +57,9 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
  let back:ViewRef,discard=false,prior=start||"general";
  const focus=()=>{if(activeRequest()?.key==="settings")(detail()?back:nodes.get(selected()||prior))?.focus();};
  const size=settingsWidth;
- const railLimit=()=>Math.max(120,Math.min(360,size()-420));
- const railWidth=()=>narrow()?0:Math.min(width(),railLimit());
+ const railMinimum=()=>narrow()||zh()?120:216;
+ const railLimit=()=>Math.max(railMinimum(),Math.min(360,size()-420));
+ const railWidth=()=>narrow()?0:Math.max(railMinimum(),Math.min(width(),railLimit()));
  const keep=(tab:string)=>["network","sync","api","about"].includes(tab);
  const dirty=(all:boolean)=>[...scope.pending].some(([key,check])=>(all||key===selected()&&!keep(key))&&check());
  const protect=(next:()=>void)=>discardChanges(zh,top,focus,next);
@@ -122,7 +123,7 @@ export function openSettings(options:Omit<SettingsScope,"active"|"select"|"pendi
    <Text role="header" testID="settings-heading" style={{flex:1,fontSize:16,fontWeight:600,color:theme().text}}>{selected()==="sync"&&child()||t(tabs.find(tab=>tab.key===selected())?.title??"settings.settings")}</Text>
   </View>}
   <ResizablePanelGroup class="flex-1" handleAccessibilityLabel={sidebar} handleClass={splitterClass} handleStyle={splitterStyle()}>
-   <ResizablePanel visible={!detail()} fixed={!narrow()} size={narrow()?null:railWidth()} minSize={120} maxSize={narrow()?null:railLimit()} onResize={({size})=>run(navigationWidth.commit(size))}>
+   <ResizablePanel visible={!detail()} fixed={!narrow()} size={narrow()?null:railWidth()} minSize={railMinimum()} maxSize={narrow()?null:railLimit()} onResize={({size})=>run(navigationWidth.commit(size))}>
     <Scroll smoothWheel class="flex-1">{navigation()}</Scroll>
    </ResizablePanel>
    <ResizablePanel minSize={0} visible={!!selected()}>{tabs.map(tab=><Panel tab={tab}/>)}</ResizablePanel>

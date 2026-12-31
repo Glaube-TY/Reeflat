@@ -227,7 +227,7 @@ function StartupScreen() {
       {!!state()&&<><Text role="alert" style={{color:tokens().danger}}>{state()}</Text><Button label={language()==="zh"?"重试":"Retry"} variant="primary" press={start}/></>}
     </View></>}
     </View>
-    <FormOutlet feedback={()=><FeedbackHost mobile={seed().mobile} locale={language()} titlebar={shellTitlebar()}/>}/>
+    <FormOutlet feedback={()=><FeedbackHost mobile={seed().mobile} locale={language()}/>}/>
   </View>;
 }
 mount(StartupScreen);

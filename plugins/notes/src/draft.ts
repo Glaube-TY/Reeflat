@@ -12,7 +12,7 @@ import {noteNameError} from "./paths";
 type Attempt={copy?:OpenNote;requestId:string;before:OpenNote;submitted:OpenNote;creating:boolean};
 type Parked={value:OpenNote;attempt?:Attempt;failedCreation:boolean};
 export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>string,zh:boolean,refresh:()=>void,preview?:()=>void,count?:()=>boolean){
- const current=signal<OpenNote|null>(null),pending=signal(false),status=signal(""),problem=signal(""),titleError=signal(""),deleted=signal(false),merge=signal(false);
+ const current=signal<OpenNote|null>(null),pending=signal(false),statusKey=signal(""),problem=signal(""),titleError=signal(""),deleted=signal(false),merge=signal(false);
  const saving=signal(false),creating=signal(false),reading=signal(false),attempt=signal<Attempt|undefined>(undefined),failedCreation=signal(false),parked=signal(new Map<string,Parked>());
  const composing=signal(false),blocked=signal(false),invalid=signal(false);
  const offered=signal<OpenNote|null>(null);
@@ -44,13 +44,13 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
   clearTimeout(timer);clearTimeout(observeTimer);generation++;conflicts=0;
   offered.set(null);removed=false;
   current.set(value);pending.set(dirty);merge.set(!!value?.conflict);deleted.set(false);attempt.set(undefined);failedCreation.set(false);
-  problem.set("");titleError.set("");invalid.set(false);status.set(t(dirty?"unsaved":"saved"));
+  problem.set("");titleError.set("");invalid.set(false);statusKey.set(dirty?"unsaved":"saved");
  }
  function change(fields:{title?:string;tags?:string[];icon?:string|null},body?:string){
   const before=current();
   if(!before||reading()||turning()||!writable()||deleted()||attempt()&&!attempt()?.creating)return false;
   if(body===before.note.body&&!Object.keys(fields).length)return true;
-  pending.set(true);status.set(t("unsaved"));problem.set("");titleError.set("");
+  pending.set(true);statusKey.set("unsaved");problem.set("");titleError.set("");
   try{
    const note=editDraft(before.note,fields,body??before.note.body);
    const latest=offered();
@@ -92,12 +92,12 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
    if(dirty){merge.set(true);pending.set(true);problem.set(t("mergeRequired"));return false;}
    offered.set(confirmed);
   }else current.set(confirmed);
-  conflicts=0;pending.set(dirty);merge.set(!!canonical.conflict);problem.set("");status.set(t(dirty?"unsaved":"saved"));refresh();
+  conflicts=0;pending.set(dirty);merge.set(!!canonical.conflict);problem.set("");statusKey.set(dirty?"unsaved":"saved");refresh();
   if(dirty)schedule();
   return !dirty&&!canonical.conflict;
  }
  function watch(original:Attempt){
-  attempt.set(original);status.set(t("saveUnconfirmed"));problem.set(t("checkingSaveInputKept"));
+  attempt.set(original);statusKey.set("saveUnconfirmed");problem.set(t("checkingSaveInputKept"));
   clearTimeout(observeTimer);observeTimer=setTimeout(()=>void observe(original),5000);
  }
  async function observe(original:Attempt){
@@ -143,7 +143,7 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
   if(!before||!pending())return true;
   if(!writable()||!before.file.revision||merge()||deleted()||titleError())return false;
   const ticket=generation;
-  saving.set(true);clearTimeout(timer);status.set(t("saving2"));
+  saving.set(true);clearTimeout(timer);statusKey.set("saving2");
   let requestId="",submitted=before;
   try{
    submitted=await api.prepareEdit(before);
@@ -163,12 +163,12 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
   }catch(error){
    if(ticket!==generation)return false;
    const reason=error instanceof WriteAttemptError?error.cause:error;
-   status.set(t("unsaved"));
+   statusKey.set("unsaved");
    if(error instanceof NoteMergeError){merge.set(true);problem.set(t("mergeRequired"));}
    else if(reason instanceof NoteTitleError)titleError.set(titleErrorText(reason.reason,zh));
    else if(error instanceof WriteAttemptError&&["committed","unknown"].includes(error.phase))watch({before,submitted,requestId,creating:false});
    else if(reason instanceof OperationError&&reason.code==="conflict"&&before.window){merge.set(true);problem.set(t("mergeRequired"));}
-   else if(reason instanceof OperationError&&reason.code==="conflict"&&++conflicts<=3){status.set(t("mergingChanges"));schedule(350);}
+   else if(reason instanceof OperationError&&reason.code==="conflict"&&++conflicts<=3){statusKey.set("mergingChanges");schedule(350);}
    else if(reason instanceof OperationError&&reason.code==="not_found"&&await api.currentIsMissing(before.file.fileId).catch(()=>false)){
     if(ticket!==generation||!alive)return false;
     if(composing())removed=true;else markDeleted();
@@ -256,7 +256,7 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
   }catch{problem.set(t("notSavedYourInputIsKeptRetry"));return false;}
   if(source?.window||source&&merge()){
    if(source!==current()||attempt())return false;
-   creating.set(true);status.set(t("saving2"));
+   creating.set(true);statusKey.set("saving2");
    try{
     const result=await api.writeSource(id,requestId,0,initial.note.source,undefined,undefined,source);
     if(result.status!=="committed")throw new WriteAttemptError("unknown",result.status);
@@ -274,7 +274,7 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
    parked.set(new Map(parked()).set(previous.file.fileId,{value:current()!,attempt:attempt(),failedCreation:failedCreation()}));
   }
   if(!alive||composing()||previous&&current()?.file.fileId!==previous.file.fileId)return false;
-  show(initial,true);creating.set(true);status.set(t("saving2"));
+  show(initial,true);creating.set(true);statusKey.set("saving2");
   try{
    const created=source?undefined:await api.create({noteId:id,requestId,title,body:initial.note.body,tags:initial.note.fields.tags as string[],parentId,autoTitle:true});
    const result=created??await api.writeSource(id,requestId,0,initial.note.source,undefined,undefined,source);
@@ -288,7 +288,7 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
   }catch(error){
    if(error instanceof NoteTitleError||error instanceof WriteAttemptError&&["not-submitted","rejected"].includes(error.phase)){
     if(error instanceof NoteTitleError)titleError.set(titleErrorText(error.reason,zh));
-    failedCreation.set(true);problem.set(t("notSavedYourInputIsKeptRetry"));status.set(t("unsaved"));
+    failedCreation.set(true);problem.set(t("notSavedYourInputIsKeptRetry"));statusKey.set("unsaved");
    }else watch({before:initial,submitted:initial,requestId,creating:true});
    return false;
   }finally{creating.set(false);if(!failedCreation()&&pending())schedule();}
@@ -314,7 +314,7 @@ export function noteDraft(api:NotesClient,writable:()=>boolean,t:(name:string)=>
  }
  function resume(){composing.set(false);if(removed)markDeleted();else if(pending())schedule();}
  function resolved(value:OpenNote){show(value,value.note.source!==value.baseline?.source);if(pending())schedule(0);refresh();}
- return {current,creating,reading,turning,move,progress,composing,saving,attempt,status,problem,titleError,deleted,merge,failedCreation,blocked,pending,parked,
+ return {current,creating,reading,turning,move,progress,composing,saving,attempt,status:()=>statusKey()?t(statusKey()):"",problem,titleError,deleted,merge,failedCreation,blocked,pending,parked,
   body:()=>offered()?.note.body??current()?.note.body??"",
   focus:(active:boolean)=>focused=active,
   adopt:(body:string)=>{const next=offered();if(next&&next.note.body===body&&!pending()&&next.file.fileId===current()?.file.fileId)show(next);},

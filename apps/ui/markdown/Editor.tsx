@@ -46,7 +46,7 @@ export type EditorTools={resetToken?:string|number;embedded?:boolean;touch?:bool
  onHoverLink?:(target:string,origin:ViewRef,enter:boolean)=>void};
 export interface SharedEditorProps extends EditorTools {
   stream?:StreamWindow;onWindowEdge?:(edge:"before"|"after",anchor:number)=>void;
-  fontSize?:number;lineHeight?:number;countEnabled?:boolean;onFind?:()=>void;onNavigate?:(absolute:number)=>void;
+  fontSize?:number;lineHeight?:number;maxRows?:number;countEnabled?:boolean;onFind?:()=>void;onNavigate?:(absolute:number)=>void;
   source:string; onChange:(next:string)=>void; label:string;
   onAdopt?:(value:string)=>void;onDiverge?:(local:string,displayed:string,pending:string)=>void;
   onFocusChange?:(focused:boolean)=>void;
@@ -61,6 +61,7 @@ export function Editor(props:SharedEditorProps){
 function EditorDocument(props:SharedEditorProps){
   const text=(key:string)=>translate(props.locale??"en",key);
   const profile=()=>props.profile??"full", toolbar=()=>props.options?.toolbar??profile()!=="input";
+  const sizing=()=>props.maxRows===undefined?"flex-1":"shrink";
   const requested=signal<EditorMode>(profile()==="input"?"source":"live");
   const source=signal(props.source), composition=signal(false), selection=signal<Selection>({anchor:0,head:0});
   const headings=signal(false),draft=sharedDraft(props.source);
@@ -440,7 +441,7 @@ function EditorDocument(props:SharedEditorProps){
     return layout()?.hits.find(item=>item.from<=offset&&offset<item.to);
   }
   function sourceField(){
-    return <Surface class="flex-1" testID="markdown-input" value={document().value} ref={node=>{focusEditor=node;schedule();}}
+    return <Surface class={sizing()} maxRows={props.maxRows} testID="markdown-input" value={document().value} ref={node=>{focusEditor=node;schedule();}}
       readOnly={props.readOnly||mode()==="preview"||!!review()} accessibilityLabel={props.label} placeholder={props.options?.placeholder}
       lineNumbers={false} folding={false} autoClose={false} autoIndent={false} indentGuides={false} activeLine={false}
       highlighting={false} softWrap scrollBeyondLastLine={false} fontFamily={typography().fontFamily} fontSize={typography().fontSize} lineHeight={typography().lineHeight}
@@ -714,7 +715,7 @@ function EditorDocument(props:SharedEditorProps){
       {profile()==="full"&&cell()&&button("reeflat-rename",text("markdown.editCell"),origin=>void tableCellEditor(origin),!editable())}
     </>;
   const keys=["mod+b","mod+i","mod+k","mod+shift+x","mod+s",...props.onFind?["mod+f"]:[],...Array.from({length:7},(_,index)=>"mod+alt+"+index)];
-  return <View class="flex-1" captureKeys={!composition()&&profile()==="full"?keys:[]} onKeyDown={event=>{
+  return <View class={sizing()} captureKeys={!composition()&&profile()==="full"?keys:[]} onKeyDown={event=>{
     const {control,platform,shift,alt,altGraph}=event.modifiers,key=event.key.toLowerCase();
     if(event.isComposing||composition()||event.repeat||altGraph||!(control||platform))return;
     if(profile()!=="full")return;
@@ -732,7 +733,7 @@ function EditorDocument(props:SharedEditorProps){
    }}
    style={{backgroundColor:tokens()["editor-bg"],borderWidth:dragging()?2:props.embedded?0:1,borderColor:dragging()?tokens().accent:tokens().border,borderRadius:props.embedded?0:8,overflow:"hidden"}}>
     {review()&&resolveConflict(review()!)}
-    <View class="flex-1" style={{flexDirection:"column",display:review()?"none":"flex"}}>
+    <View class={sizing()} style={{flexDirection:"column",display:review()?"none":"flex"}}>
     {toolbar()&&!props.embedded&&<View class="flex-row items-center justify-end" style={{gap:4,paddingHorizontal:12,height:40}}>
       {props.headerControls?.()}{props.status?.()}{props.tools?.()}
       {profile()==="full"&&!props.outlineTarget&&button("reeflat-outline",text("markdown.documentOutline"),()=>headings.set(!headings()))}
@@ -741,14 +742,14 @@ function EditorDocument(props:SharedEditorProps){
     </View>}
     {toolbar()&&props.embedded&&profile()==="compact"&&mode()!=="preview"&&<View class="flex-row items-center" style={{gap:2,marginTop:4}}>{toolbarButtons()}</View>}
     {headings()&&outline()}
-    <View class={mode()==="split"?"flex-1 flex-row":"flex-1"} ref={node=>trigger=node} onLayout={event=>{
+    <View class={mode()==="split"?"flex-1 flex-row":sizing()} ref={node=>trigger=node} onLayout={event=>{
       const size=event.bounds.size;
       if(size.width>0&&size.height>0){
         if(width&&width!==size.width)keepPosition();
         width=size.width;
       }
     }} style={{padding:profile()==="compact"&&!props.embedded?12:0,marginHorizontal:mode()==="split"?Math.max(6,(props.readingInset??0)*2-28):props.readingInset??0,overflow:"hidden"}}>
-      <View class="flex-1" testID="markdown-body" style={{flexDirection:"column",display:mode()==="preview"?"none":"flex",paddingTop:profile()==="input"?0:12,paddingLeft:profile()==="full"?14:0}}
+      <View class={sizing()} testID="markdown-body" style={{flexDirection:"column",display:mode()==="preview"?"none":"flex",paddingTop:profile()==="input"?0:12,paddingLeft:profile()==="full"?14:0}}
         {...contact("source")}>{untracked(sourceField)}</View>
       {mode()==="preview"?previewList(false):mode()==="split"&&previewList(true)}
     </View>

@@ -52,15 +52,15 @@ export async function closeForm(request=activeRequest(),reason:"escape"|"outside
   return true;
  }finally{closing.delete(request);}
 }
-type FormOutletProps={feedback?:()=>JSX.Element};
+type FormOutletProps={feedback?:()=>JSX.Element;modalParent?:boolean};
 export function FormOutlet(props:FormOutletProps&{slot?:RequestSlot}){
  const slot=props.slot??primary;
- return <>{slot()&&(slot()!.request.ready?.()??true)?<Presentation request={slot()!.request} child={slot()!.child} feedback={props.feedback}/>:props.feedback?.()}</>;
+ return <>{slot()&&(slot()!.request.ready?.()??true)?<Presentation request={slot()!.request} child={slot()!.child} feedback={props.feedback} modalParent={props.modalParent}/>:props.feedback?.()}</>;
 }
 function Presentation(props:FormOutletProps&{request:FormRequest;child:RequestSlot}){
  const request=props.request;
- const backdrop=()=>({backgroundColor:theme()["dialog-backdrop"],top:request.titlebar??0});
- const content=()=> <>{request.content()}<FormOutlet slot={props.child} feedback={props.feedback}/></>;
+ const backdrop=()=>({backgroundColor:props.modalParent?"transparent":theme()["dialog-backdrop"],top:request.titlebar??0});
+ const content=()=> <>{request.content()}<FormOutlet slot={props.child} feedback={props.feedback} modalParent={props.modalParent||!request.anchor}/></>;
  const cancel=()=>void closeForm(request,"escape");
  if(request.anchor)return <Popover testID={request.key} open anchor={request.anchor} placement={request.side??"bottom"} offset={4} margin={8}
   popupStyle={{borderRadius:parseFloat(theme()["popover-radius"]),boxShadow:theme()["popover-shadow"]}}
@@ -68,7 +68,7 @@ function Presentation(props:FormOutletProps&{request:FormRequest;child:RequestSl
  if(request.sheet)return <Sheet open side={request.sheet} testID={request.key} grabber={false}
   backdropStyle={backdrop()} popupStyle={{paddingTop:(request.titlebar??0)+(request.sheet==="left"?8:0),backgroundColor:theme()["dialog-bg"]}}
   onOpen={request.initialFocus} onOpenChange={event=>{if(!event.open)void closeForm(request,event.reason==="cancel"?"escape":"outside");}}>{content()}</Sheet>;
- return <Dialog testID={request.key} style={{alignItems:"center",justifyContent:"center",paddingTop:request.titlebar??0}} animation="fade" backdropTestID="dialog-backdrop" backdropStyle={backdrop()}
+ return <Dialog testID={request.key} style={{height:"100%",alignItems:"center",justifyContent:"center",paddingTop:request.titlebar??0,pointerEvents:"box-none"}} animation="fade" backdropTestID="dialog-backdrop" backdropStyle={backdrop()}
   closeOnEscape={false} closeOnBackdropPress={false} closeOnSwipe={false} onCancel={cancel}
   onOpen={request.initialFocus} autoFocus={!request.initialFocus}>{content()}</Dialog>;
 }

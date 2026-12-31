@@ -9,7 +9,7 @@ import {findLiteral} from "./document";
 import type {NotesClient,OpenNote} from "./client";
 import type {noteDraft} from "./draft";
 
-export function noteReader(api:NotesClient,draft:ReturnType<typeof noteDraft>,editor:()=>MarkdownHandle|null,show:()=>void,visible:()=>boolean,counting:()=>boolean,zh:boolean,touch:()=>boolean){
+export function noteReader(api:NotesClient,draft:ReturnType<typeof noteDraft>,editor:()=>MarkdownHandle|null,show:()=>void,visible:()=>boolean,counting:()=>boolean,zh:()=>boolean,touch:()=>boolean){
  const current=draft.current,opened=signal(false),query=signal(""),result=signal(""),scanning=signal(false);
  const derived=signal<{note:OpenNote;reader:HeadingReader;points?:number}>();
  let field:InputRef,search:AbortController|undefined,from=0,alive=true;
@@ -35,7 +35,7 @@ export function noteReader(api:NotesClient,draft:ReturnType<typeof noteDraft>,ed
    if(note.note===note.baseline){index.reader=reader;index.points=enabled?points:undefined;index.stale=false;}
    derived.set({note,reader,points:enabled?points:undefined});scanning.set(false);
   }
-  const delay=setTimeout(()=>void derive(value).catch(()=>{if(alive&&!abort.signal.aborted)draft.problem.set(zh?"无法补齐大纲":"Could not finish indexing");}),300);
+  const delay=setTimeout(()=>void derive(value).catch(()=>{if(alive&&!abort.signal.aborted)draft.problem.set(zh()?"无法补齐大纲":"Could not finish indexing");}),300);
   cleanup(()=>{clearTimeout(delay);abort.abort();});
  });
  effect(()=>{
@@ -74,10 +74,10 @@ export function noteReader(api:NotesClient,draft:ReturnType<typeof noteDraft>,ed
   void draft.move(Math.max(0,window.unit+at));
  }
  function status(){
-  if(draft.reading())return (zh?"只读 · 正在加载":"Read only · Loading")+(draft.progress()===null?"":" "+draft.progress()+"%");
-  if(draft.turning())return zh?"正在读取相邻段落":"Reading paragraphs";
-  if(current()?.window)return zh?"超大文档 · 分区只读，可查找定位":"Large document · Read-only ranges, search available";
-  if(scanning()&&!draft.pending())return zh?"正在补齐大纲":"Indexing headings";
+  if(draft.reading())return (zh()?"只读 · 正在加载":"Read only · Loading")+(draft.progress()===null?"":" "+draft.progress()+"%");
+  if(draft.turning())return zh()?"正在读取相邻段落":"Reading paragraphs";
+  if(current()?.window)return zh()?"超大文档 · 分区只读，可查找定位":"Large document · Read-only ranges, search available";
+  if(scanning()&&!draft.pending())return zh()?"正在补齐大纲":"Indexing headings";
   return "";
  }
  function find(){opened.set(true);requestAnimationFrame(()=>{if(alive&&opened())field?.focus();});}
@@ -86,24 +86,24 @@ export function noteReader(api:NotesClient,draft:ReturnType<typeof noteDraft>,ed
   search?.abort();
   if(!active||!needle||draft.composing()||draft.reading())return;
   const abort=new AbortController();
-  search=abort;result.set(zh?"查找中":"Searching");
+  search=abort;result.set(zh()?"查找中":"Searching");
   try{
-   const match=await findLiteral(api.bodyParts(active,abort.signal),needle,from,abort.signal,n=>result.set((zh?"查找中 ":"Searching ")+Math.floor(n/1024)+"k"));
+   const match=await findLiteral(api.bodyParts(active,abort.signal),needle,from,abort.signal,n=>result.set((zh()?"查找中 ":"Searching ")+Math.floor(n/1024)+"k"));
    if(abort.signal.aborted||current()!==active)return;
-   if(match===undefined){result.set(zh?"未找到":"No matches");return;}
+   if(match===undefined){result.set(zh()?"未找到":"No matches");return;}
    result.set(String(match+1));await navigate(match);
    if(alive&&query()===needle&&current()?.file.fileId===active.file.fileId)from=match+needle.length;
-  }catch{if(!abort.signal.aborted)result.set(zh?"查找失败":"Search failed");}
+  }catch{if(!abort.signal.aborted)result.set(zh()?"查找失败":"Search failed");}
  }
  function close(){cancel();opened.set(false);}
  const size=()=>touch()?48:32;
  function bar(){
   return opened()&&<View class="flex-row items-center" style={{paddingHorizontal:12,gap:6}}>
    <Input ref={node=>field=node} value={query()} onChange={event=>{cancel();query.set(event.value);}} onSubmit={next}
-    accessibilityLabel={zh?"查找正文":"Find text"} placeholder={zh?"查找正文":"Find text"} style={{flex:1,minWidth:0}}/>
+    accessibilityLabel={zh()?"查找正文":"Find text"} placeholder={zh()?"查找正文":"Find text"} style={{flex:1,minWidth:0}}/>
    <Text role="status" style={{fontSize:12,color:theme()["text-secondary"]}}>{result()}</Text>
-   <Button variant="icon" icon="reeflat-chevron-down" height={size()} width={size()} label={zh?"下一处":"Find next"} disabled={!query()||draft.reading()} press={next}/>
-   <Button variant="icon" icon="reeflat-close" height={size()} width={size()} label={zh?"关闭查找":"Close search"} press={close}/>
+   <Button variant="icon" icon="reeflat-chevron-down" height={size()} width={size()} label={zh()?"下一处":"Find next"} disabled={!query()||draft.reading()} press={next}/>
+   <Button variant="icon" icon="reeflat-close" height={size()} width={size()} label={zh()?"关闭查找":"Close search"} press={close}/>
   </View>;
  }
  return {bar,find,count,stream,navigate,edge,status};
