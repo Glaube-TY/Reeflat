@@ -16,21 +16,13 @@ import {assistant,assistantRead,assistantDestination,assistantDrawerAvailable,ty
 import {AssistantChat} from "../../plugins/assistant/src/AssistantChat";
 import type {Confirmation,Reference} from "../../plugins/assistant/src/types";
 import {badgeColors,type NoticeRoute} from "./notification-feed";
-import {presentNotificationCenter} from "./Notifications";
+import {bindNotificationActivation,presentNotificationCenter} from "./Notifications";
 import {authorization,warmLayouts,syncAttention,refreshSyncAttention,workbenchReceiver,type Receiver,navigationQueue,confirmSelection,validTarget,allocate,bindSidebar,readWorkbench,transact,type Locale,type Plugin,type Member,type Workbench} from "./workbench";
 
 type Workspace=Workbench["workspaces"][number];
 const sidebarKey="workspace-sidebar";
 const minimumSidebar=192;
 export const sidebarLimit=(available:number)=>Math.min(480,available-589);
-type Activation={deliveryId:string;expiresAt:number;route:NoticeRoute};
-function validNotice(route:NoticeRoute){
- const text=(value:unknown)=>typeof value==="string"&&value.length>0;
- if(route?.center===true&&route.jobId===undefined)return !route.moduleKey&&!route.viewKey&&!route.detail;
- if(!text(route?.jobId))return false;
- return route.center===true?!route.moduleKey&&!route.viewKey&&!route.detail:
-  route.center===undefined&&text(route.moduleKey)&&text(route.viewKey)&&text(route.detail?.operationKey)&&text(route.detail?.entityId);
-}
 export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;registerNotice:(open:(route:NoticeRoute)=>Promise<void>)=>void;appearance:SettingsScope["appearance"];seed:HostSeed;locale:Locale;initial:Workbench;plugins:Plugin[];unread:number}){
  const zh=()=>props.locale==="zh",t=(key:string)=>translate(props.locale,"workbench."+key);
  const snapshots=props.snapshots??workbenchReceiver(props.initial),current=snapshots.current,editing=signal(host.params.action==="edit"),fullscreen=signal(false);
@@ -255,35 +247,10 @@ export function Desktop(props:{snapshots?:Receiver;recovery?:WorkspaceRecovery;r
   if(layer?.key==="notification-center"&&activeRequest()===layer)await closeForm();
  }
  props.registerNotice(openNotice);
- if(props.seed.desktop){
-  const seen=new Set<string>();
-  let chain=Promise.resolve(),queued=0;
-  const acknowledge=(deliveryId:string,status:"opened"|"rejected")=>host.call("notification.ack",JSON.stringify({deliveryId,status})).catch(()=>{});
-  cleanup(host.on("notification.activate",packet=>{
-   if(!alive||typeof packet!=="string"||packet.length>16384)return;
-   let activation:Activation;
-   try{activation=JSON.parse(packet);}catch{return;}
-   const {deliveryId,expiresAt,route}=activation??{};
-   if(typeof deliveryId!=="string"||!/^\d{1,20}$/.test(deliveryId)||seen.has(deliveryId))return;
-   seen.add(deliveryId);
-   if(seen.size>128)seen.delete(seen.values().next().value!);
-   const intent=selectionIntent,access=authorization(),context=current().context;
-   const permitted=()=>alive&&intent===selectionIntent&&authorization()===access&&current().context===context&&Date.now()<expiresAt;
-   if(queued>=16||!Number.isSafeInteger(expiresAt)||!permitted()||!validNotice(route)){
-    void acknowledge(deliveryId,"rejected");return;
-   }
-   queued++;
-   chain=chain.then(async()=>{
-    let status:"opened"|"rejected"="rejected";
-    try{
-     await openNotice(route,permitted);
-     if(permitted())status="opened";
-    }catch(error){if(permitted())run(()=>{throw error;});}
-    finally{queued--;if(alive)void acknowledge(deliveryId,status);}
-   });
-  }));
-  requestAnimationFrame(()=>{if(alive&&(!displayed()||front()?.frameReady()))void host.call("notification.ready",true).catch(()=>{});});
- }
+ if(props.seed.desktop)bindNotificationActivation({
+  open:openNotice,context:()=>current().context,intent:()=>selectionIntent,
+  ready:()=>!displayed()||!!front()?.frameReady(),failed:error=>run(()=>{throw error;})
+ });
  const deliveries=signal<{serial:number;item:Reference}[]>([]),badge=signal(0);
  const ready=()=>assistantDrawerAvailable(props.seed.safeMode,props.plugins);
  let serial=0,leaving=async()=>true,latest=0;

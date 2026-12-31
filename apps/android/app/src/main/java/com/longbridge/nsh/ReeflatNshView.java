@@ -15,6 +15,10 @@ public class ReeflatNshView extends NshView {
         return ((previous ^ current) & Configuration.UI_MODE_NIGHT_MASK) != 0;
     }
 
+    public static String errorSummary(boolean ready, NshAppError error) {
+        return (ready ? "runtime " : "startup ") + error.kind.name() + (error.isFatal() ? " fatal" : " nonfatal");
+    }
+
     @Override protected void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         int previous = uiMode;

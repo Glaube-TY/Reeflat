@@ -33,7 +33,7 @@ final class ReeflatAlarmScheduler {
     private static final long MAX_DELAY = 6 * HOUR;
     private static final long RECEIPT_AGE = 48 * HOUR;
     private static final long TOKEN_AGE = 600_000L;
-    private static final int MAX_SLOTS = 16;
+    private static final int MAX_SLOTS = 2 * 16;
     private static final int MAX_JOBS = 32;
     private static final int MAX_DELIVERIES = 128;
     private static final int MAX_BYTES = 768 * 1024;
@@ -48,8 +48,14 @@ final class ReeflatAlarmScheduler {
 
     static synchronized boolean foreground(Object owner) { return activity.owns(owner); }
 
-    static synchronized void finishHandoff(Object owner, boolean restored) {
-        activity.ready(owner, restored);
+    private static long receiptRevision;
+    record Handoff(String records, long observedAt, long revision) {}
+
+    static synchronized boolean finishHandoff(Context context, Object owner, Handoff snapshot) throws IOException, JSONException {
+        if (snapshot.revision() != receiptRevision) return false;
+        if (snapshot.records() != null) acknowledge(context, snapshot.observedAt());
+        activity.ready(owner, true);
+        return true;
     }
 
     static boolean canScheduleExact(Context context) {
@@ -84,7 +90,7 @@ final class ReeflatAlarmScheduler {
             if (!policy.optBoolean("enabled") || version != policy.optLong("version") ||
                 !hash(plan.getString("spaceId")) || !hash(plan.getString("account"))) return false;
             JSONArray candidates = plan.getJSONArray("slots");
-            if (candidates.length() > 33) return false;
+            if (candidates.length() > MAX_SLOTS) return false;
             JSONObject previous = read(context, PLAN);
             boolean sameScope = scopeMatches(plan, previous);
             if (previous.has("spaceId") && !sameScope) clear(context);
@@ -103,7 +109,7 @@ final class ReeflatAlarmScheduler {
                 JSONArray jobs = candidate.getJSONArray("jobs");
                 if (!hash(key) || !validJobs(jobs) || at >= now + 48 * HOUR) return false;
                 JSONObject retained = existing.get(key);
-                if (freshUntil <= now || at > freshUntil || at <= now && (retained == null || now - at >= MAX_DELAY) ||
+                if (!ReminderWindow.canPublish(now, at, freshUntil, retained != null) ||
                     intersects(jobs, settled)) continue;
                 if (retained != null) {
                     next.put(retained);
@@ -217,35 +223,25 @@ final class ReeflatAlarmScheduler {
         }
     }
 
-    private static final Map<String, Long> pending = new java.util.LinkedHashMap<>();
-
-    static synchronized void activate(String token) {
-        if (pending.size() >= MAX_DELIVERIES && !pending.containsKey(token)) pending.remove(pending.keySet().iterator().next());
-        pending.putIfAbsent(token, android.os.SystemClock.elapsedRealtime() + TOKEN_AGE);
-    }
-
-    static synchronized String[] activations() {
-        long now = android.os.SystemClock.elapsedRealtime();
-        pending.values().removeIf(deadline -> deadline <= now);
-        return pending.keySet().toArray(new String[0]);
-    }
-
-    static synchronized boolean received(String token) {
-        return pending.remove(token) != null;
-    }
-
-    static synchronized void markOpened(Context context, String token) throws IOException, JSONException {
-        JSONArray records = receipts(context, read(context, PLAN));
+    static synchronized String takeClick(Context context, String token) throws IOException, JSONException {
+        JSONObject plan = read(context, PLAN);
+        JSONArray records = receipts(context, plan);
         for (int i = 0; i < records.length(); i++) {
             JSONObject record = records.getJSONObject(i);
             if (!token.equals(record.optString("token"))) continue;
+            long age = System.currentTimeMillis() - record.getLong("deliveredAt");
+            if (record.optBoolean("opened") || age < 0 || age >= TOKEN_AGE || !scopeMatches(plan, record) ||
+                !enabled(context, plan) || plan.getLong("policyVersion") != record.getLong("policyVersion") ||
+                !"accepted".equals(record.getString("outcome"))) throw new IOException();
             record.put("opened", true);
             saveReceipts(context, records);
-            return;
+            record.remove("opened");
+            return record.toString();
         }
+        return null;
     }
 
-    static synchronized String handoff(Context context, Object owner) throws IOException, JSONException {
+    static synchronized Handoff handoff(Context context) throws IOException, JSONException {
         long now = System.currentTimeMillis();
         JSONObject plan = read(context, PLAN);
         JSONArray records = receipts(context, plan);
@@ -256,14 +252,14 @@ final class ReeflatAlarmScheduler {
             JSONObject delivery = new JSONObject(record.toString());
             delivery.remove("opened");
             delivery.remove("slotKey");
-            if (record.optBoolean("opened") || now - record.getLong("deliveredAt") >= TOKEN_AGE) delivery.remove("token");
+            delivery.remove("token");
             result.put(delivery);
         }
-
-        return new JSONObject().put("records", result).toString();
+        String encoded = records.length() == 0 ? null : new JSONObject().put("records", result).toString();
+        return new Handoff(encoded, now, receiptRevision);
     }
 
-    static synchronized void acknowledge(Context context, long observedAt) throws IOException, JSONException {
+    private static void acknowledge(Context context, long observedAt) throws IOException, JSONException {
         JSONObject plan = read(context, PLAN);
         JSONArray records = receipts(context, plan);
         JSONArray retained = new JSONArray();
@@ -377,6 +373,7 @@ final class ReeflatAlarmScheduler {
 
     private static void saveReceipts(Context context, JSONArray records) throws IOException, JSONException {
         write(context, DELIVERIES, new JSONObject().put("format", 1).put("records", records));
+        receiptRevision++;
     }
 
     private static Set<String> settledJobs(JSONObject plan, JSONArray deliveries) throws JSONException {
@@ -455,6 +452,6 @@ final class ReeflatAlarmScheduler {
     }
 
     static void report(Exception error) {
-        Log.w("ReeflatAlarms", "Alarm state could not be confirmed", error);
+        Log.w("ReeflatAlarms", "Alarm state could not be confirmed: " + error.getClass().getSimpleName());
     }
 }

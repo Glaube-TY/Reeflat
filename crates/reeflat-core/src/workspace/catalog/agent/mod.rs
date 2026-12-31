@@ -302,6 +302,7 @@ impl Providers {
             "references.search" => references::search(h, ctx, parse(input)?),
             "sessions.export" => self.export_session(h, ctx, &input),
             "sessions.part" => self.access(h, ctx, |s| s.message_part(&input)),
+            "draft.attach" if input.get("ticket").is_some() => self.attach_selection(h, ctx, input),
             _ if op.starts_with("memory.") => self.memory(h, ctx, op, input),
             _ if op.starts_with("sessions.")
                 || op.starts_with("groups.")

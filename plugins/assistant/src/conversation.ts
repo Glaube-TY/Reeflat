@@ -67,7 +67,7 @@ const extensions:Readonly<Record<string,string>>={
  png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",gif:"image/gif",md:"text/markdown",markdown:"text/markdown",txt:"text/plain",csv:"text/plain",json:"text/plain",log:"text/plain",
 };
 
-type Picked={name:string;size:number;bytes:(start:number,end:number)=>Promise<Uint8Array>};
+type Picked={name:string;size:number}&({ticket:string}|{bytes:(start:number,end:number)=>Promise<Uint8Array>});
 export function attachmentCandidate(file:Picked){
  const name=file.name.trim(),extension=name.split(".").at(-1)?.toLowerCase()??"";
  const mime=Object.hasOwn(extensions,extension)?extensions[extension]:undefined;
@@ -356,16 +356,23 @@ export function conversation(view:{visible:()=>boolean;identity:()=>string;writa
     const initial=draft(),expected={initial,file:attachment};
     let result:Draft|undefined,finalSent=false;
     try{
+     const item=items[index];
      for(let offset=0;offset<label.size;){
       if(!matches(token)||!view.visible()||!view.writable())return;
-      const next=Math.min(offset+49152,label.size),chunk=await items[index].bytes(offset,next);
-      if(chunk.length!==next-offset)throw Error("invalid_attachment");
+      const next="ticket" in item?label.size:Math.min(offset+49152,label.size);
+      let payload:{ticket:string}|{contentBase64:string};
+      if("ticket" in item)payload={ticket:item.ticket};
+      else{
+       const chunk=await item.bytes(offset,next);
+       if(chunk.length!==next-offset)throw Error("invalid_attachment");
+       let binary="";
+       for(let at=0;at<chunk.length;at+=4096)binary+=String.fromCharCode(...chunk.subarray(at,at+4096));
+       payload={contentBase64:btoa(binary)};
+      }
       if(!matches(token)||!view.visible()||!view.writable())return;
       finalSent=next===label.size;
       if(finalSent)pendingAttachment=expected;
-      let binary="";
-      for(let at=0;at<chunk.length;at+=4096)binary+=String.fromCharCode(...chunk.subarray(at,at+4096));
-      const progress=await request<{nextOffset:number;draft?:DraftHeader}>("draft.attach",{sessionId:initial.sessionId,revision:initial.revision,attachment,offset,contentBase64:btoa(binary)});
+      const progress=await request<{nextOffset:number;draft?:DraftHeader}>("draft.attach",{sessionId:initial.sessionId,revision:initial.revision,attachment,offset,...payload});
       if(!matches(token))return;
       if(progress.nextOffset!==next||progress.draft&&!finalSent)throw Error("plugin_outcome_unknown");
       result=progress.draft?await restoreInput(progress.draft,initial.text):undefined;offset=next;

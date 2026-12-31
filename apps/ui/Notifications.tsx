@@ -1,13 +1,62 @@
 import {showForm,closeForm,activeRequest,type FormRequest} from "./FormRequests";
-import {Overlay,lifecycle,Image,Text,safeAreaInsets,keyboardFrame,View,signal,cleanup,windowSize,effect,untracked,type ViewRef} from "nsh";
+import {host,Overlay,lifecycle,Image,Text,safeAreaInsets,keyboardFrame,View,signal,cleanup,windowSize,effect,untracked,type ViewRef} from "nsh";
 import {Button,Toast,ToastStack} from "nsh/base";
 import {StreamList} from "./StreamList";
 import {appearanceTokens as tokens,semanticIcons} from "./native-appearance";
 import {translate,type Language} from "./language";
 import {actionFailureText} from "./feedback-copy";
-import {sessionProjection} from "./workbench";
+import {authorization,sessionProjection} from "./workbench";
 import {touch} from "./FormControls";
 import {createFeedback,notificationCenter,noticeRevision,type Feed,type Notice,type NoticeInvoke,type NoticeRoute} from "./notification-feed";
+
+type Activation={deliveryId:string;expiresAt:number;route:NoticeRoute};
+function validNotice(route:NoticeRoute){
+ const text=(value:unknown)=>typeof value==="string"&&value.length>0;
+ if(route?.center===true&&route.jobId===undefined)return !route.moduleKey&&!route.viewKey&&!route.detail;
+ if(!text(route?.jobId))return false;
+ return route.center===true?!route.moduleKey&&!route.viewKey&&!route.detail:
+  route.center===undefined&&text(route.moduleKey)&&text(route.viewKey)&&text(route.detail?.operationKey)&&text(route.detail?.entityId);
+}
+export function bindNotificationActivation(options:{
+ open:(route:NoticeRoute,permitted:()=>boolean)=>Promise<void>;
+ context:()=>string;intent:()=>number;ready?:()=>boolean;failed:(error:unknown)=>void;
+}){
+  let alive=true;
+  cleanup(()=>{alive=false;});
+  const seen=new Set<string>();
+  let chain=Promise.resolve(),queued=0;
+  const acknowledge=(deliveryId:string,status:"opened"|"rejected")=>host.call("notification.ack",JSON.stringify({deliveryId,status})).catch(()=>{});
+  cleanup(host.on("notification.activate",packet=>{
+   if(!alive||typeof packet!=="string"||packet.length>16384)return;
+   let activation:Activation;
+   try{activation=JSON.parse(packet);}catch{return;}
+   const {deliveryId,expiresAt,route}=activation??{};
+   if(typeof deliveryId!=="string"||!/^\d{1,20}$/.test(deliveryId)||seen.has(deliveryId))return;
+   seen.add(deliveryId);
+   if(seen.size>128)seen.delete(seen.values().next().value!);
+   const intent=options.intent(),access=authorization(),context=options.context();
+   const permitted=()=>alive&&intent===options.intent()&&authorization()===access&&options.context()===context&&Date.now()<expiresAt;
+   if(queued>=16||!Number.isSafeInteger(expiresAt)||!permitted()||!validNotice(route)){
+    void acknowledge(deliveryId,"rejected");return;
+   }
+   queued++;
+   chain=chain.then(async()=>{
+    let status:"opened"|"rejected"="rejected";
+    try{
+     if(!permitted())return;
+     await options.open(route,permitted);
+     if(permitted())status="opened";
+    }catch(error){if(permitted())options.failed(error);}
+    finally{queued--;if(alive)void acknowledge(deliveryId,status);}
+   });
+  }));
+  let ready=false;
+  effect(()=>{
+   if(ready||options.ready&&!options.ready())return;
+   ready=true;
+   requestAnimationFrame(()=>{if(alive)void host.call("notification.ready",true).catch(()=>{});});
+  });
+}
 
 export const feedback=createFeedback();
 const feedNames={pending:"notificationPending",upcoming:"notificationUpcoming",history:"notificationHistory"} as const;
@@ -60,11 +109,20 @@ export function FeedbackHost(props:{locale:Language;mobile?:boolean}){
 }
 type LocateNotice=(jobId:string,permitted?:()=>boolean)=>Promise<void>;
 const centers=new WeakMap<object,LocateNotice>();
+async function mountedNotice<T>(read:()=>T|undefined,check:()=>void){
+ const frameBudget=8;
+ for(let frame=0;frame<=frameBudget;frame++){
+  check();
+  const mounted=read();
+  if(mounted)return mounted;
+  if(frame<frameBudget)await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+ }
+ throw Error("view_unavailable");
+}
 async function locateNotice(entry:object,jobId:string,permitted?:()=>boolean){
- if(!centers.has(entry))await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
- const locate=centers.get(entry);
  const visible=()=>activeRequest()===entry&&(!permitted||permitted());
- if(!locate||!visible())throw Error("cancelled");
+ const locate=await mountedNotice(()=>centers.get(entry),()=>{if(!visible())throw Error("cancelled");});
+ if(!visible())throw Error("cancelled");
  await locate(jobId,visible);
 }
 export async function presentNotificationCenter(options:{locale:Language;trigger?:ViewRef;compact?:boolean;navigate:(route:NoticeRoute)=>Promise<void>;highlight?:string;invoke?:NoticeInvoke;permitted?:()=>boolean}){
@@ -91,41 +149,61 @@ export function NotificationCenter(props:{locale:Language;compact?:boolean;highl
  if(!props.invoke)recent.save(center);
  const history=signal(false),fault=signal(false),busy=signal(false);
  const highlighted=signal("");
- let active=true,revision=0,scroll:((index:number)=>void)|undefined,target:ViewRef|undefined;
+ let active=true,revision=0,locating:number|undefined,scroll:((index:number)=>void)|undefined,target:ViewRef|undefined;
  cleanup(()=>{active=false;revision++;center.cancel();});
  const t=(key:string,args?:readonly(string|number)[])=>translate(props.locale,"workbench."+key,args);
  const button=(label:string,run:()=>void,disabled=false)=><View class="items-center justify-center" style={{minHeight:targetSize(),minWidth:targetSize(),paddingHorizontal:8,borderRadius:parseFloat(tokens()["button-radius"])}} hoverStyle={{backgroundColor:tokens()["row-hover-bg"]}} focusVisibleStyle={outline()} role="button" focusable={!disabled} disabled={disabled} accessibilityLabel={label} onPress={run}><Text style={{fontSize:14,color:disabled?tokens()["text-muted"]:tokens().accent}}>{label}</Text></View>;
  const lanes=():Feed[]=>history()?["history"]:["pending","upcoming"];
- async function refresh(past:boolean){
+ async function refresh(past:boolean,anchor=""){
   const changed=past!==history();
-  const order=++revision;fault.set(false);highlighted.set("");history.set(past);
+  const order=++revision;fault.set(false);highlighted.set(anchor);history.set(past);
+  if(anchor){
+   try{
+    await loadTarget(anchor,()=>{if(!active||order!==revision)throw Error("cancelled");});
+    return;
+   }catch{
+    if(!active||order!==revision)return;
+    highlighted.set("");
+   }
+  }
   try{await Promise.all(lanes().map(feed=>center.list(feed)));}
   catch{if(active&&revision===order)fault.set(true);}
   if(changed&&active&&revision===order)scroll?.(0);
  }
+ async function loadTarget(jobId:string,check:()=>void){
+  const feed=await center.around(jobId,check);
+  check();history.set(feed==="history");highlighted.set(jobId);
+  if(feed!=="history")await center.list(feed==="pending"?"upcoming":"pending");
+  check();
+ }
  async function locate(jobId:string,permitted?:()=>boolean){
   const order=++revision;
   const check=()=>{if(!active||order!==revision||permitted&&!permitted())throw Error("cancelled");};
-  fault.set(false);target=undefined;
+  fault.set(false);locating=order;
   try{
-   const feed=await center.around(jobId,check);
-   check();history.set(feed==="history");highlighted.set(jobId);
-   if(feed!=="history"){
-    const other=feed==="pending"?"upcoming":"pending";
-    if(!center.current(other))await center.list(other);
+   for(let attempt=0;attempt<2;attempt++){
+    const observed=noticeRevision();
+    target=undefined;
+    await loadTarget(jobId,check);
+    await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+    check();
+    const index=cells().findIndex(cell=>cell.notice?.jobId===jobId);
+    if(index<0)throw Error("not_found");
+    scroll?.(index);
+    const selected=await mountedNotice<ViewRef>(()=>target,check);
+    check();
+    if(observed!==noticeRevision())continue;
+    selected.focus();
+    return;
    }
-   check();
-   await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
-   check();
-   const index=cells().findIndex(cell=>cell.notice?.jobId===jobId);
-   if(index<0)throw Error("not_found");
-   scroll?.(index);
-   await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
-   check();
-   const selected=target as ViewRef|undefined;
-   if(!selected)throw Error("view_unavailable");
-   selected.focus();
-  }catch(error){if(active&&order===revision&&(!permitted||permitted()))fault.set(true);throw error;}
+   throw Error("cancelled");
+  }catch(error){
+   if(active&&order===revision&&(!permitted||permitted())){
+    void refresh(history());
+    fault.set(true);
+   }
+   throw error;
+  }finally{if(locating===order)locating=undefined;}
  }
  props.bind?.(locate);
  if(!props.highlight)void refresh(false);
@@ -134,7 +212,7 @@ export function NotificationCenter(props:{locale:Language;compact?:boolean;highl
   const current=noticeRevision();
   if(prior===current)return;
   prior=current;
-  untracked(()=>{if(active)void refresh(history());});
+  untracked(()=>{if(active&&locating!==revision)void refresh(history(),highlighted());});
  });
  async function act(run:()=>Promise<unknown>){
   if(busy())return;busy.set(true);fault.set(false);

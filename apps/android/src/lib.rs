@@ -103,11 +103,14 @@ impl reeflat_core::workspace::catalog::Platform for NotificationBridge {
     fn notify(&self, payload: &Value) -> Result<String> {
         self.invoke("notify", payload)
     }
-    fn alarms(&self, policy: &Value, plan: &Value) -> Result<()> {
-        if self.invoke("schedule", &json!({"policy":policy,"plan":plan}))? == "accepted" {
-            Ok(())
-        } else {
-            Err(UNAVAILABLE)
+    fn alarms(&self, policy: &Value, plan: &Value) -> Result<bool> {
+        match self
+            .invoke("schedule", &json!({"policy":policy,"plan":plan}))?
+            .as_str()
+        {
+            "accepted" => Ok(true),
+            "background" => Ok(false),
+            _ => Err(UNAVAILABLE),
         }
     }
     fn supports(&self, _operation: &str) -> bool {
@@ -392,6 +395,42 @@ pub extern "system" fn Java_app_reeflat_mobile_MainActivity_launcherIcon(
         .flatten()
         .and_then(|s| env.new_string(s).ok())
         .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_reeflat_mobile_MainActivity_notification(
+    mut env: JNIEnv,
+    _: JClass,
+    path: JString,
+    kind: JString,
+    encoded: JString,
+) -> jstring {
+    let dispatch = || -> Option<String> {
+        let path: String = env.get_string(&path).ok()?.into();
+        let kind: String = env.get_string(&kind).ok()?.into();
+        let encoded: String = env.get_string(&encoded).ok()?.into();
+        let active = ACTIVE.lock().ok()?;
+        let owner = active.as_ref().filter(|owner| owner.path == path)?;
+        let route = match kind.as_str() {
+            "handoff" => {
+                let records = serde_json::from_str(&encoded).ok()?;
+                owner.host.android_alarm_reconcile(&records).ok()?;
+                return Some("true".into());
+            }
+            "alarm" => {
+                let receipt = serde_json::from_str(&encoded).ok()?;
+                owner.host.android_alarm_click(&receipt).ok()?
+            }
+            "foreground" => owner.host.android_notification_click(&encoded).ok()?,
+            _ => return None,
+        };
+        Some(route.to_string())
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(dispatch))
+        .ok()
+        .flatten()
+        .and_then(|route| env.new_string(route).ok())
+        .map(|route| route.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
 #[unsafe(no_mangle)]

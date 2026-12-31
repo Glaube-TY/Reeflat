@@ -14,6 +14,7 @@ import org.json.JSONObject;
 
 final class ReeflatNotifications {
     static final String OPEN = BuildConfig.APPLICATION_ID + ".OPEN_NOTIFICATION";
+    static final String CENTER = BuildConfig.APPLICATION_ID + ".NOTIFICATION_CENTER";
     static final String TOKEN = BuildConfig.APPLICATION_ID + ".notification-token";
     private static final String CHANNEL = "reeflat_reminders";
     private final Context context;
@@ -67,9 +68,10 @@ final class ReeflatNotifications {
         JSONObject plan = request.optJSONObject("plan");
         if (plan == null) {
             ReeflatAlarmScheduler.clear(context);
-            return "accepted";
+            return "background";
         }
-        return publishAlarms(plan.toString()) ? "accepted" : "failed";
+        if (!publishAlarms(plan.toString())) return "failed";
+        return alarmsForeground() ? "accepted" : "background";
     }
 
     public boolean publishAlarms(String plan) { return ReeflatAlarmScheduler.publish(context, plan); }
@@ -102,7 +104,8 @@ final class ReeflatNotifications {
         if (paused || !enabled) return "paused";
         try {
             JSONObject payload = new JSONObject(encoded);
-            if (payload.getLong("version") != version || payload.getBoolean("preview") != preview) return "paused";
+            boolean displayTitle = payload.getBoolean("preview");
+            if (payload.getLong("version") != version || displayTitle && !preview) return "paused";
             if (!permission().equals("granted")) return "permission-denied";
             if (!alarmsForeground() || !burst.reserve(SystemClock.elapsedRealtime())) return "deferred";
             if (!claimAlarms(payload.getJSONArray("jobs").toString())) return "paused";
@@ -110,7 +113,7 @@ final class ReeflatNotifications {
             int count = payload.getInt("count");
             if (!token.matches("[A-Za-z0-9_-]{32}") || count < 1 || count > 12) return "failed";
 
-            String title = preview ? payload.getJSONObject("title").getString(chinese(context) ? "zh" : "en") : "Reeflat";
+            String title = displayTitle ? payload.getJSONObject("title").getString(chinese(context) ? "zh" : "en") : "Reeflat";
 
             return post(context, token, count, title);
         } catch (SecurityException error) {
@@ -119,20 +122,44 @@ final class ReeflatNotifications {
             return "failed";
         }
     }
+    private static String tag(String token) {
+        try {
+            byte[] bytes = token.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
+            return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        } catch (java.security.NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    private static PendingIntent activation(Context context, String token, String action) {
+        Intent press = new Intent(context, MainActivity.class)
+            .setAction(action).setData(Uri.fromParts("reeflat-reminder", tag(token), null))
+            .putExtra(TOKEN, token)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(context, 0, press, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    static String token(Intent intent) {
+        String token = intent.getStringExtra(TOKEN);
+        if (!ReminderPresses.valid(token) || !Uri.fromParts("reeflat-reminder", tag(token), null).equals(intent.getData())) return null;
+        intent.removeExtra(TOKEN);
+        return token;
+    }
+
     static String post(Context context, String token, int count, String title) {
         if (!token.matches("[A-Za-z0-9_-]{32}") || count < 1 || count > 32) return "failed";
         boolean zh = chinese(context);
         String summary = zh ? "有 " + count + " 条到期提醒" : count == 1 ? "One reminder is due" : count + " reminders are due";
-        Intent open = new Intent(context, MainActivity.class)
-            .setAction(OPEN).setData(Uri.fromParts("reeflat-reminder", token, null))
-            .putExtra(TOKEN, token)
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        PendingIntent activation = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        var center = new Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(context, R.drawable.ic_stat_reeflat),
+            zh ? "通知中心" : "Notification center", activation(context, token, CENTER)).build();
         Notification.Builder notification = new Notification.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_reeflat).setContentTitle(title).setContentText(summary)
-            .setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(activation);
+            .setLargeIcon(android.graphics.drawable.Icon.createWithResource(context, R.mipmap.ic_launcher))
+            .setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setContentIntent(activation(context, token, OPEN)).addAction(center);
         try {
-            context.getSystemService(NotificationManager.class).notify(token, 1, notification.build());
+            context.getSystemService(NotificationManager.class).notify(tag(token), 1, notification.build());
             return "accepted";
         } catch (SecurityException error) {
             return "permission-denied";
@@ -142,7 +169,7 @@ final class ReeflatNotifications {
     }
 
     static void cancel(Context context, String token) {
-        context.getSystemService(NotificationManager.class).cancel(token, 1);
+        context.getSystemService(NotificationManager.class).cancel(tag(token), 1);
     }
 
 }

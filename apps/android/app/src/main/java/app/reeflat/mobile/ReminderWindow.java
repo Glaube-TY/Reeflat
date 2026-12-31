@@ -30,6 +30,10 @@ final class ReminderWindow {
         return true;
     }
 
+    static boolean canPublish(long now, long at, long freshUntil, boolean retained) {
+        return (at > now || retained) && canRearm(now, at, freshUntil);
+    }
+
     static boolean canRearm(long now, long at, long freshUntil) {
         return now < freshUntil && at <= freshUntil && at > now - 6 * 3600000L && at < now + 48 * 3600000L;
     }

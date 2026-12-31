@@ -100,6 +100,78 @@ pub(super) fn valid(items: &[Attachment]) -> bool {
         .iter()
         .all(|item| item.valid() && ids.insert(&item.id))
 }
+impl Providers {
+    pub(super) fn attach_selection(
+        &self,
+        h: &Host,
+        ctx: &Context,
+        mut input: Value,
+    ) -> Result<Value> {
+        use crate::workspace::attachments::{Content, hex_digest};
+        use std::io::{Cursor, Read};
+        let ticket = input
+            .as_object_mut()
+            .and_then(|fields| fields.remove("ticket"))
+            .ok_or(INVALID)?;
+        require(input.get("contentBase64").is_none(), INVALID)?;
+        input["contentBase64"] = json!("");
+        let request: Chunk = parse(input)?;
+        let attachment = request.attachment;
+        require(
+            request.offset == 0 && request.revision >= 0 && attachment.valid(),
+            INVALID,
+        )?;
+        ctx.check_current().map_err(|_| DENIED)?;
+        let upload = {
+            let stores = h.root.inner.lock().unwrap();
+            stores.check()?;
+            require(!h.closed.load(Ordering::Acquire), DENIED)?;
+            stores.incoming(ticket.as_str().ok_or(INVALID)?)?
+        };
+        require(upload.size == attachment.size as u64, INVALID)?;
+        let mut source: Box<dyn Read + '_> = match &upload.content {
+            Content::Packed(bytes) => Box::new(Cursor::new(bytes)),
+            Content::Staged(stage) => Box::new(open_file(&stage.path.join("content"))?),
+        };
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buffer = vec![0; attachment.size.min(49152 * 16)];
+        let mut offset = 0;
+        loop {
+            let length = buffer.len().min(attachment.size - offset);
+            let parts = &mut buffer[..length];
+            source.read_exact(parts)?;
+            hash.update(parts);
+            let complete = offset + length == attachment.size;
+            if complete {
+                require(
+                    source.read(&mut [0])? == 0 && hex_digest(hash.clone()) == upload.hash,
+                    CONFLICT,
+                )?;
+            }
+            let progress = self.access(h, ctx, |store| {
+                let tx = store.db.unchecked_transaction()?;
+                let mut reply = Value::Null;
+                for bytes in parts.chunks(49152) {
+                    reply = store.append_attachment(
+                        request.session_id.clone(),
+                        request.revision,
+                        attachment.clone(),
+                        offset,
+                        bytes.to_vec(),
+                    )?;
+                    offset += bytes.len();
+                    require(reply["nextOffset"] == offset, CONFLICT)?;
+                }
+                ctx.check_current().map_err(|_| DENIED)?;
+                tx.commit().map_err(|_| UNKNOWN)?;
+                Ok(reply)
+            })?;
+            if complete {
+                return Ok(progress);
+            }
+        }
+    }
+}
 impl Draft {
     fn public(mut self) -> Value {
         self.attachment_contents.clear();
@@ -354,6 +426,16 @@ impl Store<'_> {
             INVALID,
         )?;
         let chunk = STANDARD.decode(content_base64).map_err(|_| INVALID)?;
+        self.append_attachment(session_id, revision, attachment, offset, chunk)
+    }
+    fn append_attachment(
+        &self,
+        session_id: String,
+        revision: i64,
+        attachment: Attachment,
+        offset: usize,
+        chunk: Vec<u8>,
+    ) -> Result<Value> {
         let end = offset.checked_add(chunk.len()).ok_or(INVALID)?;
         require(
             (1..=49152).contains(&chunk.len()) && end <= attachment.size,

@@ -15,7 +15,7 @@ use windows::{
     Foundation::DateTime,
     UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager},
     Win32::{
-        Foundation::{CLASS_E_NOAGGREGATION, E_ACCESSDENIED, E_FAIL, ERROR_NOT_FOUND},
+        Foundation::{CLASS_E_NOAGGREGATION, E_ACCESSDENIED, E_FAIL, ERROR_BUSY, ERROR_NOT_FOUND},
         Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_ToastActivatorCLSID},
         System::{
             Com::{
@@ -44,11 +44,11 @@ use windows::{
             Shell::{
                 FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, PropertiesSystem::IPropertyStore,
                 SHCNE_CREATE, SHCNE_DELETE, SHCNF_FLUSH, SHCNF_PATHW, SHChangeNotify,
-                SHGetKnownFolderPath, SHStrDupW, ShellLink,
+                SHGetKnownFolderPath, SHStrDupW, ShellLink, UrlCreateFromPathW,
             },
         },
     },
-    core::{BOOL, GUID, HSTRING, IUnknown, Interface, PCWSTR, Ref, implement},
+    core::{BOOL, GUID, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref, implement},
 };
 
 pub(super) struct Identity {
@@ -258,10 +258,87 @@ pub(super) fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Open,
+    Center,
+}
+
+fn press(arguments: &str) -> Option<(Action, &str)> {
+    let (action, token) = arguments.split_once(':')?;
+    let action = match action {
+        "open" => Action::Open,
+        "center" => Action::Center,
+        _ => return None,
+    };
+    valid_token(token).then_some((action, token))
+}
+
 fn xml(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn icon_url(profile: &Path) -> Option<String> {
+    use std::io::{Read, Write};
+    let icon = include_bytes!("../../reeflat.ico");
+    let count = u16::from_le_bytes([icon[4], icon[5]]);
+    let entry = icon[6..]
+        .chunks_exact(16)
+        .take(usize::from(count))
+        .find(|entry| entry[0] == 0 && entry[1] == 0)?;
+    let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+    let start = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+    let logo = icon.get(start..start.checked_add(size)?)?;
+    if !logo.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let path = profile.join("notification-logo.png");
+    match std::fs::File::create_new(&path) {
+        Ok(mut file) => file.write_all(logo).ok()?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut existing = Vec::new();
+            std::fs::File::open(&path)
+                .ok()?
+                .take(size as u64 + 1)
+                .read_to_end(&mut existing)
+                .ok()?;
+            if existing != logo {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+    let mut url = [0; 2084];
+    let mut size = url.len() as u32;
+    unsafe {
+        UrlCreateFromPathW(
+            &HSTRING::from(path.as_os_str()),
+            PWSTR(url.as_mut_ptr()),
+            &mut size,
+            0,
+        )
+        .ok()?;
+    }
+    String::from_utf16(&url[..size as usize]).ok()
+}
+
+fn toast_xml(token: &str, title: &str, body: &str, zh: bool, logo: Option<&str>) -> String {
+    let image = logo
+        .map(|url| format!(r#"<image placement="appLogoOverride" src="{}"/>"#, xml(url)))
+        .unwrap_or_default();
+    let label = if zh {
+        "通知中心"
+    } else {
+        "Notification Center"
+    };
+    format!(
+        r#"<toast launch="open:{token}" duration="long"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text>{image}</binding></visual><actions><action content="{label}" arguments="center:{token}"/></actions></toast>"#,
+        xml(title),
+        xml(body)
+    )
 }
 
 static APP: std::sync::OnceLock<(&'static str, PathBuf)> = std::sync::OnceLock::new();
@@ -322,9 +399,13 @@ pub(crate) fn reminder(payload: &Value) -> reeflat_core::workspace::Result<Strin
             return Ok("permission-denied");
         }
         let document = XmlDocument::new()?;
-        document.LoadXml(&HSTRING::from(format!(
-            "<toast launch=\"{token}\" duration=\"long\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{body}</text></binding></visual></toast>",
-            xml(title),
+        let logo = icon_url(profile);
+        document.LoadXml(&HSTRING::from(toast_xml(
+            token,
+            title,
+            &body,
+            zh,
+            logo.as_deref(),
         )))?;
         let toast = ToastNotification::CreateToastNotification(&document)?;
         toast.SetTag(&HSTRING::from(&token[..16]))?;
@@ -359,11 +440,16 @@ impl INotificationActivationCallback_Impl for Activation_Impl {
             return Err(E_ACCESSDENIED.into());
         }
         let app = unsafe { app.to_string()? };
-        let token = unsafe { arguments.to_string()? };
-        if app != self.app || !valid_token(&token) {
+        let arguments = unsafe { arguments.to_string()? };
+        if app != self.app || press(&arguments).is_none() {
             return Err(E_ACCESSDENIED.into());
         }
-        self.clicks.try_send(token).map_err(|_| E_FAIL.into())
+        self.clicks
+            .try_send(arguments)
+            .map_err(|error| match error {
+                std::sync::mpsc::TrySendError::Full(_) => ERROR_BUSY.to_hresult().into(),
+                std::sync::mpsc::TrySendError::Disconnected(_) => E_FAIL.into(),
+            })
     }
 }
 
@@ -409,7 +495,7 @@ pub(super) fn serve(
     }
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
     let _apartment = Apartment;
-    let (sender, clicks) = sync_channel(12);
+    let (sender, clicks) = sync_channel(CAPACITY);
     let factory: IClassFactory = Factory {
         app: identity.app,
         clicks: sender,
@@ -423,22 +509,32 @@ pub(super) fn serve(
             REGCLS_MULTIPLEUSE,
         )?
     };
-    while let Ok(token) = clicks.recv_timeout(Duration::from_secs(6)) {
-        let Some(directory) = workspace(profile, &token) else {
-            continue;
+    let launch = |arguments: String| {
+        let Some(directory) = workspace(profile, &arguments) else {
+            eprintln!("notification unavailable");
+            return;
         };
-        let _ = std::process::Command::new(executable)
-            .args(["--notification-token", &token])
+        if std::process::Command::new(executable)
+            .args(["--notification-token", &arguments])
             .arg("--workspace")
             .arg(directory)
-            .spawn();
+            .spawn()
+            .is_err()
+        {
+            eprintln!("notification launch failed");
+        }
+    };
+    while let Ok(arguments) = clicks.recv_timeout(Duration::from_secs(6)) {
+        launch(arguments);
     }
-    unsafe { CoRevokeClassObject(registration) }
+    unsafe { CoRevokeClassObject(registration)? };
+    clicks.try_iter().for_each(launch);
+    Ok(())
 }
 
-pub(super) fn workspace(profile: &Path, token: &str) -> Option<PathBuf> {
-    if !valid_token(token)
-        || !profile.join("application-settings.sqlite").is_file()
+pub(super) fn workspace(profile: &Path, arguments: &str) -> Option<PathBuf> {
+    let (_, token) = press(arguments)?;
+    if !profile.join("application-settings.sqlite").is_file()
         || !profile.join("workspaces.sqlite").is_file()
     {
         return None;
@@ -454,6 +550,7 @@ pub(super) fn workspace(profile: &Path, token: &str) -> Option<PathBuf> {
         .into_iter()
         .find(|entry| entry.space_id == space && !entry.recovery)
         .map(|entry| entry.path)
+        .filter(|path| path.join("reeflat.json").is_file())
 }
 
 const ACTIVATION_MESSAGE: usize = 0x52464e54;
@@ -473,6 +570,7 @@ enum Phase {
 struct Ticket {
     id: u64,
     token: String,
+    action: Action,
     deadline: Instant,
     phase: Phase,
 }
@@ -481,12 +579,12 @@ struct Inbox {
     pending: VecDeque<Ticket>,
 }
 impl Inbox {
-    fn accept(&mut self, token: &str, now: Instant) -> bool {
-        if !valid_token(token) {
+    fn accept(&mut self, arguments: &str, now: Instant) -> bool {
+        let Some((action, token)) = press(arguments) else {
             return false;
-        }
+        };
         if self.pending.iter().any(|ticket| ticket.token == token) {
-            return true;
+            return false;
         }
         if self.pending.len() == CAPACITY {
             eprintln!("notification queue full");
@@ -496,6 +594,7 @@ impl Inbox {
         self.pending.push_back(Ticket {
             id: self.sequence,
             token: token.into(),
+            action,
             deadline: now + DEADLINE,
             phase: Phase::Queued,
         });
@@ -534,25 +633,29 @@ impl Inbox {
         self.complete(ticket.id, outcome)
     }
 }
-pub(super) fn accept(token: &str) -> bool {
-    INBOX.lock().unwrap().accept(token, Instant::now())
+pub(super) fn accept(arguments: &str) -> bool {
+    INBOX.lock().unwrap().accept(arguments, Instant::now())
 }
 
 pub(super) fn queue(message: LPARAM) -> bool {
     let Some(packet) = (unsafe { (message.0 as *const COPYDATASTRUCT).as_ref() }) else {
         return false;
     };
-    if packet.dwData != ACTIVATION_MESSAGE || packet.cbData != 32 || packet.lpData.is_null() {
+    if packet.dwData != ACTIVATION_MESSAGE
+        || !matches!(packet.cbData, 37 | 39)
+        || packet.lpData.is_null()
+    {
         return false;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(packet.lpData.cast::<u8>(), 32) };
+    let bytes =
+        unsafe { std::slice::from_raw_parts(packet.lpData.cast::<u8>(), packet.cbData as usize) };
     std::str::from_utf8(bytes).is_ok_and(accept)
 }
-pub(super) fn forward(window: HWND, token: &str) -> bool {
+pub(super) fn forward(window: HWND, arguments: &str) -> bool {
     let packet = COPYDATASTRUCT {
         dwData: ACTIVATION_MESSAGE,
-        cbData: token.len() as u32,
-        lpData: token.as_ptr().cast_mut().cast(),
+        cbData: arguments.len() as u32,
+        lpData: arguments.as_ptr().cast_mut().cast(),
     };
     let mut delivered = 0;
     unsafe {
@@ -588,7 +691,11 @@ pub(super) fn resolve(host: &Host, id: u64, token: String) {
     if result["ok"] != true {
         inbox.complete(id, "invalid");
     } else {
-        ticket.phase = Phase::Authorized(result["result"].clone());
+        let route = &result["result"];
+        ticket.phase = Phase::Authorized(match (ticket.action, route["jobId"].as_str()) {
+            (Action::Center, Some(key)) => json!({"center":true,"jobId":key}),
+            _ => route.clone(),
+        });
         notify(OPEN_REMINDER);
     }
 }
@@ -728,10 +835,10 @@ fn activation_queue_is_bounded_and_acks_the_current_delivery_once() {
     };
     assert!(!inbox.accept("invalid", now));
     for key in 0..CAPACITY {
-        assert!(inbox.accept(&format!("{key:032}"), now));
+        assert!(inbox.accept(&format!("open:{key:032}"), now));
     }
-    assert!(inbox.accept(&"0".repeat(32), now));
-    assert!(!inbox.accept(&"b".repeat(32), now));
+    assert!(!inbox.accept(&format!("center:{:032}", 0), now));
+    assert!(!inbox.accept(&format!("open:{:032}", CAPACITY), now));
     let reply = json!({"deliveryId":"1","status":"opened"});
     assert!(!inbox.acknowledge(&reply, now));
     inbox.pending.front_mut().unwrap().phase = Phase::Delivered;
@@ -742,6 +849,15 @@ fn activation_queue_is_bounded_and_acks_the_current_delivery_once() {
     assert!(!inbox.acknowledge(&reply, now));
     assert_eq!(inbox.pending.front().unwrap().id, 2);
     assert_eq!(inbox.pending.len(), CAPACITY - 1);
+    for key in CAPACITY..CAPACITY * 4 {
+        assert!(inbox.accept(&format!("center:{key:032}"), now));
+        assert_eq!(inbox.pending.back().unwrap().action, Action::Center);
+        let ticket = inbox.pending.front_mut().unwrap();
+        ticket.phase = Phase::Delivered;
+        let reply = json!({"deliveryId":ticket.id.to_string(),"status":"opened"});
+        assert!(inbox.acknowledge(&reply, now));
+        assert!(!inbox.acknowledge(&reply, now));
+    }
 }
 #[test]
 fn activation_accepts_only_single_opaque_ticket() {
@@ -753,7 +869,36 @@ fn activation_accepts_only_single_opaque_ticket() {
     ] {
         assert!(!valid_token(invalid));
     }
+    let token = "ABCD_0123456789-abcd_0123456789f";
+    assert_eq!(press(&format!("open:{token}")), Some((Action::Open, token)));
+    assert_eq!(
+        press(&format!("center:{token}")),
+        Some((Action::Center, token))
+    );
+    for invalid in [
+        token.into(),
+        format!("write:{token}"),
+        format!("open:{token}:center"),
+        "center:".into(),
+    ] {
+        assert_eq!(press(&invalid), None);
+    }
     assert_eq!(xml("<Reeflat> & tasks"), "&lt;Reeflat&gt; &amp; tasks");
+}
+
+#[test]
+fn toast_buttons_and_logo_are_local_and_carry_only_the_ticket() {
+    let profile = tempfile::tempdir().unwrap();
+    let logo = icon_url(profile.path()).unwrap();
+    assert!(logo.starts_with("file:///"));
+    assert_eq!(icon_url(profile.path()).unwrap(), logo);
+    let token = "a".repeat(32);
+    let layout = toast_xml(&token, "<任务>", "A & B", true, Some(&logo));
+    assert!(layout.contains(&format!(r#"launch="open:{token}""#)));
+    assert!(layout.contains(&format!(r#"content="通知中心" arguments="center:{token}""#)));
+    assert!(layout.contains(r#"placement="appLogoOverride""#));
+    assert!(layout.contains("&lt;任务&gt;"));
+    assert!(layout.contains("A &amp; B"));
 }
 
 #[cfg(test)]

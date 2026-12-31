@@ -199,6 +199,28 @@ fn notification_desktop_tickets_and_aggregate_do_not_limit_delivery() -> Result<
             deliver(std::slice::from_ref(notice))?;
         }
         deliver(&jobs[36..])?;
+        let token = sync::B64.encode(random_token()?);
+        settings.store_notification_click(
+            &token,
+            &NotificationClick {
+                space: host.space.clone(),
+                generation: host.root.generation().generation,
+                account: account.clone(),
+                jobs: jobs[36..]
+                    .iter()
+                    .map(|row| json!({"jobId":row["jobId"],"state":row["state"]}))
+                    .collect(),
+                version: number(&policy, "version"),
+                expires: ms() + 600_000,
+            },
+        )?;
+        let replay = || {
+            host.notifications(
+                &Context::default(),
+                "platform.notifications.open",
+                &json!({"token":token}),
+            )
+        };
         let payloads = platform.0.lock().unwrap();
         assert_eq!(payloads.len(), 37);
         for toast in payloads.iter() {
@@ -236,7 +258,11 @@ fn notification_desktop_tickets_and_aggregate_do_not_limit_delivery() -> Result<
         assert_eq!(healthy, 60);
         binding.active.store(false, Ordering::Release);
         assert_eq!(pending()?["totalCount"], 0);
+        assert_eq!(replay(), Err(MISSING));
+        assert_eq!(resolve(9), Err(MISSING));
         binding.active.store(true, Ordering::Release);
+        assert_eq!(replay(), Err(MISSING));
+        assert_eq!(resolve(9), Err(MISSING));
         assert_eq!(pending()?["totalCount"], 60);
         let retired = host.bindings.lock().unwrap().remove(binding.key()).unwrap();
         assert_eq!(pending()?["totalCount"], 0);

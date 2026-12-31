@@ -12,7 +12,6 @@ pub(super) struct Reminders {
     totals: Option<NotificationTotals>,
     scans: BTreeMap<(String, String, String), SourceScan>,
     account: String,
-    clicks: BTreeMap<String, (Instant, String, String, String)>,
     fallbacks: BTreeMap<String, (Instant, String, i64)>,
 }
 #[derive(Serialize, Deserialize)]
@@ -25,24 +24,23 @@ struct Policy {
     enabled_at: i64,
 }
 #[derive(Serialize, Deserialize)]
-struct DesktopClick {
+struct NotificationClick {
     space: String,
     generation: String,
     account: String,
-    job: String,
-    state: String,
+    jobs: Vec<Value>,
     version: i64,
     expires: i64,
 }
 
 impl ApplicationSettings {
-    fn store_desktop_click(&self, token: &str, click: &DesktopClick) -> Result<()> {
+    fn store_notification_click(&self, token: &str, click: &NotificationClick) -> Result<()> {
         let tx = self.notification_settings()?.unchecked_transaction()?;
-        tx.execute("DELETE FROM application_settings WHERE setting_key GLOB 'desktop-click/*' AND json_extract(value_json,'$.expires')<=?", [ms()])?;
+        tx.execute("DELETE FROM application_settings WHERE setting_key GLOB 'notification-click/*' AND json_extract(value_json,'$.expires')<=?", [ms()])?;
         tx.execute(
             "INSERT INTO application_settings VALUES(?,?)",
             params![
-                format!("desktop-click/{}", digest(token)),
+                format!("notification-click/{}", digest(token)),
                 serde_json::to_string(click)?
             ],
         )?;
@@ -50,14 +48,14 @@ impl ApplicationSettings {
         Ok(())
     }
 
-    fn desktop_click(db: &Connection, token: &str) -> Result<Option<DesktopClick>> {
-        if !desktop_click_token(token) {
+    fn notification_click(db: &Connection, token: &str) -> Result<Option<NotificationClick>> {
+        if !notification_click_token(token) {
             return Ok(None);
         }
         let stored: Option<String> = db
             .query_row(
                 "SELECT value_json FROM application_settings WHERE setting_key=?",
-                [format!("desktop-click/{}", digest(token))],
+                [format!("notification-click/{}", digest(token))],
                 |row| row.get(0),
             )
             .optional()?;
@@ -67,22 +65,29 @@ impl ApplicationSettings {
     }
 
     pub fn desktop_notification_workspace(&self, token: &str) -> Result<Option<String>> {
-        Ok(Self::desktop_click(self.notification_settings()?, token)?
-            .filter(|click| click.expires > ms())
-            .map(|click| click.space))
+        let policy = self.notification_policy(None)?;
+        Ok(
+            Self::notification_click(self.notification_settings()?, token)?
+                .filter(|click| {
+                    click.expires > ms()
+                        && policy["enabled"] == true
+                        && policy["version"] == click.version
+                })
+                .map(|click| click.space),
+        )
     }
 
-    fn take_desktop_click(
+    fn take_notification_click(
         &self,
         token: &str,
         scope: (&str, &str, &str),
         time: i64,
-    ) -> Result<DesktopClick> {
-        require(desktop_click_token(token), INVALID)?;
+    ) -> Result<NotificationClick> {
+        require(notification_click_token(token), INVALID)?;
         let policy = self.notification_policy(None)?;
         require(policy["enabled"] == true, MISSING)?;
         let tx = self.notification_settings()?.unchecked_transaction()?;
-        let click = Self::desktop_click(&tx, token)?.ok_or(MISSING)?;
+        let click = Self::notification_click(&tx, token)?.ok_or(MISSING)?;
         require(
             click.expires > time
                 && (
@@ -96,7 +101,7 @@ impl ApplicationSettings {
         require(
             tx.execute(
                 "DELETE FROM application_settings WHERE setting_key=?",
-                [format!("desktop-click/{}", digest(token))],
+                [format!("notification-click/{}", digest(token))],
             )? == 1,
             MISSING,
         )?;
@@ -580,53 +585,35 @@ impl Host {
             && self.content_revision(binding.key()) == revision
             && self.policy()? == *policy;
         let result = if current && let Some(platform) = &self.options.platform {
-            if self.options.backend == "windows" {
-                let click = DesktopClick {
-                    space: self.space.clone(),
-                    generation: self.root.generation().generation,
-                    account: account.to_owned(),
-                    job: if aggregate {
-                        String::new()
-                    } else {
-                        string(job, "jobId").to_owned()
-                    },
-                    state: if aggregate {
-                        String::new()
-                    } else {
-                        string(job, "state").to_owned()
-                    },
-                    version: number(policy, "version"),
-                    expires: ms() + 600_000,
-                };
-                if ApplicationSettings::open(&self.options.settings)
-                    .and_then(|settings| settings.store_desktop_click(&token, &click))
-                    .is_err()
-                {
-                    eprintln!("notification route unavailable");
-                }
+            let click = NotificationClick {
+                space: self.space.clone(),
+                generation: self.root.generation().generation,
+                account: account.to_owned(),
+                jobs: rows,
+                version: number(policy, "version"),
+                expires: ms() + 600_000,
+            };
+            if ApplicationSettings::open(&self.options.settings)
+                .and_then(|settings| settings.store_notification_click(&token, &click))
+                .is_ok()
+            {
+                platform
+                    .notify(&payload)
+                    .unwrap_or_else(|_| "unknown".into())
             } else {
-                let mut reminders = self.reminders.lock().unwrap();
-                reminders
-                    .clicks
-                    .retain(|_, (start, _, _, _)| start.elapsed() < Duration::from_secs(600));
-                reminders.clicks.insert(
-                    token.clone(),
-                    (
-                        Instant::now(),
-                        string(job, "jobId").into(),
-                        string(job, "state").into(),
-                        account.to_owned(),
-                    ),
-                );
+                eprintln!("notification route unavailable");
+                "failed".into()
             }
-            platform
-                .notify(&payload)
-                .unwrap_or_else(|_| "unknown".into())
         } else {
             "unavailable".into()
         };
         if result == "deferred" && self.options.backend == "android" {
-            self.reminders.lock().unwrap().clicks.remove(&token);
+            ApplicationSettings::open(&self.options.settings)?
+                .notification_settings()?
+                .execute(
+                    "DELETE FROM application_settings WHERE setting_key=?",
+                    [format!("notification-click/{}", digest(&token))],
+                )?;
             let stores = self.root.inner.lock().unwrap();
             stores.db[3].execute("UPDATE notification_jobs SET delivery_state='none',delivered_at=NULL WHERE job_id=? AND delivery_state='dispatching' AND schedule_generation=?",params![string(job,"jobId"),number(job,"scheduleGeneration")])?;
             return Ok(());
@@ -672,7 +659,6 @@ impl Host {
             if reminders.account == account {
                 None
             } else {
-                reminders.clicks.clear();
                 reminders.fallbacks.clear();
                 reminders.scans.clear();
                 reminders.edits += 1;
@@ -680,11 +666,10 @@ impl Host {
             }
         };
         if let Some(previous) = previous.as_deref()
-            && self.options.backend == "windows"
             && !previous.is_empty()
         {
             ApplicationSettings::open(&self.options.settings)?.notification_settings()?.execute(
-                "DELETE FROM application_settings WHERE setting_key GLOB 'desktop-click/*' AND json_extract(value_json,'$.space')=? AND json_extract(value_json,'$.account')=?",
+                "DELETE FROM application_settings WHERE setting_key GLOB 'notification-click/*' AND json_extract(value_json,'$.space')=? AND json_extract(value_json,'$.account')=?",
                 params![self.space, previous],
             )?;
         }
@@ -710,7 +695,10 @@ impl Host {
                 self.revision.load(Ordering::Acquire) == revision && self.policy()? == policy,
                 CONFLICT,
             )?;
-            platform.alarms(&policy, &plan)?;
+            let foreground = platform.alarms(&policy, &plan)?;
+            if !foreground {
+                return Ok(());
+            }
         }
         if policy["enabled"] != true {
             return Ok(());
@@ -852,6 +840,70 @@ impl Host {
             && job["state"] == state
             && self.accounts.notification_account() == account)
     }
+    fn notification_route(
+        &self,
+        sources: &[Arc<Binding>],
+        key: &str,
+        expected: &str,
+        account: &str,
+    ) -> Result<Value> {
+        let (job, binding) = self.notification_job(sources, key)?;
+        require(self.accounts.notification_account() == account, DENIED)?;
+        if !expected.is_empty() {
+            require(job["state"] == expected, CONFLICT)?;
+            require(
+                job["readAt"].is_null() && job["clearedAt"].is_null(),
+                MISSING,
+            )?;
+        }
+        require(job["scheduleState"] == "planned", MISSING)?;
+        let target = &job["target"];
+        if target.is_null() {
+            return Ok(json!({"center":true,"jobId":key}));
+        }
+        let source = array(&binding.package.manifest, "entitySources")
+            .iter()
+            .find(|s| s["key"] == target["sourceKey"])
+            .ok_or(MISSING)?;
+        self.check_entity(binding, source, string(target, "entityId"))?;
+        require(
+            binding.current() && self.accounts.notification_account() == account,
+            MISSING,
+        )?;
+        let open = &source["open"];
+        Ok(
+            json!({"jobId":key,"moduleKey":binding.key(),"viewKey":open["viewKey"],"detail":{"operationKey":open["operationKey"],"entityId":target["entityId"]}}),
+        )
+    }
+
+    fn clicked_jobs(
+        &self,
+        sources: &[Arc<Binding>],
+        account: &str,
+        jobs: &[Value],
+        version: i64,
+    ) -> Result<Value> {
+        require((1..=32).contains(&jobs.len()), INVALID)?;
+        let mut route = json!({"center":true});
+        for row in jobs {
+            let key = string(row, "jobId");
+            let expected = string(row, "state");
+            require(valid_digest(key) && valid_digest(expected), INVALID)?;
+            let current = self.notification_route(sources, key, expected, account)?;
+            if jobs.len() == 1 {
+                route = current;
+            }
+        }
+        let policy = self.policy()?;
+        require(
+            policy["enabled"] == true
+                && number(&policy, "version") == version
+                && self.accounts.notification_account() == account,
+            MISSING,
+        )?;
+        Ok(route)
+    }
+
     fn notification_action(
         &self,
         ctx: &Context,
@@ -861,14 +913,12 @@ impl Host {
         sources: &[Arc<Binding>],
     ) -> Result<Value> {
         let time = ms();
-        let mut key = string(v, "jobId").to_owned();
-        let mut expected = string(v, "state").to_owned();
-        let mut policy_version = None;
+        let key = string(v, "jobId");
+        let expected = string(v, "state");
         if op.ends_with(".open") {
+            let token = string(v, "token");
             require(
-                shape(v, "", "token jobId")
-                    && key.is_empty() != string(v, "token").is_empty()
-                    && string(v, "token").len() <= 64,
+                shape(v, "", "token jobId") && key.is_empty() != token.is_empty(),
                 INVALID,
             )?;
             require(
@@ -877,73 +927,25 @@ impl Host {
                     && self.options.frontend != "service",
                 DENIED,
             )?;
-            if key.is_empty() && self.options.backend == "windows" {
-                require(ctx.transport.is_empty() && !ctx.external_agent, DENIED)?;
-                let generation = self.root.generation().generation;
-                let click = ApplicationSettings::open(&self.options.settings)?.take_desktop_click(
-                    string(v, "token"),
-                    (&self.space, &generation, account),
-                    time,
-                )?;
-                if click.job.is_empty() && click.state.is_empty() {
-                    require(self.accounts.notification_account() == account, DENIED)?;
-                    return Ok(json!({"center":true}));
-                }
-                key = click.job;
-                expected = click.state;
-                policy_version = Some(click.version);
-            } else if key.is_empty() {
-                let (created, id, state, owner) = self
-                    .reminders
-                    .lock()
-                    .unwrap()
-                    .clicks
-                    .remove(string(v, "token"))
-                    .ok_or(MISSING)?;
-                require(
-                    owner == account && created.elapsed() < Duration::from_secs(600),
-                    MISSING,
-                )?;
-                key = id;
-                expected = state;
+            if !key.is_empty() {
+                return self.notification_route(sources, key, "", account);
             }
+            require(
+                ctx.transport.is_empty()
+                    && !ctx.external_agent
+                    && ctx.agent_provider.is_none()
+                    && matches!(self.options.backend.as_str(), "windows" | "android"),
+                DENIED,
+            )?;
+            let generation = self.root.generation().generation;
+            let click = ApplicationSettings::open(&self.options.settings)?
+                .take_notification_click(token, (&self.space, &generation, account), time)?;
+            return self.clicked_jobs(sources, account, &click.jobs, click.version);
         }
-        let (job, binding) = self.notification_job(sources, &key)?;
+        let (job, _) = self.notification_job(sources, key)?;
         require(self.accounts.notification_account() == account, DENIED)?;
-        require(expected.is_empty() || job["state"] == expected, CONFLICT)?;
-        if op.ends_with(".open") {
-            let check_policy = || -> Result<()> {
-                if let Some(version) = policy_version {
-                    let policy = self.policy()?;
-                    require(
-                        policy["enabled"] == true && number(&policy, "version") == version,
-                        MISSING,
-                    )?;
-                }
-                Ok(())
-            };
-            require(job["scheduleState"] == "planned", MISSING)?;
-            if !job["target"].is_null() {
-                let target = &job["target"];
-                let source = array(&binding.package.manifest, "entitySources")
-                    .iter()
-                    .find(|s| s["key"] == target["sourceKey"])
-                    .ok_or(MISSING)?;
-                self.check_entity(binding, source, string(target, "entityId"))?;
-                require(
-                    binding.current() && self.accounts.notification_account() == account,
-                    MISSING,
-                )?;
-                check_policy()?;
-                let open = &source["open"];
-                return Ok(
-                    json!({"jobId":key,"moduleKey":binding.key(),"viewKey":open["viewKey"],"detail":{"operationKey":open["operationKey"],"entityId":target["entityId"]}}),
-                );
-            }
-            check_policy()?;
-            return Ok(json!({"center":true,"jobId":key}));
-        }
-        require(valid_digest(&expected)&&self.root.inner.lock().unwrap().db[3].execute("UPDATE notification_jobs SET read_at=?,updated_at=? WHERE job_id=? AND schedule_generation=? AND delivery_state NOT IN ('none','dispatching')",params![time,time,key,number(&job,"scheduleGeneration")])?==1,CONFLICT)?;
+        require(job["state"] == expected, CONFLICT)?;
+        require(valid_digest(expected)&&self.root.inner.lock().unwrap().db[3].execute("UPDATE notification_jobs SET read_at=?,updated_at=? WHERE job_id=? AND schedule_generation=? AND delivery_state NOT IN ('none','dispatching')",params![time,time,key,number(&job,"scheduleGeneration")])?==1,CONFLICT)?;
         self.reminders.lock().unwrap().edits += 1;
         self.changed();
         Ok(json!(true))
@@ -1204,7 +1206,7 @@ const PENDING: &str =
 const HISTORY: &str = "delivery_state NOT IN ('none','dispatching') AND (read_at IS NOT NULL OR cleared_at IS NOT NULL)";
 const UPCOMING: &str =
     "schedule_state='planned' AND delivery_state='none' AND fire_at>=?2 AND fire_at<?3";
-fn desktop_click_token(token: &str) -> bool {
+fn notification_click_token(token: &str) -> bool {
     token.len() == 32
         && token
             .bytes()
@@ -1216,24 +1218,150 @@ fn random_token() -> Result<[u8; 24]> {
     getrandom::fill(&mut bytes).map_err(|_| UNAVAILABLE)?;
     Ok(bytes)
 }
+const ALARM_WINDOW_MS: i64 = 15_000;
+const ALARM_DELAY_MS: i64 = 6 * 3_600_000;
+const ALARM_WINDOWS: usize = 16;
+
 fn alarm_slots(space: &str, account: &str, version: i64, jobs: &[Value], now: i64) -> Vec<Value> {
     let mut windows: BTreeMap<i64, Vec<&Value>> = BTreeMap::new();
     for job in jobs {
         let fire = number(job, "fireAt");
-        if job["status"] == "planned" && fire > now && fire < now + 48 * 3600000 {
-            windows.entry(fire / 15000).or_default().push(job);
+        if job["status"] == "planned"
+            && fire > (now - ALARM_DELAY_MS).max(0)
+            && fire < now + 48 * 3600000
+        {
+            windows.entry(fire / ALARM_WINDOW_MS).or_default().push(job);
         }
     }
-    windows.into_values().take(16).map(|mut group|{
+    let mut delayed = 0;
+    let mut future = 0;
+    windows.into_values().filter_map(|mut group|{
         group.sort_by(|a,b|(number(a,"fireAt"),string(a,"jobId")).cmp(&(number(b,"fireAt"),string(b,"jobId"))));
         group.truncate(32);
         let fire=number(group.last().unwrap(),"fireAt");
+        let used = if fire <= now { &mut delayed } else { &mut future };
+        if *used >= ALARM_WINDOWS {
+            return None;
+        }
+        *used += 1;
         let references:Vec<_>=group.iter().map(|job|json!({"jobId":job["jobId"],"state":job["state"]})).collect();
         let key=digest(format!(r#"{{"spaceId":"{space}","account":"{account}","Version":{version},"slotKey":"","fireAt":{fire},"jobs":{}}}"#,json!(references)));
-        json!({"slotKey":key,"fireAt":fire,"jobs":references})
+        Some(json!({"slotKey":key,"fireAt":fire,"jobs":references}))
     }).collect()
 }
 impl Host {
+    fn alarm_space(&self) -> String {
+        digest(format!(
+            "{}:{}:{}",
+            self.space,
+            self.device,
+            self.root.generation().generation
+        ))
+    }
+
+    pub fn android_notification_click(&self, token: &str) -> Result<Value> {
+        require(self.options.backend == "android", DENIED)?;
+        self.notifications(
+            &Context::default(),
+            "platform.notifications.open",
+            &json!({"token":token}),
+        )
+    }
+
+    pub fn android_alarm_click(&self, delivery: &Value) -> Result<Value> {
+        require(self.options.backend == "android", DENIED)?;
+        let account = self.accounts.notification_account();
+        let delivered = number(delivery, "deliveredAt");
+        let time = ms();
+        require(
+            !account.is_empty()
+                && delivery["account"] == digest(&account)
+                && delivery["spaceId"] == self.alarm_space()
+                && delivery["outcome"] == "accepted"
+                && notification_click_token(string(delivery, "token"))
+                && valid_digest(string(delivery, "slotKey"))
+                && delivered > time - 600_000
+                && delivered <= time,
+            MISSING,
+        )?;
+        let version = number(delivery, "policyVersion");
+        let policy = self.policy()?;
+        require(
+            policy["enabled"] == true && number(&policy, "version") == version,
+            MISSING,
+        )?;
+        self.clicked_jobs(
+            &self.bindings_for_notifications(),
+            &account,
+            array(delivery, "jobs"),
+            version,
+        )
+    }
+
+    pub fn android_alarm_reconcile(&self, handoff: &Value) -> Result<()> {
+        require(self.options.backend == "android", DENIED)?;
+        let records = handoff["records"].as_array().ok_or(INVALID)?;
+        require(records.len() <= 128, INVALID)?;
+        let current = self.accounts.notification_account();
+        if records.is_empty() || current.is_empty() {
+            return Ok(());
+        }
+        let policy = self.policy()?;
+        if policy["enabled"] != true {
+            return Ok(());
+        }
+        let account = digest(&current);
+        let space = self.alarm_space();
+        let now = ms();
+        let mut changed = 0;
+        {
+            let stores = self.root.inner.lock().unwrap();
+            stores.check()?;
+            let tx = stores.db[3].unchecked_transaction()?;
+            let mut candidates=tx.prepare_cached(
+                "SELECT payload_hash,schedule_generation FROM notification_jobs WHERE job_id=? AND schedule_state='planned' AND fire_at<=? AND delivery_state IN ('none','dispatching','missed')"
+            )?;
+            let mut delivered=tx.prepare_cached("UPDATE notification_jobs SET delivery_state=?,delivered_at=?,updated_at=? WHERE job_id=?")?;
+            for record in records {
+                let at = number(record, "deliveredAt");
+                let outcome = string(record, "outcome");
+                let jobs = array(record, "jobs");
+                if record["spaceId"] != space
+                    || record["account"] != account
+                    || record["policyVersion"] != policy["version"]
+                    || at > now
+                    || at <= now - 48 * 3600000
+                    || !(1..=32).contains(&jobs.len())
+                    || !matches!(
+                        outcome,
+                        "accepted" | "permission-denied" | "failed" | "unknown"
+                    )
+                {
+                    continue;
+                }
+                for row in jobs {
+                    let key = string(row, "jobId");
+                    let candidate: Option<(String, i64)> = candidates
+                        .query_row(params![key, at], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?;
+                    if let Some((hash, generation)) = candidate
+                        && row["state"] == job_state(key, &hash, generation)
+                    {
+                        changed += delivered.execute(params![outcome, at, now, key])?;
+                    }
+                }
+            }
+            drop(candidates);
+            drop(delivered);
+            tx.commit()?;
+        }
+        if changed > 0 {
+            self.reminders.lock().unwrap().edits += 1;
+            self.changed();
+        }
+        Ok(())
+    }
+
     fn alarm_plan(&self, sources: &[Arc<Binding>], policy: &Value, now: i64) -> Result<Value> {
         let current = self.accounts.notification_account();
         if current.is_empty()
@@ -1243,7 +1371,7 @@ impl Host {
         {
             return Ok(Value::Null);
         }
-        let space = digest(format!("{}:{}", self.space, self.device));
+        let space = self.alarm_space();
         let account = digest(&current);
         let mut jobs = vec![];
         require(sources.iter().all(|source| source.current()), DENIED)?;
@@ -1251,16 +1379,21 @@ impl Host {
         if !active.is_empty() {
             let keys = serde_json::to_string(&active)?;
             let stores = self.root.inner.lock().unwrap();
-            let mut start = now + 1;
-            for _ in 0..16 {
-                let upcoming = Self::due_jobs(&stores.db[3], &keys, start, now + 48 * 3600000)?;
-                let Some(first) = upcoming.first() else { break };
-                start = (number(first, "fireAt") / 15000 + 1) * 15000;
-                jobs.extend(
-                    upcoming
-                        .into_iter()
-                        .take_while(|job| number(job, "fireAt") < start),
-                );
+            let boundary = now / ALARM_WINDOW_MS * ALARM_WINDOW_MS;
+            for (mut start, end, limit) in [
+                (now - ALARM_DELAY_MS + 1, boundary, ALARM_WINDOWS),
+                (boundary, now + 48 * 3600000, ALARM_WINDOWS + 1),
+            ] {
+                for _ in 0..limit {
+                    let window = Self::due_jobs(&stores.db[3], &keys, start, end)?;
+                    let Some(first) = window.first() else { break };
+                    start = (number(first, "fireAt") / ALARM_WINDOW_MS + 1) * ALARM_WINDOW_MS;
+                    jobs.extend(
+                        window
+                            .into_iter()
+                            .take_while(|job| number(job, "fireAt") < start),
+                    );
+                }
             }
         }
         let version = number(policy, "version");
@@ -1296,18 +1429,60 @@ impl Host {
 }
 #[cfg(test)]
 pub(super) fn test_click(host: &Host, job: &Value, elapsed: u64, account: &str) -> Result<Value> {
-    let token = id()?;
-    host.reminders.lock().unwrap().clicks.insert(
-        token.clone(),
-        (
-            Instant::now() - Duration::from_secs(elapsed),
-            string(job, "jobId").into(),
-            string(job, "state").into(),
-            account.into(),
-        ),
-    );
+    let token = sync::B64.encode(random_token()?);
+    let settings = ApplicationSettings::open(&host.options.settings)?;
+    let mut policy = settings.notification_policy(None)?;
+    if policy["enabled"] != true {
+        policy = settings.notification_policy(Some(
+            &json!({"enabled":true,"showPreview":false,"state":policy["state"]}),
+        ))?;
+    }
+    settings.store_notification_click(
+        &token,
+        &NotificationClick {
+            space: host.space.clone(),
+            generation: host.root.generation().generation,
+            account: account.into(),
+            jobs: vec![json!({"jobId":job["jobId"],"state":job["state"]})],
+            version: number(&policy, "version"),
+            expires: ms() + 600_000 - elapsed as i64 * 1000,
+        },
+    )?;
     Ok(json!({"token":token}))
 }
+#[test]
+fn delayed_alarm_keeps_exact_slot_until_timeout_without_displacing_future_jobs() {
+    let start = 30_000_000;
+    let mut jobs = vec![
+        json!({"status":"planned","fireAt":start,"jobId":"first","state":"one"}),
+        json!({"status":"planned","fireAt":start+9000,"jobId":"second","state":"two"}),
+    ];
+    let select = |jobs: &[Value], now| alarm_slots("space", "account", 7, jobs, now);
+    let original = select(&jobs, start - 1);
+    assert_eq!(original.len(), 1);
+    assert_eq!(original, select(&jobs, start + 1));
+    assert_eq!(original, select(&jobs, start + 9_000));
+    assert_eq!(original, select(&jobs, start + 30_000));
+    assert!(select(&jobs, start + 9_000 + ALARM_DELAY_MS).is_empty());
+    jobs[0]["state"] = json!("rescheduled");
+    assert_ne!(
+        original[0]["slotKey"],
+        select(&jobs, start + 30_000)[0]["slotKey"]
+    );
+    jobs[0]["status"] = json!("cancelled");
+    jobs[1]["status"] = json!("cancelled");
+    assert!(select(&jobs, start + 30_000).is_empty());
+    let pending: Vec<_> = (-20_i64..=20)
+        .map(|offset| json!({"status":"planned","fireAt":start+offset*ALARM_WINDOW_MS,"jobId":offset.to_string(),"state":"one"}))
+        .collect();
+    let slots = select(&pending, start);
+    assert_eq!(slots.len(), 2 * ALARM_WINDOWS);
+    assert_eq!(
+        number(&slots[ALARM_WINDOWS], "fireAt"),
+        start + ALARM_WINDOW_MS
+    );
+}
+
 #[test]
 fn alarm_window_and_slot_limits() {
     let cases = [15001, 29999, 30000]
@@ -1352,14 +1527,13 @@ mod tests {
             sync::B64.encode(random_token()?),
         ];
         for (position, token) in tokens.iter().enumerate() {
-            settings.store_desktop_click(
+            settings.store_notification_click(
                 token,
-                &DesktopClick {
+                &NotificationClick {
                     space: "space".into(),
                     generation: "generation".into(),
                     account: "account".into(),
-                    state: "state".into(),
-                    job: format!("reminder-{position}"),
+                    jobs: vec![json!({"jobId":format!("reminder-{position}"),"state":"state"})],
                     version: number(&version, "version"),
                     expires: time + 600_000,
                 },
@@ -1369,7 +1543,11 @@ mod tests {
         let settings = ApplicationSettings::open(folder.path())?;
         let scope = ("space", "generation", "account");
         assert_eq!(settings.desktop_notification_workspace("invalid")?, None);
-        assert!(settings.take_desktop_click("invalid", scope, time).is_err());
+        assert!(
+            settings
+                .take_notification_click("invalid", scope, time)
+                .is_err()
+        );
         assert_eq!(
             settings
                 .desktop_notification_workspace(&tokens[1])?
@@ -1378,31 +1556,33 @@ mod tests {
         );
         assert!(
             settings
-                .take_desktop_click(&tokens[0], ("other", "generation", "account"), time)
+                .take_notification_click(&tokens[0], ("other", "generation", "account"), time)
                 .is_err()
         );
         assert!(
             settings
-                .take_desktop_click(&tokens[0], ("space", "other", "account"), time)
+                .take_notification_click(&tokens[0], ("space", "other", "account"), time)
                 .is_err()
         );
         assert!(
             settings
-                .take_desktop_click(&tokens[0], ("space", "generation", "other"), time)
+                .take_notification_click(&tokens[0], ("space", "generation", "other"), time)
                 .is_err()
         );
         assert_eq!(
-            settings.take_desktop_click(&tokens[1], scope, time)?.job,
+            settings
+                .take_notification_click(&tokens[1], scope, time)?
+                .jobs[0]["jobId"],
             "reminder-1"
         );
         assert!(
             settings
-                .take_desktop_click(&tokens[1], scope, time)
+                .take_notification_click(&tokens[1], scope, time)
                 .is_err()
         );
         assert!(
             settings
-                .take_desktop_click(&tokens[0], scope, time + 600_000)
+                .take_notification_click(&tokens[0], scope, time + 600_000)
                 .is_err()
         );
         let version = settings.notification_policy(None)?;
@@ -1411,10 +1591,91 @@ mod tests {
         })))?;
         assert!(
             settings
-                .take_desktop_click(&tokens[0], scope, time)
+                .take_notification_click(&tokens[0], scope, time)
                 .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn android_alarm_notification_reconciles_once_and_fences_scope() -> Result<()> {
+        use super::super::tests::services::with_services;
+        with_services(|host, _, _, _| {
+            let account = id()?;
+            host.accounts.test_account(&account);
+            let settings = ApplicationSettings::open(&host.options.settings)?;
+            let disabled = settings.notification_policy(None)?;
+            let policy = settings.notification_policy(Some(
+                &json!({"enabled":true,"showPreview":false,"state":disabled["state"]}),
+            ))?;
+            host.notification_tick()?;
+            let binding = host.binding("tasks")?;
+            let at = time::OffsetDateTime::now_utc()
+                .replace_nanosecond(0)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+                .replace('Z', ".000Z");
+            let now = ms();
+            let job = {
+                let stores = host.root.inner.lock().unwrap();
+                let db = &stores.db[3];
+                let notice = json!({"id":id()?,"occurrenceKey":"one","fireAt":at,"title":{"zh":"出发","en":"Leave"},"body":{"zh":"","en":""}});
+                reconcile_page(
+                    db,
+                    &binding.installation,
+                    "tasks",
+                    "ordinary",
+                    &[notice],
+                    now,
+                    None,
+                    None,
+                )?;
+                let mut query =
+                    db.prepare("SELECT * FROM notification_jobs WHERE installation_id=?")?;
+                let mut rows = query.query([&binding.installation])?;
+                Host::decode_job(rows.next()?.unwrap())?
+            };
+            let delivery = json!({"spaceId":host.alarm_space(),"account":digest(&account),"policyVersion":policy["version"],"deliveredAt":now,"outcome":"accepted","token":sync::B64.encode(random_token()?),"slotKey":digest("slot"),"jobs":[{"jobId":job["jobId"],"state":job["state"]}]});
+            let write =
+                |delivery: &Value| host.android_alarm_reconcile(&json!({"records":[delivery]}));
+            let state = || {
+                host.notification_job(&host.bindings_for_notifications(), string(&job, "jobId"))
+                    .map(|(job, _)| job)
+            };
+            for (key, value) in [
+                ("spaceId", json!(digest("other"))),
+                ("account", json!(digest("stale"))),
+                ("policyVersion", json!(0)),
+                ("deliveredAt", json!(now - 49 * 3_600_000)),
+            ] {
+                let mut denied = delivery.clone();
+                denied[key] = value;
+                write(&denied)?;
+                assert_eq!(host.android_alarm_click(&denied), Err(MISSING));
+            }
+            let mut stale = delivery.clone();
+            stale["jobs"][0]["state"] = json!(digest("stale"));
+            write(&stale)?;
+            assert_eq!(host.android_alarm_click(&stale), Err(CONFLICT));
+            assert_eq!(state()?["deliveryState"], "none");
+            write(&delivery)?;
+            let edits = host.reminders.lock().unwrap().edits;
+            write(&delivery)?;
+            assert_eq!(edits, host.reminders.lock().unwrap().edits);
+            let accepted = state()?;
+            assert_eq!(accepted["deliveryState"], "accepted");
+            assert_eq!(accepted["scheduleState"], "planned");
+            assert!(accepted["clearedAt"].is_null());
+            assert_eq!(
+                host.android_alarm_click(&delivery),
+                Ok(json!({"center":true,"jobId":job["jobId"]}))
+            );
+            binding.active.store(false, Ordering::Release);
+            assert_eq!(host.android_alarm_click(&delivery), Err(MISSING));
+            binding.active.store(true, Ordering::Release);
+            Ok(())
+        })
     }
 
     #[test]
@@ -1489,8 +1750,9 @@ mod tests {
             assert_eq!(open(invalid.clone()), Err(CONFLICT));
             assert_eq!(open(invalid), Err(MISSING));
             let current = ticket(0, &owner)?;
-            assert_eq!(open(current.clone())?, route);
-            assert_eq!(open(current), Err(MISSING));
+            let token = string(&current, "token");
+            assert_eq!(host.android_notification_click(token)?, route);
+            assert_eq!(host.android_notification_click(token), Err(MISSING));
             view_call(
                 api,
                 &tasks,

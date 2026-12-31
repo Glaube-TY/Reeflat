@@ -156,6 +156,7 @@ async function fixture(lost=false,attachmentReply?:"missing"|"unconfirmed",enabl
  const snapshot=(text="",state="running")=>({runId,sessionId:session.id,state,sequence:0,text,...(liveTool?{steps:[{id:"public",kind:"tool",tool:"notes_read",state:"completed",startedAtMs:1,durationMs:12,count:1,hasCount:true}]}:{})});
  const app=await open("./App.tsx",{width:1100,height:760,platform:"windows",clock:holdPrevious?{}:undefined,host:{handlers:{
   ready:()=>JSON.stringify({desktop:true,safe:true,safeMode:false,language:"en",mode:"light",spaceName:"Synthetic"}),
+  "attachment.pick":()=>JSON.stringify([{name:"sample.txt",size:"70112",hash:"f".repeat(64),ticket:"local-selection"}]),
   "window.control":()=>JSON.stringify({focused:true,maximized:false,fullscreen:false}),
   "window.retire":()=>true,
   command:(packet:unknown)=>{
@@ -204,7 +205,7 @@ async function fixture(lost=false,attachmentReply?:"missing"|"unconfirmed",enabl
    }
    if(name==="platform.agent.draft.save"){draft={...input,revision:input.revision+1};result=draft;}
    if(name==="platform.agent.draft.attach"){
-    const end=input.offset+atob(input.contentBase64).length;
+    const end=input.ticket==="local-selection"?70112:input.offset+atob(input.contentBase64).length;
     if(end===input.attachment.size){
      draft={...draft,revision:Number(draft.revision)+1,attachments:[...((draft.attachments??[]) as object[]),input.attachment]};
      if(attachmentReply==="unconfirmed")return JSON.stringify({id,ok:false,code:"plugin_outcome_unknown"});
@@ -413,11 +414,10 @@ test("模型未启用仍可将附件放入草稿；末片回包缺失则查原�
  try{
   await app.press("label:AI assistant");await app.waitFor("id:assistant-input");
   await app.type("id:assistant-input","合成正文");
-  app.onPick(()=>[{name:"sample.txt",type:"text/plain",data:new TextEncoder().encode("v".repeat(70112))}]);
   await app.press("label:Add attachments");await app.waitFor("label:Remove attachment sample.txt");
   const writes=calls.filter(row=>row.name==="platform.agent.draft.attach");
-  expect(writes.map(row=>row.input.offset)).toEqual([0,49152]);
-  expect(calls.slice(calls.indexOf(writes[1])+1).some(row=>row.name==="platform.agent.draft.read"&&row.input.id==="")).toBe(true);
+  expect(writes.map(row=>[row.input.offset,row.input.ticket,"contentBase64" in row.input])).toEqual([[0,"local-selection",false]]);
+  expect(calls.slice(calls.indexOf(writes[0])+1).some(row=>row.name==="platform.agent.draft.read"&&row.input.id==="")).toBe(true);
   expect(app.value("id:assistant-input")).toBe("合成正文");
   expect(calls.filter(row=>row.name==="platform.agent.run.start").length).toBe(0);
  }finally{app.dispose();}

@@ -2,6 +2,8 @@ import {Commands,Button} from "../ShellControls";
 import {showForm,showChoices} from "../FormRequests";
 import { fontScale, keymap, List, computed, untracked, Image, View, Text, Scroll, signal, effect, cleanup, type ViewRef, type ListRef } from "nsh";
 import {Editor as Surface,type EditorChange,type EditorRef,type TextViewImage} from "nsh/base";
+import {fileDropTarget,clipboardPicture,needsPicker} from "../FileInput";
+import {feedback} from "../Notifications";
 import {documentText} from "./session";
 import {livePreview,toggleTask} from "./live";
 import {Input,Switch} from "../FormControls";
@@ -488,7 +490,7 @@ function EditorDocument(props:SharedEditorProps){
         }else if(item.link)props.onLink?.(item.link,item.wiki);
       }}
       onPaste={({files,uris,tooLarge})=>{
-        if(editable()&&(files.length||tooLarge.length||uris.length))props.onFiles?.(files,!files.length&&!!uris.length,!!tooLarge.length);
+        if(canAttach()&&(files.length||tooLarge.length||uris.length))props.onFiles?.(files,!files.length&&!!uris.length,!!tooLarge.length||needsPicker(files));
       }}
       onChange={capture()}
       onSelectionChange={event=>{
@@ -546,12 +548,26 @@ function EditorDocument(props:SharedEditorProps){
     {label:text("markdown.indent"),icon:"reeflat-arrow-up-wide-narrow",run:()=>apply(indentLines(source(),selection(),false))},
     {label:text("markdown.outdent"),icon:"reeflat-arrow-up-wide-narrow",run:()=>apply(indentLines(source(),selection(),true))},
   ];
+  const canAttach=()=>alive&&props.visible!==false&&!!props.onFiles&&editable();
+  const dropTarget=fileDropTarget(()=>props.locale??"en",canAttach,(files,pick)=>props.onFiles?.(files,pick,false),()=>props.resetToken);
+  async function pastePicture(){
+    if(!canAttach())return;
+    const before=revision,document=props.resetToken,cursor=selection();
+    const valid=()=>canAttach()&&document===props.resetToken&&before===revision&&cursor===selection();
+    try{
+      const file=await clipboardPicture();
+      if(!valid())return;
+      if(file)props.onFiles?.([file],false,false);
+      else feedback.show(text("markdown.emptyClipboard"),{tone:"warning"});
+    }catch{if(valid())feedback.show(text("markdown.invalidClipboard"),{tone:"error"});}
+  }
   const insert=():Action[]=>{
    const column=text("markdown.column1"), title=text("markdown.column2"), phrase=text("markdown.text2");
    return [
     {label:text("markdown.codeBlock"),icon:"reeflat-square-code",run:()=>apply(fence(source(),selection()))},
     {label:text("markdown.table"),icon:"reeflat-table",disabled:literal(),run:()=>apply(insertBlock(source(),selection(),"| "+column+" | "+title+" |\n| --- | --- |\n| "+phrase+" | "+phrase+" |",2,column.length))},
     {label:text("markdown.horizontalRule"),icon:"reeflat-minus",disabled:literal(),run:()=>apply(insertBlock(source(),selection(),"---"))},
+    ...props.onFiles?[{label:text("markdown.pastePicture"),icon:"reeflat-image" as const,disabled:literal(),run:()=>void pastePicture()}]:[],
     {label:text("markdown.webImage"),icon:"reeflat-image",disabled:literal(),run:()=>apply(link(source(),selection(),"",true,text("markdown.imageDescription")))},
     {label:text("markdown.footnote"),icon:"reeflat-notes",disabled:literal(),run:()=>apply(footnote(source(),Math.max(selection().anchor,selection().head)))},
    ];
@@ -634,7 +650,7 @@ function EditorDocument(props:SharedEditorProps){
     if(!valid()||!found.length)return;
     await menu(found.map(item=>({label:item.label,run:()=>{if(alive&&props.visible!==false&&ticket===revision&&selection()===cursor&&editable())apply(chooseWiki(snapshot,cursor.head,item.target));}})),origin);
   }
-  const folded=signal(new Set<number>()),dragging=signal(false);
+  const folded=signal(new Set<number>());
   const all=computed(()=>{
     const outline=props.stream?.headings;
     return outline?outline.map((heading,i)=>({...heading,id:heading.from,children:!!outline[i+1]&&outline[i+1].level>heading.level})):directory().headings();
@@ -746,13 +762,8 @@ function EditorDocument(props:SharedEditorProps){
     if(alt&&!shift&&/^[0-6]$/.test(key))apply(key==="0"&&literal()?fence(source(),selection()):headingLevel(source(),selection(),Number(key)));
     else if(!alt&&!shift&&key==="k")apply(link(source(),selection(),"",false,text("markdown.linkText")));
     else if(!alt&&(!shift&&(key==="b"||key==="i")||shift&&key==="x"))apply(toggleFormat(source(),selection(),key==="b"?"bold":key==="i"?"italic":"strike"));
-   }} onFileDragEnter={()=>dragging.set(!!props.onFiles&&editable())} onFileDragLeave={()=>dragging.set(false)}
-   onFileDrop={event=>{
-    dragging.set(false);if(!props.onFiles||!editable())return;
-    const files=event.files.flatMap(item=>item.status==="read"&&item.file&&item.file.size>0&&(item.size===0||item.size===item.file.size)?[item.file]:[]);
-    props.onFiles(files,!files.length&&!!event.uris.length,event.files.length!==files.length);
-   }}
-   style={{backgroundColor:tokens()["editor-bg"],borderWidth:dragging()?2:props.embedded?0:1,borderColor:dragging()?tokens().accent:tokens().border,borderRadius:props.embedded?0:8,overflow:"hidden"}}>
+   }} {...dropTarget.events}
+   style={{backgroundColor:tokens()["editor-bg"],borderWidth:props.embedded?0:1,borderColor:tokens().border,borderRadius:props.embedded?0:8,overflow:"hidden"}}>
     {review()&&resolveConflict(review()!)}
     <View class={sizing()} style={{flexDirection:"column",display:review()?"none":"flex"}}>
     {toolbar()&&!props.embedded&&<View class="flex-row items-center justify-end" style={{gap:4,paddingHorizontal:12,height:40}}>
@@ -779,5 +790,6 @@ function EditorDocument(props:SharedEditorProps){
       <View class="flex-row flex-wrap items-center justify-center" style={{gap:2,minHeight:41,borderTopWidth:1,borderColor:tokens()["border-soft"]}}>{toolbarButtons()}</View>)}
     {props.count?props.count(count()):showCount()&&<Text style={{textAlign:"right",height:22,paddingRight:12,fontSize:12,color:tokens()["text-muted"]}}>{count()} {text("markdown.characters")}</Text>}
     </View>
+    {dropTarget.overlay()}
   </View>;
 }

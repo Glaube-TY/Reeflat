@@ -4,7 +4,7 @@ import {PluginView,hasView,viewSequence} from "./PluginView";
 import {sameSurface,canSwitchView,type Handoff,deliverTo,leaveViews,backWithin,type Reach,type Surface} from "./view-host";
 import {appearanceTokens as theme} from "./native-appearance";
 import {Icon,ring,run} from "./ShellControls";
-import {presentNotificationCenter} from "./Notifications";
+import {bindNotificationActivation,presentNotificationCenter} from "./Notifications";
 import {translate,type Language} from "./language";
 import {PluginAppIcon} from "./PluginAppIcon";
 import {refreshSyncAttention,syncAttention,navigationQueue,workbenchReceiver,type Receiver,readCatalog,readWorkbench,allocate,transact,invoke,type Workbench,type Plugin} from "./workbench";
@@ -162,22 +162,22 @@ export function MobileWorkbench(p:Props){
  const register=(callback:()=>void)=>tabBack=callback;
  const settings=(page="")=>{target.set(page);trail.set(visit(trail(),"settings"));};
  const extensions=()=>settings("extensions");
- async function visitRoute(route:string,root=false,handoff?:Handoff,rememberOrigin=false,pure=false){
+ async function visitRoute(route:string,root=false,handoff?:Handoff,rememberOrigin=false,pure=false,permitted:()=>boolean=()=>true){
   let shown:string[]|undefined;
   await routes.schedule(pure,async (latest,obsolete)=>{
-   if(!alive)throw Error("view_unavailable");
+   if(!alive||!permitted())throw Error("cancelled");
    const origin=trail(),previous=mounted.get(selected());
    if(handoff&&(!previous||!sameSurface(previous,handoff.source)))throw Error("cancelled");
    if(!handoff&&previous&&route!==selected()&&!canSwitchView(previous)&&!await leaveViews([previous]))throw Error("cancelled");
    if(root&&pure&&route!==selected()&&(!route||mounted.has(route))){
     await Promise.race([obsolete,new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()))]);
    }
-   if(!latest()||origin!==trail())return;
+   if(!latest()||origin!==trail()||!permitted())return;
    if(route.includes("/")&&!mounted.has(route)){
     const entry=find(route);
     if(!entry)throw Error("not_found");
     const surface=await openSurface(entry);
-    if(!latest()||!alive||origin!==trail()){await closeSurface(surface);return;}
+    if(!latest()||!alive||origin!==trail()||!permitted()){await closeSurface(surface);return;}
     mounted.set(route,surface);
     visited.append(route);
    }
@@ -206,14 +206,22 @@ export function MobileWorkbench(p:Props){
   if(!home().state||issue()==="loadFailed"){void snapshot();return;}
   open("editor");
  }
- const notices=()=>run(()=>presentNotificationCenter({locale:p.locale,trigger:bell,compact:true,navigate:openNotice}));
- async function openNotice({moduleKey,viewKey,detail,center}:NoticeRoute){
-  if(center){notices();return;}
-  if(!moduleKey||!viewKey)throw Error("view_unavailable");
-  await reach({moduleKey,viewKey,detail});
-  if(activeRequest()?.key==="notification-center")await closeForm();
+ const notices=(highlight?:string,permitted?:()=>boolean)=>presentNotificationCenter({locale:p.locale,trigger:bell,compact:true,navigate:openNotice,highlight,permitted});
+ async function openNotice({moduleKey,viewKey,detail,center,jobId}:NoticeRoute,permitted:()=>boolean=()=>true){
+  const layer=activeRequest();
+  const valid=()=>alive&&permitted()&&activeRequest()===layer;
+  if(!valid()||layer&&layer.key!=="notification-center"||selected()==="editor")throw Error("cancelled");
+  if(center)return notices(jobId,permitted);
+  if(!moduleKey||!viewKey||!hasView({moduleKey,viewKey}))throw Error("view_unavailable");
+  const path=await visitRoute(moduleKey+"/"+viewKey,false,undefined,false,false,valid);
+  if(!path||path!==trail()||!valid())throw Error("cancelled");
+  await deliverTo({moduleKey,viewKey,detail},undefined,()=>path===trail()&&valid());
+  if(layer&&valid())await closeForm();
  }
  p.registerNotice(openNotice);
+ if(p.seed.android)bindNotificationActivation({
+  open:openNotice,context:()=>current().context,intent:()=>tabTicket,failed:error=>run(()=>{throw error;})
+ });
  function refresh(){
   if(refreshing()||!onHome()||activeRequest()||keyboardFrame().height>0)return;
   const ticket=++round,started=Date.now();
@@ -287,7 +295,7 @@ export function MobileWorkbench(p:Props){
  <View class="flex-row items-center" style={{height:40,paddingHorizontal:count()===5?12:8,gap:count()===5?8:4,borderRadius:20,backgroundColor:theme()["mobile-home-surface"],borderWidth:1,borderColor:theme()["border-soft"],boxShadow:theme()["mobile-home-shadow"]}}>
  <Icon name="reeflat-search" size={20} color={theme()["text-secondary"]}/><Text style={{flex:1,numberOfLines:1,textOverflow:"ellipsis",fontSize:14,color:theme()["text-secondary"]}}>{t("workbench.mobileSearch")}</Text></View></View>
  <Tool icon="reeflat-sync" label={t("settings.section.sync")+" · "+t(sync()?"settings.syncNeedsAttention":"sync.syncStatus")} dot={sync()} press={()=>settings("sync")}/>
- <Tool icon="reeflat-bell" label={t("workbench.notifications")} bind={node=>bell=node} dot={p.unread>0} press={notices}/>
+ <Tool icon="reeflat-bell" label={t("workbench.notifications")} bind={node=>bell=node} dot={p.unread>0} press={()=>run(()=>notices())}/>
  </View>
 
  {attention()&&<Edit/>}

@@ -486,6 +486,30 @@ fn retired_note_lease_preserves_assistant_draft() -> Result<()> {
 }
 
 #[test]
+fn picked_draft_attachment_streams_once_and_rechecks_revision() -> Result<()> {
+    let (_dir, h) = fixture("windows")?;
+    let select = |size: usize| -> Result<Value> {
+        let file = h
+            .attachment_writer(Some(size as u64))?
+            .import(&vec![b'x'; size][..])?;
+        Ok(
+            json!({"sessionId":"","revision":0,"offset":0,"attachment":{"id":id()?,"size":size,"mime":"text/plain","name":"report.txt"},"ticket":file["ticket"]}),
+        )
+    };
+    let request = select(900_001)?;
+    let mut ambiguous = request.clone();
+    ambiguous["contentBase64"] = json!("YQ==");
+    assert!(call(&h, "draft.attach", ambiguous).is_err());
+    let reply = call(&h, "draft.attach", request.clone())?;
+    assert_eq!(reply["nextOffset"], 900_001);
+    assert_eq!(reply["draft"]["revision"], 1);
+    assert_eq!(reply["draft"]["attachments"][0], request["attachment"]);
+    assert_eq!(call(&h, "draft.attach", request), Err(DENIED));
+    assert_eq!(call(&h, "draft.attach", select(12)?), Err(CONFLICT));
+    Ok(())
+}
+
+#[test]
 fn draft_chunks_names_images_and_limits() -> Result<()> {
     let prefix = "a".repeat(7999);
     assert_eq!(

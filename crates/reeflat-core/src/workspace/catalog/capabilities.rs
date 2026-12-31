@@ -95,8 +95,8 @@ pub trait Platform: Send + Sync {
     fn provider_proxy(&self, _target: &str) -> Result<Option<String>> {
         Ok(None)
     }
-    fn alarms(&self, _policy: &Value, _plan: &Value) -> Result<()> {
-        Ok(())
+    fn alarms(&self, _policy: &Value, _plan: &Value) -> Result<bool> {
+        Ok(true)
     }
     fn notify(&self, _payload: &Value) -> Result<String> {
         Err(UNAVAILABLE)

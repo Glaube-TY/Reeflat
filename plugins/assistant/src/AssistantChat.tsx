@@ -1,17 +1,17 @@
 import {showForm,closeForm,activeRequest,requestOpen} from "../../../apps/ui/FormRequests";
-import {Canvas,Path2D,Scroll,Text,View,Picker,Clipboard,cleanup,computed,effect,keyboardFrame,keymap,platform,signal,untracked,windowSize,type InputRef,type ViewRef} from "nsh";
+import {Canvas,Path2D,Scroll,Text,View,Clipboard,cleanup,computed,effect,keyboardFrame,keymap,platform,signal,untracked,windowSize,type InputRef,type ViewRef} from "nsh";
 import {HoverCard,Tooltip} from "nsh/base";
 import {Checkbox,Input} from "../../../apps/ui/FormControls";
 import {StreamList as HistoryRows,streamWindow as historyWindow} from "../../../apps/ui/StreamList";
 import type {HistoryItem,HistoryPage} from "./conversation";
-import {readFile,stat} from "fs/promises";
+import {fileDropTarget,needsPicker} from "../../../apps/ui/FileInput";
 import {translate} from "../i18n/messages.mts";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
 import {Button,Icon,confirmAction,Commands,type Item,run,ring,shellTitlebar} from "../../../apps/ui/ShellControls";
 import {agentDialog,AgentInput} from "../../../apps/ui/AgentControls";
 import type {Content} from "../../../apps/ui/SettingsControls";
 import {allocate,bindSidebar} from "../../../apps/ui/workbench";
-import {exportAttachment,formatCapacity} from "../../../apps/ui/view-resources";
+import {exportAttachment,formatCapacity,pickAttachments} from "../../../apps/ui/view-resources";
 import {StreamList} from "../../../apps/ui/StreamList";
 import {showChoices} from "../../../apps/ui/FormRequests";
 import {ResizablePanelGroup,ResizablePanel} from "nsh/base";
@@ -69,21 +69,6 @@ export function enteredMarker(previous:string,text:string,range?:InputRange):Inp
 export function removeMarker(text:string,marker?:InputMarker){
  return marker?.text===text&&text[marker.offset]===marker.symbol?text.slice(0,marker.offset)+text.slice(marker.offset+1):text;
 }
-async function nativeFile(uri:string){
- try{
-  const value=new URL(uri);
-  if(value.protocol!=="file:"||value.hostname||value.search||value.hash||!/^\/[a-z]:\//i.test(value.pathname))throw Error();
-  const path=decodeURIComponent(value.pathname.slice(1)).replaceAll("/","\\"),name=path.split("\\").at(-1)!;
-  const status=await stat(path);
-  if(!status.isFile())throw Error();
-  let source:Promise<Uint8Array>|undefined;
-  return {name,size:status.size,bytes:async(start:number,end:number)=>{try{
-   const content=await (source??=readFile(path));
-   return content.subarray(start,end);
-  }catch{throw Error("invalid_attachment");}}};
- }catch{throw Error("invalid_attachment");}
-}
-
 type ChatProps={loading?:(value:boolean)=>void;locale:"zh"|"en";navigation:AssistantNavigation;visible:()=>boolean;writable:()=>boolean;guard?:(callback:()=>Promise<boolean>,ready:()=>boolean)=>void;drawer?:boolean;focus?:boolean};
 type Controller=ReturnType<typeof conversation>;
 type OpenReference=(item:Reference,returnFocus?:()=>void)=>void;
@@ -787,27 +772,22 @@ export function AssistantChat(p:ChatProps){
   if(marker())return;
   return state.send();
  }
- function attachGesture(files:File[],uris:string[]){
-  if(composing()||state.locked()||!p.visible())return;
-  if(uris.length&&platform.os!=="windows"){error.set(t("addAttachments"));return;}
-  if(!files.length&&!uris.length)return;
+ const canAttach=()=>!composing()&&!state.locked()&&p.visible()&&p.writable();
+ function attachFiles(files?:File[]){
+  if(!canAttach())return;
   error.set("");
   return state.drop(async()=>{
-   const items=files.map(regularFile);
-   for(const uri of uris)items.push(await nativeFile(uri));
-   return items;
+   if(files)return files.map(regularFile);
+   const picked=await pickAttachments(p.locale);
+   return picked.map(item=>({name:item.name,size:Number(item.size),ticket:item.ticket}));
   });
  }
- function fileDrop(event:{uris:string[];files:{status:string;file:File|null}[];links?:string[]}){
-  if(event.files.some(item=>item.status!=="read"||!item.file)){error.set(t("invalidAttachment"));return;}
-  return attachGesture(event.files.map(item=>item.file!),event.files.length||event.links?.length?[]:event.uris);
- }
+ const dropTarget=fileDropTarget(()=>p.locale,canAttach,(files,pick)=>run(()=>attachFiles(pick?undefined:files)),()=>state.draft().sessionId);
  function pasteFiles(event:{text:string;files:File[];uris:string[];tooLarge:unknown[]}){
-  if(composing()||state.locked()||!p.visible())return;
+  if(!canAttach())return;
   closeMarker();
-  if(event.tooLarge.length){error.set(t("attachmentLimit"));return;}
-  const nativeUris=platform.os==="windows"?event.uris:[];
-  if(event.files.length||nativeUris.length)return attachGesture(event.files,nativeUris);
+  if(event.tooLarge.length||needsPicker(event.files)||!event.files.length&&event.uris.length)return attachFiles();
+  if(event.files.length)return attachFiles(event.files);
   if(event.text){pastingText=true;input?.insertText(event.text);}
  }
  function badge(){
@@ -1080,7 +1060,7 @@ export function AssistantChat(p:ChatProps){
     <Button variant="ghost" height={height()} label={t("restoreConversation")} icon="reeflat-undo" size={14}
      disabled={restoringArchive()||state.busy()||state.loading()||state.active()||!p.writable()} press={restoreArchive}/>
    </View>:
-   <View testID="assistant-composer" onLayout={event=>initialComposerLayout.set(event.bounds.size.width>0&&event.bounds.size.height>0)} onFileDrop={event=>run(()=>fileDrop(event))} style={{marginVertical:12,padding:8,gap:0,borderWidth:1,borderRadius:18,borderColor:focused()?theme()["input-focus-border"]:theme()["border-soft"],boxShadow:theme()["card-shadow"]}}>
+   <View testID="assistant-composer" onLayout={event=>initialComposerLayout.set(event.bounds.size.width>0&&event.bounds.size.height>0)} {...dropTarget.events} style={{marginVertical:12,padding:8,gap:0,borderWidth:1,borderRadius:18,borderColor:focused()?theme()["input-focus-border"]:theme()["border-soft"],boxShadow:theme()["card-shadow"]}}>
     {!!state.draft().attachments?.length&&<View role="group" accessibilityLabel={t("attachments")} class="flex-row" style={{flexWrap:"wrap",gap:4,marginVertical:4,minWidth:0}}>
      {state.draft().attachments!.map(file=><ComposerChip name={file.name} action={t("removeAttachment")} disabled={state.locked()} height={height()} remove={()=>removeComposerChip({attachments:state.draft().attachments!.filter(row=>row.id!==file.id)})}/>)}
     </View>}
@@ -1099,11 +1079,7 @@ export function AssistantChat(p:ChatProps){
      onPaste={event=>run(()=>pasteFiles(event))}
      style={{minHeight:52,maxHeight:144,fontSize:14,paddingHorizontal:8,paddingVertical:6,color:theme().text,placeholderColor:theme()["text-secondary"],borderWidth:0}}/>
     <View class="flex-row items-center" style={{gap:3,flexWrap:narrow()?"wrap":"nowrap"}}>
-     <Button variant="icon" width={height()} height={height()} icon="reeflat-add" label={t("addAttachments")} disabled={state.locked()} press={()=>state.drop(async()=>{
-      const files=await Picker.pickFiles({multiple:true});
-      if(files.some(item=>!item.file))throw Error("invalid_attachment");
-      return files.map(item=>regularFile(item.file!));
-     })}/>
+     <Button variant="icon" width={height()} height={height()} icon="reeflat-add" label={t("addAttachments")} disabled={!canAttach()} press={()=>attachFiles()}/>
      <View ref={node=>approval=node} role="button" focusable accessibilityLabel={t("approvalMode")+" · "+t(approvalTitles[modes.indexOf(approvalMode())])} disabled={!state.canChangeApproval()} focusVisibleStyle={ring()} onPress={()=>run(approvalMenu)} class="flex-row items-center justify-center" style={{minWidth:height(),height:height(),paddingHorizontal:8,gap:4,borderRadius:6}}>
       <ApprovalIcon mode={approvalMode()}/>{!narrow()&&<Text style={{fontSize:12,color:approvalMode()==="full-access"?theme().warning:theme()["text-secondary"]}}>{t(approvalTitles[modes.indexOf(approvalMode())])}</Text>}
      </View><View class="flex-1"/>
@@ -1111,6 +1087,7 @@ export function AssistantChat(p:ChatProps){
      {(configured()||!!state.pendingCompaction())&&contextButton()}
      {submitButton()}
     </View>
+    {dropTarget.overlay()}
    </View>}
    </View>
    {empty()&&<>

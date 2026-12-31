@@ -8,7 +8,7 @@ async function workbench(panels:Member[]=[],mobile=false){
  const around:string[]=[];
  let noticeRevision=0,enabled=true;
  const notice=(jobId:string)=>({jobId,provider:"calendar",status:"accepted",deliveryState:"accepted",fireAt:jobId!=="待处理提醒"?new Date(2020,11,28,15,10).getTime():Date.now(),state:"s",
-  payload:{title:{zh:jobId,en:jobId},body:{zh:"",en:""}}});
+  payload:{title:{zh:jobId,en:jobId},body:{zh:noticeRevision?"靠泊更新"+noticeRevision:"",en:""}}});
  let ready=false,activeWorkspaceId="one",changes=0,dismissed=0,allocated=0;
  const app=await open("./App.tsx",{width:mobile?390:1100,height:760,platform:mobile?"android":"windows",host:{handlers:{
   ready:()=>JSON.stringify({desktop:!mobile,mobile,android:mobile,safe:true,language:"zh",mode:"light"}),
@@ -133,8 +133,8 @@ test("通知流随来源停用和恢复就地更新",async()=>{
  }finally{app.dispose();}
 });
 
-test("通知激活按投递号去重，过期或缺少目标拒绝，按 around 直达且不标已读",async()=>{
- const {app,send,around,ready,receipts,dismissed}=await workbench();
+for(const mobile of [false,true])test((mobile?"手机":"桌面")+"通知激活按投递号去重，过期或缺少目标拒绝，按 around 直达且不标已读",async()=>{
+ const {app,send,around,ready,receipts,dismissed}=await workbench([],mobile);
  try{
   await app.waitUntil(ready);
   await send("1",{center:true,jobId:"待处理提醒"});
@@ -157,6 +157,30 @@ test("通知激活按投递号去重，过期或缺少目标拒绝，按 around 
   await app.waitUntil(()=>receipts.length===5);
   expect(receipts[4]).toBe("5-opened");
   expect(app.shows("id:notification-surface")).toBe(true);
+ }finally{app.dispose();}
+});
+
+for(const mobile of [true,false])test((mobile?"手机":"桌面")+"首包或续订到达时保留通知定位，撤权后移除",async()=>{
+ const {app,send,around,ready,receipts,enable}=await workbench([],mobile);
+ try{
+  await app.waitUntil(ready);
+  await send("31",{center:true,jobId:"待处理提醒"});
+  await app.waitUntil(()=>around.length>0);
+  enable(true);
+  await app.waitFor("text:靠泊更新1");
+  await app.waitUntil(()=>receipts.length===1);
+  expect(app.shows("id:notification-highlight")).toBe(true);
+  expect(receipts).toEqual(["31-opened"]);
+  enable(true);
+  await app.waitFor("text:靠泊更新2");
+  expect(app.shows("id:notification-highlight")).toBe(true);
+  enable(false);
+  await app.waitUntil(()=>!app.shows("text:待处理提醒"));
+  expect(app.shows("id:notification-highlight")).toBe(false);
+  enable(true);
+  await app.waitFor("text:靠泊更新4");
+  expect(app.shows("id:notification-highlight")).toBe(false);
+  expect(receipts).toEqual(["31-opened"]);
  }finally{app.dispose();}
 });
 

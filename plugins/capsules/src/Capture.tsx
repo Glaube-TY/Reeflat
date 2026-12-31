@@ -1,4 +1,5 @@
 import {View,Text,signal,type ViewRef} from "nsh";
+import {fileDropTarget,needsPicker} from "../../../apps/ui/FileInput";
 import {Input} from "../../../apps/ui/FormControls";
 import {Button,confirmAction} from "../../../apps/ui/ShellControls";
 import {appearanceTokens as theme} from "../../../apps/ui/native-appearance";
@@ -34,9 +35,9 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
   if(!await discard(ctx,t("discardThisCapture")+" "+t("thisMaterialHasNotBeenSaved"),t("discard")))return false;
   reset();return true;
  }
- function add(list:ImportFile[],invalid=false){
+ function add(list:ImportFile[]){
   if(disabled())return;
-  if(invalid||list.some(file=>!file.size)){error.set(t("unableToReadAttachment"));return;}
+  if(list.some(file=>!file.size)){error.set(t("unableToReadAttachment"));return;}
   files.set([...files(),...list.map(file=>({file}))]);error.set("");
  }
  async function pick(){
@@ -74,20 +75,19 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
   }catch{error.set(t(attempt()?"captureUnconfirmedYourInputIsKept":"captureIncompleteYourInputIsKept"));}
   finally{busy.set(false);}
  }
+ const writable=()=>ctx.active&&!disabled()&&!composing();
+ const dropTarget=fileDropTarget(()=>ctx.locale,writable,(items,reselect)=>{if(reselect)void pick();else add(items);});
  function render(){
   return <View style={{...card(),width:"100%",gap:4,paddingHorizontal:8,paddingVertical:4,borderColor:focused()||urlFocused()?theme().accent:theme()["border-soft"]}}
    captureKeys={composing()?[]:["mod+Enter"]} onKeyDown={event=>{if(event.key==="Enter"&&!event.repeat&&!event.isComposing&&(event.modifiers.control||event.modifiers.platform))void save();}}
-   onFileDrop={event=>{
-    const list=event.files.flatMap(item=>item.status==="read"&&item.file&&(!item.size||item.size===item.file.size)?[item.file]:[]);
-    if(!list.length&&event.uris.length){error.set(t("addAttachments"));return;}
-    add(list,list.length!==event.files.length);
-   }}>
+   {...dropTarget.events}>
    <Input variant="joined" ref={node=>input=node} accessibilityLabel={t("ideaOrExcerpt")} value={body()} placeholder={t("writeAnIdeaOrPasteAnExcerpt")} multiline readonly={disabled()}
     onFocus={()=>focused.set(true)} onBlur={()=>setTimeout(()=>focused.set(false),160)} onCompositionChange={event=>composing.set(event.composing)}
     onChange={event=>{body.set(event.value);error.set("");}}
     onPaste={event=>{
+     if(!writable())return;
      const {files,uris,tooLarge}=event;
-     if(tooLarge.length||!files.length&&uris.length){void pick();return;}
+     if(tooLarge.length||needsPicker(files)||!files.length&&uris.length){void pick();return;}
      if(files.length)add(files);
     }}
     style={{color:theme().text,placeholderColor:theme()["text-secondary"],padding:4,width:"100%",height:expanded()?72:size(),fontSize:14}}/>
@@ -104,6 +104,7 @@ export function capture(ctx:Context,narrow:()=>boolean,locked:()=>boolean,onSave
     </View>
    </>}
    {(!valid()||!!error())&&<Text role="alert" style={{...small(),color:theme().danger}}>{error()||t(!fitsBody(body())?"checkThisText":"enterAnHttpOrHttpsUrl")}</Text>}
+   {dropTarget.overlay()}
   </View>;
  }
  return {render,leave,dirty:()=>hasInput()||busy()||composing()||!!attempt(),focus:()=>input?.focus()};

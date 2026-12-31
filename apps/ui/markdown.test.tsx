@@ -1,4 +1,5 @@
 import {test,expect,open} from "nsh/test";
+import {fileIntent} from "./FileInput";
 import {codePoints} from "./markdown/revisions";
 import {markdownIndex} from "./adapters";
 import {planTextMerge,resolveTextMerge} from "./markdown/merge";
@@ -9,6 +10,34 @@ import {changeTable,markdownTables,tableCellAt,tableCells} from "./markdown/tabl
 import {linkedMarkdown} from "./markdown/preview";
 import {lineForOffset,offsetForLine} from "./markdown/scroll";
 import {imageDimension,formatImage,imageSpans,trackImages} from "./markdown/image-format";
+
+test("拖放在松手时核对修饰键和写入权限",()=>{
+ const keys={control:false,shift:false,alt:false,altGraph:false,platform:false};
+ expect(fileIntent(true,keys)).toBe("copy");
+ expect(fileIntent(true,{...keys,control:true})).toBe("copy");
+ expect(fileIntent(true,{...keys,shift:true})).toBe("move");
+ expect(fileIntent(true,{...keys,control:true,shift:true})).toBe("link");
+ expect(fileIntent(true,{...keys,alt:true})).toBe("link");
+ expect(fileIntent(false,{...keys,control:true})).toBe("blocked");
+});
+
+test("原生图片剪贴板与文件拖入均受编辑权限约束",async()=>{
+ const app=await open("./MarkdownWitness.tsx",{width:1000,height:720,platform:"windows",host:{handlers:{}}});
+ try{
+  const png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  await app.host.send("picture","data:image/png;base64,"+png);
+  await app.waitFor("text:copied");
+  await app.press("label:插入");
+  await app.press("label:粘贴图片");
+  await app.waitFor("text:image/png-68");
+  await app.host.send("readOnly",true);
+  await app.dropFiles("id:markdown-input",["file:///sample.png"]);
+  expect(app.shows("text:image/png-68")).toBe(true);
+  await app.host.send("readOnly",false);
+  await app.dropFiles("id:markdown-input",["file:///sample.png"]);
+  await app.waitFor("text:pick");
+ }finally{app.dispose();}
+});
 
 test("UTF-16 格式选区、标题和离线双链补全",()=>{
  const before="🌊中";expect(toggleFormat(before,{anchor:2,head:3},"bold").source).toBe("🌊**中**");

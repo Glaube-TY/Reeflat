@@ -41,6 +41,11 @@ public final class MainActivity extends Activity {
     private final LauncherLink launcher=new LauncherLink();
     private static native String importDocument(int descriptor);
     private ReeflatNotifications notifications;
+    private static native String notification(String path, String kind, String encoded);
+    private final ReminderPresses presses = new ReminderPresses();
+    private boolean notificationReady;
+    private Runnable notificationTimeout;
+    private volatile long resumeSequence;
     private NshView view;
     private boolean surfaceReady;
     private static final int REQUEST_DOCUMENT = 42;
@@ -138,6 +143,32 @@ public final class MainActivity extends Activity {
             reply.resolve(true);
         });
         view.handle("claimToast", (request, reply) -> reply.resolve(updateForeground() && request instanceof String id && access.claim(id)));
+        view.handle("notification.ready", (request, reply) -> {
+            if (!Boolean.TRUE.equals(request) || isDestroyed()) {
+                reply.reject("invalid_argument");
+                return;
+            }
+            notificationReady = true;
+            reply.resolve(true);
+            deliverNotification();
+        });
+        view.handle("notification.ack", (request, reply) -> {
+            try {
+                if (!(request instanceof String packet) || packet.length() > 128) throw new IllegalArgumentException();
+                JSONObject ack = new JSONObject(packet);
+                String status = ack.getString("status");
+                if (ack.length() != 2 || !presses.acknowledge(ack.getString("deliveryId"), status, android.os.SystemClock.elapsedRealtime())) {
+                    reply.reject("rejected");
+                    return;
+                }
+                Log.i("ReeflatNotice", status);
+                view.removeCallbacks(notificationTimeout);
+                reply.resolve(true);
+                deliverNotification();
+            } catch (org.json.JSONException | IllegalArgumentException invalid) {
+                reply.reject("invalid_argument");
+            }
+        });
         view.handle("cancel", (request, reply) -> reply.resolve(request instanceof String id && "true".equals(updateControl("cancel",id))));
         view.handle("notification.permission", (request, reply) -> {
             try {
@@ -384,10 +415,8 @@ public final class MainActivity extends Activity {
             runOnUiThread(()->{
                 if (isDestroyed()) return;
                 notifications.pause(false);
-                if (foreground) {
-                    ReeflatAlarmScheduler.resume(notifications);
-                    ReeflatAlarmScheduler.finishHandoff(notifications, true);
-                }
+                notificationReady = false;
+                if (foreground) resumeReminders();
                 view.loadAssetBundle("nsh");
             });
             return true;
@@ -483,6 +512,7 @@ public final class MainActivity extends Activity {
                 return super.dispatchKeyEventPreIme(event);
             }
         };
+        view.setAppErrorListener(error -> Log.e("ReeflatView", ReeflatNshView.errorSummary(surfaceReady, error)));
         view.setParams(java.util.Collections.singletonMap("appearanceMode", startupMode));
         var window = getWindow();
         if (!MobileAppearance.systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, getApplicationInfo().targetSdkVersion)) {
@@ -712,19 +742,91 @@ public final class MainActivity extends Activity {
             }
         });
         if (!view.loadAssetBundle("nsh")) finish();
-        activate(getIntent());
+        activate(getIntent(), "create");
     }
 
-    private void activate(Intent intent) {
-        if (intent != null && ReeflatNotifications.OPEN.equals(intent.getAction())) {
-            String token = intent.getStringExtra(ReeflatNotifications.TOKEN);
-            if (token != null && token.matches("[a-zA-Z0-9_-]{16,128}")) ReeflatAlarmScheduler.activate(token);
+    private void activate(Intent intent, String phase) {
+        if (intent == null) return;
+        String action;
+        if (ReeflatNotifications.OPEN.equals(intent.getAction())) action = "open";
+        else if (ReeflatNotifications.CENTER.equals(intent.getAction())) action = "center";
+        else return;
+        String result;
+        try {
+            result = presses.offer(ReeflatNotifications.token(intent), action, android.os.SystemClock.elapsedRealtime());
+        } catch (RuntimeException invalid) {
+            result = "invalid";
         }
+        Log.i("ReeflatNotice", phase + " " + action + " " + result);
+        if ("queued".equals(result)) deliverNotification();
+    }
+
+    private void resumeReminders() {
+        var current = lease;
+        long sequence = ++resumeSequence;
+        ReeflatAlarmScheduler.resume(notifications);
+        current.ready.thenAcceptAsync(path -> {
+            if (!updateForeground() || preparing || lease != current || sequence != resumeSequence) return;
+            try {
+                var snapshot = ReeflatAlarmScheduler.handoff(this);
+                if (snapshot.records() != null && !"true".equals(notification(path, "handoff", snapshot.records()))) throw new IOException();
+                if (sequence != resumeSequence || lease != current || !updateForeground()) return;
+                boolean ready = ReeflatAlarmScheduler.finishHandoff(this, notifications, snapshot);
+                runOnUiThread(() -> {
+                    if (sequence != resumeSequence || lease != current || !updateForeground()) return;
+                    if (ready) deliverNotification();
+                    else resumeReminders();
+                });
+            } catch (Exception failure) {
+                ReeflatAlarmScheduler.report(failure);
+            }
+        }, worker);
+    }
+
+    private void rejectNotification(ReminderPresses.Press press, String reason) {
+        if (!presses.discard(press)) return;
+        view.removeCallbacks(notificationTimeout);
+        Log.i("ReeflatNotice", reason);
+        deliverNotification();
+    }
+
+    private void deliverNotification() {
+        if (!notificationReady || !updateForeground() || preparing || !ReeflatAlarmScheduler.foreground(notifications)) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        var press = presses.begin(now);
+        if (press == null) return;
+        var current = lease;
+        notificationTimeout = () -> rejectNotification(press, "timeout");
+        view.postDelayed(notificationTimeout, press.deadline() - now);
+        current.ready.thenAcceptAsync(path -> {
+            try {
+                if (lease != current || !updateForeground() || preparing || android.os.SystemClock.elapsedRealtime() >= press.deadline()
+                    || !"granted".equals(notifications.permission())) throw new IOException();
+                String receipt = ReeflatAlarmScheduler.takeClick(this, press.token());
+                String route = receipt == null ? notification(path, "foreground", press.token()) : notification(path, "alarm", receipt);
+                if (route == null) throw new IOException();
+                ReeflatNotifications.cancel(this, press.token());
+                JSONObject target = new JSONObject(route);
+                if ("center".equals(press.action())) {
+                    target = new JSONObject().put("center", true).put("jobId", target.optString("jobId", null));
+                }
+                long expires = System.currentTimeMillis() + press.deadline() - android.os.SystemClock.elapsedRealtime();
+                String frame = new JSONObject().put("deliveryId", press.id()).put("expiresAt", expires).put("route", target).toString();
+                runOnUiThread(() -> {
+                    if (lease == current && notificationReady && updateForeground() && !preparing
+                        && presses.publish(press, android.os.SystemClock.elapsedRealtime())) {
+                        if (!view.send("notification.activate", frame)) rejectNotification(press, "rejected");
+                    } else rejectNotification(press, "rejected");
+                });
+            } catch (Exception denied) {
+                runOnUiThread(() -> rejectNotification(press, "rejected"));
+            }
+        }, worker);
     }
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        activate(intent);
+        activate(intent, "newIntent");
     }
 
     @Override protected void onResume() {
@@ -734,8 +836,7 @@ public final class MainActivity extends Activity {
             try { updates.run("reportBoot","","",this); } catch(Exception ignored) {}
         });
         updates.worker.execute(()->{ if(updateForeground()) updates.returned(this); });
-        ReeflatAlarmScheduler.resume(notifications);
-        lease.ready.thenRunAsync(() -> ReeflatAlarmScheduler.finishHandoff(notifications, !isDestroyed()), worker);
+        resumeReminders();
     }
 
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent event){
@@ -756,6 +857,9 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        notificationReady = false;
+        if (notificationTimeout != null) view.removeCallbacks(notificationTimeout);
+        view.setAppErrorListener(null);
         guard(false);
         document = null;
         if (copying) updateControl("abort","");

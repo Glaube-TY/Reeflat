@@ -7,6 +7,49 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class ReminderWindowTest {
+    @Test public void everyNotificationConsumesOneTicketAndOneAcknowledgement() {
+        var presses = new ReminderPresses();
+        String first = "A".repeat(32), second = "_".repeat(32);
+        assertEquals("invalid", presses.offer(null, "open", 1));
+        assertEquals("invalid", presses.offer("!".repeat(32), "open", 1));
+        assertEquals("invalid", presses.offer(first, "read", 1));
+        assertEquals("queued", presses.offer(first, "open", 1));
+        assertEquals("duplicate", presses.offer(first, "center", 2));
+        var body = presses.begin(3);
+        assertEquals("open", body.action());
+        assertEquals("duplicate", presses.offer(first, "open", 4));
+        assertEquals("queued", presses.offer(second, "center", 4));
+        assertNull(presses.begin(4));
+        assertFalse(presses.acknowledge(body.id(), "opened", 5));
+        assertTrue(presses.publish(body, 5));
+        assertFalse(presses.publish(body, 6));
+        assertFalse(presses.acknowledge(body.id(), "read", 6));
+        assertTrue(presses.acknowledge(body.id(), "opened", 7));
+        var button = presses.begin(8);
+        assertEquals("center", button.action());
+        assertFalse(presses.discard(body));
+        assertTrue(presses.publish(button, 8));
+        assertFalse(presses.acknowledge(body.id(), "opened", 8));
+        assertTrue(presses.acknowledge(button.id(), "rejected", 9));
+        assertNull(presses.begin(10));
+    }
+
+    @Test public void burstsReportBackpressureAndRejectLateDelivery() {
+        var presses = new ReminderPresses();
+        for (int i = 0; i < 32; i++) {
+            assertEquals("queued", presses.offer(String.format(java.util.Locale.ROOT, "%032d", i), "open", 1));
+        }
+        assertEquals("busy", presses.offer("A".repeat(32), "center", 1));
+        var first = presses.begin(100);
+        assertFalse(presses.publish(first, 15001));
+        assertTrue(presses.discard(first));
+        assertNull(presses.begin(15001));
+        assertEquals("queued", presses.offer("A".repeat(32), "center", 15002));
+        var button = presses.begin(15002);
+        assertTrue(presses.publish(button, 15002));
+        assertFalse(presses.acknowledge(button.id(), "opened", 30002));
+    }
+
     @Test public void delayedStartupCannotReopenPausedOrDestroyedActivity() {
         var window = new ReminderWindow();
         Object previous = new Object(), current = new Object();
@@ -47,6 +90,18 @@ public class ReminderWindowTest {
         String channel = Files.readString(root.resolve("ReeflatNotifications.java"));
         assertTrue(channel.contains("return \"permission-denied\""));
         assertTrue(channel.indexOf("!burst.reserve(") < channel.indexOf("!claimAlarms("));
+    }
+
+    @Test public void aLateAlarmCanOnlyKeepAnAlreadyRegisteredIntent() {
+        long hour = 3_600_000L;
+        long now = 20 * hour;
+        assertTrue(ReminderWindow.canPublish(now, now + 1, now + hour, false));
+        assertTrue(ReminderWindow.canPublish(now, now, now + hour, true));
+        assertTrue(ReminderWindow.canPublish(now, now - 30_000, now + hour, true));
+        assertFalse(ReminderWindow.canPublish(now, now, now + hour, false));
+        assertFalse(ReminderWindow.canPublish(now, now - 1, now + hour, false));
+        assertFalse(ReminderWindow.canPublish(now, now - 6 * hour, now + hour, true));
+        assertFalse(ReminderWindow.canPublish(now, now - 1, now, true));
     }
 
     @Test public void burstResumesAfterWindow() {
