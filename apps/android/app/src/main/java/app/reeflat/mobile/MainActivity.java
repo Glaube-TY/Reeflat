@@ -10,6 +10,7 @@ import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.os.Bundle;
 import com.longbridge.nsh.NshView;
+import com.longbridge.nsh.ReeflatNshView;
 import android.util.Log;
 import java.io.IOException;
 import java.io.File;
@@ -463,7 +464,7 @@ public final class MainActivity extends Activity {
         updates=ReeflatUpdates.shared(getApplication());
         notifications = new ReeflatNotifications(getApplicationContext(), () -> ReeflatAlarmScheduler.rearm(getApplicationContext()));
         acquire();
-        view = new NshView(this) {
+        view = new ReeflatNshView(this) {
             private long keyboardBackDownTime = -1;
 
             @Override public boolean dispatchKeyEventPreIme(android.view.KeyEvent event) {
