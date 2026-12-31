@@ -466,16 +466,18 @@ function EditorDocument(props:SharedEditorProps){
       highlighting={false} softWrap scrollBeyondLastLine={false} fontFamily={typography().fontFamily} fontSize={typography().fontSize} lineHeight={typography().lineHeight}
       styles={{content:{paddingRight:14,color:tokens()["editor-text"],backgroundColor:tokens()["editor-bg"]},caret:{backgroundColor:tokens().accent}}}
       decorations={layout()?.decorations} blocks={layout()?.blocks} renderBlock={block=>{
-        const row=layout()?.previews.get(block.id);
-        return row?<View style={{height:block.height,alignItems:"flex-start",overflow:"hidden",paddingVertical:4}}>
+        const currentRow=computed(()=>layout()?.previews.get(block.id));
+        const content=(row:BlockSpan|undefined)=>row?
           <View style={{maxWidth:"100%",flexShrink:0,padding:6,borderRadius:8,backgroundColor:tokens()["border-soft"]}}
             onLayout={event=>{
               const measured=Math.min(440,Math.ceil(event.bounds.size.height)+8);
-              if(measured>20&&alive&&layout()?.previews.get(block.id)===row&&scrollHeights.set(row,metric("block"),measured)&&measured!==block.height){
+              if(measured>20&&alive&&currentRow()===row&&scrollHeights.set(row,metric("block"),measured)&&measured!==block.height){
                 lastView="";schedule();
               }
-            }}>{preview(row)}</View>
-        </View>:null;
+            }}>{preview(row)}</View>:null;
+        return <View style={{height:block.height,alignItems:"flex-start",overflow:"hidden",paddingVertical:4}}>
+          {content(currentRow())}
+        </View>;
       }}
       onHover={event=>{const item=hit(event.offset);hover(item?.wiki?item.link:undefined);}} onHoverEnd={()=>hover()}
       onTextPress={event=>{

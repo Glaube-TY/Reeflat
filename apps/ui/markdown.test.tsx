@@ -63,6 +63,46 @@ test("冻结双栏块级映射对同一位置双向、封顶且保留接续块",
  expect(lineForOffset(ranges,180)).toBe(46);
 });
 
+test("原位编辑表体、同长替换与撤销即时刷新预览",async()=>{
+ const app=await open("./MarkdownWitness.tsx",{width:840,height:720,platform:"windows",host:{handlers:{}}});
+ try{
+  const header="| 站点 | 水深 |\n| --- | --- |\n| ";
+  const body=header+" | 12 米 |"+"\n| 东岸 | 8 米 |".repeat(13);
+  await app.host.send("document",JSON.stringify({body,mode:"live"}));
+  await app.host.send("focus",header.length);
+  await app.waitFor("text:12 米");
+  await app.type("id:markdown-input","北岸");
+  await app.waitUntil(()=>app.texts().includes("北岸"));
+  await app.keyboard.press("left");
+  await app.keyboard.press("shift+left");
+  await app.type("id:markdown-input","南");
+  await app.waitUntil(()=>app.texts().includes("南岸"));
+  expect(app.texts().includes("北岸")).toBe(false);
+  await app.keyboard.press("mod+z");
+  await app.waitUntil(()=>app.texts().includes("北岸"));
+  expect(app.texts().includes("南岸")).toBe(false);
+  await app.host.send("selection","");
+  expect(app.texts().some(value=>value.startsWith("1|"))).toBe(true);
+ }finally{app.dispose();}
+});
+
+test("原位修改同尺寸图片地址即时刷新预览",async()=>{
+ const app=await open("./MarkdownWitness.tsx",{width:840,height:720,platform:"windows",host:{handlers:{}}});
+ try{
+  const body='<img src="a.png" width="160" height="18">';
+  await app.host.send("document",JSON.stringify({body,mode:"live"}));
+  await app.waitFor("text:image:a.png:160");
+  await app.host.send("focus",body.indexOf("a.png"));
+  await app.keyboard.press("shift+right");
+  await app.type("id:markdown-input","b");
+  await app.waitFor("text:image:b.png:160");
+  expect(app.texts().includes("image:a.png:160")).toBe(false);
+  await app.keyboard.press("mod+z");
+  await app.waitFor("text:image:a.png:160");
+  expect(app.texts().includes("image:b.png:160")).toBe(false);
+ }finally{app.dispose();}
+});
+
 test("原生唯一 Editor 四模式和 MergeReview 冲突选项",async()=>{
  const app=await open("./MarkdownWitness.tsx",{host:{handlers:{}}});
  try{
