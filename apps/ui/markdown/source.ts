@@ -1,13 +1,11 @@
+import {documentText} from "./session";
+
 export interface Selection {anchor:number;head:number}
-export interface Change {source:string;selection:Selection}
-export interface SourceLine {from:number;to:number;text:string}
-export function sourceLines(source:string):SourceLine[] {
-  let position=0;
-  return source.split("\n").map(text=>{const from=position;position+=text.length+1;return {from,to:position-1,text};});
-}
+export interface RawEdit {from:number;removed:string;inserted:string}
+export interface Change {source:string;selection:Selection;edits:RawEdit[]}
 export function replaceSource(source:string, from:number, to:number, insert:string, anchor=from+insert.length, head=anchor):Change {
   if (!Number.isSafeInteger(from)||!Number.isSafeInteger(to)||from<0||to<from||to>source.length) throw new Error("invalid_selection");
-  return {source:source.slice(0,from)+insert+source.slice(to),selection:{anchor,head}};
+  return {source:source.slice(0,from)+insert+source.slice(to),selection:{anchor,head},edits:[{from,removed:source.slice(from,to),inserted:insert}]};
 }
 export function treePosition(source:string, offset:number) {
   const bounded=Math.max(0,Math.min(offset,source.length));
@@ -15,5 +13,13 @@ export function treePosition(source:string, offset:number) {
 }
 export function activeLines(source:string, selection:Selection) {
   const from=Math.min(selection.anchor,selection.head), to=Math.max(selection.anchor,selection.head);
-  return sourceLines(source).filter(line=>line.to>=from&&(line.from<to||from===to&&line.from<=to));
+  const view=documentText(source);
+  const first=view.position(from).line,last=view.position(to).line;
+  const result=[];
+  for(let line=first;line<=last;line++){
+    const left=view.lines[line],right=(view.lines[line+1]??view.value.length+1)-1;
+    if(line!==first&&view.original(left)===to)break;
+    result.push({from:view.original(left),to:view.original(right),text:view.value.slice(left,right),separator:view.nearby(line)});
+  }
+  return result;
 }

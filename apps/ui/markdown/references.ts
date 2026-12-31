@@ -28,5 +28,5 @@ export function footnote(source:string,at:number){
   while(used.has(String(id)))id++;
   const reference="[^"+id+"]", gap=at===source.length?"\n\n":source.endsWith("\n\n")?"":source.endsWith("\n")?"\n":"\n\n";
   const next=source.slice(0,at)+reference+source.slice(at)+gap+reference+": ";
-  return {source:next,selection:{anchor:next.length,head:next.length}};
+  return {source:next,edits:[{from:at,removed:"",inserted:reference},{from:source.length,removed:"",inserted:gap+reference+": "}],selection:{anchor:next.length,head:next.length}};
 }

@@ -26,7 +26,8 @@ function changed(source:string, selection:Selection, edits:PrefixEdit[]):Change|
   }return position+offset;};
   let next="",cursor=0;
   for(const edit of edits){next+=source.slice(cursor,edit.from)+edit.insert;cursor=edit.to;}
-  return {source:next+source.slice(cursor),selection:{anchor:positions(selection.anchor),head:positions(selection.head)}};
+  return {source:next+source.slice(cursor),edits:edits.map(({from,to,insert})=>({from,removed:source.slice(from,to),inserted:insert})),
+    selection:{anchor:positions(selection.anchor),head:positions(selection.head)}};
 }
 function lineParts(text:string){
   const leading=/^[ \t]*(?:>[ \t]*)*/.exec(text)![0];
@@ -62,9 +63,10 @@ export function indentLines(source:string,selection:Selection,decrease:boolean){
 export function insertBlock(source:string,selection:Selection,value:string,offset=0,length=0){
   const lines=activeLines(source,selection),line=lines.at(-1);
   if(!line)return;
-  const filled=!!line.text.trim(),at=filled?line.to:line.from,prefix=filled?"\n\n":"";
-  const start=at+prefix.length+offset;
-  return replaceSource(source,at,at,prefix+value+"\n\n",start,start+length);
+  const filled=!!line.text.trim(),at=filled?line.to:line.from,gap=line.separator.repeat(2),prefix=filled?gap:"";
+  const adapt=(body:string)=>body.replace(/\r\n?|\n/g,line.separator);
+  const start=at+prefix.length+adapt(value.slice(0,offset)).length;
+  return replaceSource(source,at,at,prefix+adapt(value)+gap,start,start+adapt(value.slice(offset,offset+length)).length);
 }
 
 export function headingLevel(source:string, selection:Selection, level:number) {
@@ -90,6 +92,6 @@ export function link(source:string, selection:Selection, uri:string, image=false
 export function fence(source:string,selection:Selection,language="") {
   const from=Math.min(selection.anchor,selection.head),to=Math.max(selection.anchor,selection.head);
   const body=source.slice(from,to),marker="`".repeat(Math.max(3,1+Math.max(0,...(body.match(/`+/g)??[]).map(run=>run.length))));
-  const before=marker+language+"\n";
-  return replaceSource(source,from,to,before+body+"\n"+marker,from+before.length,from+before.length+body.length);
+  const ending=activeLines(source,selection)[0].separator,before=marker+language+ending;
+  return replaceSource(source,from,to,before+body+ending+marker,from+before.length,from+before.length+body.length);
 }

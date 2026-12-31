@@ -23,7 +23,7 @@ export interface SearchRow extends NoteRow {matched?:boolean}
 export interface NoteTag {name:string;count:number}
 import {validNotePreferences,type NotesSettings} from './preferences';
 import {readDocument,readSpan,pageBounds,withBody,type Frame,type NoteWindow,type ReadProgress} from './document';
-import {difference} from '../../../apps/ui/markdown/revisions';
+import {snapshotSpan} from '../../../apps/ui/markdown/revisions';
 export type {NotesSettings} from './preferences';
 export type NotesSettingsSnapshot=Omit<ConfigurationSnapshot,'values'>&{values:NotesSettings};
 export function validSettings(value:unknown):value is NotesSettingsSnapshot {
@@ -310,7 +310,7 @@ export function createNotesClient(invoke:Invoke,syncPolicy:'local'|'hub-authorit
    const request={fileId,requestId,expectedRevision,totalBytes,...(expectedVersionId?{expectedVersionId}:{})};
    let patch;
    if(window&&baseline&&expectedRevision>0){
-    const delta=difference(baseline.body,parsed.body,baseline.body.length);
+    const delta=snapshotSpan(baseline.body,parsed.body);
     const start=window.index.prefix+window.start+textBytes(baseline.body.slice(0,delta.from));
     const edit={header:source.slice(0,parsed.bodyStart),start,end:start+textBytes(delta.removed),text:delta.inserted};
     if(edit.header.length<=8192&&edit.text.length<=8192&&encoder.encode(JSON.stringify({...request,patch:edit})).length<=12000)patch=edit;

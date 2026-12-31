@@ -45,7 +45,7 @@ export function livePreview(document:DocumentText,catalog:BlockDirectory,visible
       if(to>from)decorations.push({range:{start:{line,column:left+from},end:{line,column:left+to}},...attributes});
     }
     function hide(from:number,to:number,label=""){
-      mark(from,to,editing?{style:{color:palette.muted}}:{label,labelStyle:{color:palette.accent}});
+      mark(from,to,editing?{token:"operator"}:{label,labelStyle:{color:palette.accent}});
     }
     if(row?.kind==="codeBlock"){
       mark(0,part.length,{fontFamily:"monospace",style:{backgroundColor:palette.stone}});
@@ -70,7 +70,7 @@ export function livePreview(document:DocumentText,catalog:BlockDirectory,visible
     const heading=!left&&/^( {0,3})(#{1,6})\s+/.exec(part);
     if(heading){
       hide(0,heading[0].length);
-      mark(heading[0].length,part.length,{fontWeight:"bold",fontSize:palette.fontSize*(1.9-heading[2].length*.14)});
+      mark(heading[0].length,part.length,{token:"bold",fontSize:palette.fontSize*(1.9-heading[2].length*.14)});
     }
     const task=!left&&/^\s*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?=\s|$)/.exec(part);
     if(task){
@@ -99,7 +99,7 @@ export function livePreview(document:DocumentText,catalog:BlockDirectory,visible
         const delimiter=match[1],length=delimiter?.length??1;
         hide(from,from+length);hide(to-length,to);
         mark(from+length,to-length,!delimiter?{fontFamily:"monospace",style:{backgroundColor:palette.stone}}:
-          delimiter==="**"?{fontWeight:"bold"}:delimiter==="~~"?{style:{textDecorationLine:"line-through"}}:{style:{fontStyle:"italic"}});
+          delimiter==="**"?{token:"bold"}:delimiter==="~~"?{style:{textDecorationLine:"line-through"}}:{token:"italic"});
       }
     }
   }

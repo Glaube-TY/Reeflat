@@ -1,5 +1,5 @@
 import {test,expect,open} from "nsh/test";
-import {codePoints,difference} from "./markdown/revisions";
+import {codePoints} from "./markdown/revisions";
 import {markdownIndex} from "./adapters";
 import {planTextMerge,resolveTextMerge} from "./markdown/merge";
 import {BlockDirectory,markdownBlocks,markdownHeadings} from "./markdown/structure";
@@ -7,19 +7,8 @@ import {toggleFormat,listFormat,quoteFormat,headingLevel,insertBlock,link} from 
 import {chooseWiki,wikiQuery} from "./markdown/completion";
 import {changeTable,markdownTables,tableCellAt,tableCells} from "./markdown/tables";
 import {linkedMarkdown} from "./markdown/preview";
-import {editorMeasurementFamily} from "./markdown/Editor";
 import {lineForOffset,offsetForLine} from "./markdown/scroll";
 import {imageDimension,formatImage,imageSpans,trackImages} from "./markdown/image-format";
-
-test("Android 明暗切换隔离行宽缓存，保留主题字体优先级",()=>{
- const family='"Noto Sans SC", sans-serif';
- const measure=(dark:boolean)=>editorMeasurementFamily(family,"android",dark);
- expect(measure(false)).toBe(family);
- expect(measure(true).startsWith(family+",")).toBe(true);
- expect(measure(true)).not.toBe(measure(false));
- expect(measure(false)).toBe(family);
- for(const os of ["windows","web","ios"])expect(editorMeasurementFamily(family,os,true)).toBe(family);
-});
 
 test("UTF-16 格式选区、标题和离线双链补全",()=>{
  const before="🌊中";expect(toggleFormat(before,{anchor:2,head:3},"bold").source).toBe("🌊**中**");
@@ -138,7 +127,7 @@ test("增量目录在重复段落、围栏和跨页语法变化后与完整扫�
  const initial=new BlockDirectory(body);
  for(const inserted of ["新增\n\n","x","~~~\n","~~~\n# 代码\n~~~\n","- 项目\n\n  继续\n\n","|h|\n|---|\n|x|\n\n"]){
   const at=3*260,next=body.slice(0,at)+inserted+body.slice(at);
-  const catalog=new BlockDirectory(next,initial,difference(body,next,at));
+  const catalog=new BlockDirectory(next,initial,{from:at,removed:"",inserted});
   const rows=Array.from({length:catalog.length},(_,index)=>catalog.at(index));
   const key=(row:typeof rows[number])=>[row.from,row.to,row.kind,row.source];
   expect(rows.map(key)).toEqual(markdownBlocks(next).map(key));
@@ -278,7 +267,7 @@ test("保存确认带回外部改动时，下一键仍以所见正文为准",asy
 test("巨段窗口增删与页首插入保留全部字符与唯一身份",()=>{
  for(const delta of ["x",""]){
   const before="甲".repeat(13000),after=before.slice(0,4095)+delta+before.slice(delta?4095:4096);
-  const rows=new BlockDirectory(after,new BlockDirectory(before),difference(before,after,4095));
+  const rows=new BlockDirectory(after,new BlockDirectory(before),{from:4095,removed:delta?"":"甲",inserted:delta});
   expect(rows.length).toBe(1);
   expect(rows.at(0).source===after).toBe(true);
  }

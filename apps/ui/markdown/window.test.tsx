@@ -1,6 +1,7 @@
 import {expect,open,test} from "nsh/test";
 import {BlockDirectory,streamedDirectory} from "./structure";
-import {documentHistory} from "./revisions";
+import {headingLevel,insertBlock,listFormat} from "./formatting";
+import {documentHistory,snapshotSpan} from "./revisions";
 import {documentText} from "./session";
 import {livePreview,toggleTask} from "./live";
 import {mapReadingAnchor,RowHeights} from "./scroll";
@@ -40,19 +41,70 @@ test("小表格不计分隔行，图片按缩略尺寸预留",()=>{
   expect(result.blocks[1].height<=90).toBe(true);
 });
 
+function edit(line:number,column:number,endLine:number,endColumn:number,text:string){
+  return {range:{start:{line,column},end:{line:endLine,column:endColumn}},text};
+}
+
 test("原文与显示偏移互逆，未改换行和组合字符逐字保留",()=>{
   const raw="\uFEFF甲\r\n乙\r👩‍💻e\u0301\n丙\r\n";
   const view=documentText(raw);
   expect(view.value).toBe("甲\n乙\n👩‍💻e\u0301\n丙\n");
-  expect(view.edited(view.value,0)).toBe(raw);
+  expect(view.edited({value:view.value,edits:[]})?.source).toBe(raw);
   for(let i=0;i<=view.value.length;i++){
     const offset=view.original(i);
     expect(view.offset(view.position(offset))).toBe(offset);
   }
-  expect(view.edited(view.value.replace("乙","乙丙"),4)).toBe(raw.replace("乙","乙丙"));
-  expect(view.edited("首\n"+view.value,1)).toBe("\uFEFF首\r\n"+raw.slice(1));
-  expect(view.edited("",1)).toBe("\uFEFF");
-  expect(view.edited(view.value.slice(0,-1),raw.length)).toBe(raw.slice(0,-2));
+  expect(view.edited({value:view.value.replace("乙","乙丙"),edits:[edit(1,1,1,1,"丙")]})?.source).toBe(raw.replace("乙","乙丙"));
+  expect(view.edited({value:"首\n"+view.value,edits:[edit(0,0,0,0,"首\n")]})?.source).toBe("\uFEFF首\r\n"+raw.slice(1));
+  expect(view.edited({value:"",edits:[edit(0,0,4,0,"")]})?.source).toBe("\uFEFF");
+  expect(view.edited({value:view.value.slice(0,-1),edits:[edit(3,1,4,0,"")]})?.source).toBe(raw.slice(0,-2));
+  expect(documentText(raw,1).value[0]).toBe("\uFEFF");
+});
+
+test("跨段粘贴和多光标保留中段、换行与单次事务",()=>{
+  const middle="中\r\n间\r👩‍💻e\u0301\n";
+  const raw="\uFEFF甲\r\n乙\r"+middle+"🌊原";
+  const view=documentText(raw);
+  const value="前\n两\n"+middle.replace(/\r\n?/g,"\n")+"🌊末尾";
+  const edits=[edit(5,2,5,3,"末尾"),edit(0,0,2,0,"前\n两\n")];
+  const result=view.edited({value,edits})!;
+  expect(result.source).toBe("\uFEFF前\r\n两\r"+middle+"🌊末尾");
+  expect(documentText(result.source).value).toBe(value);
+  const history=documentHistory();
+  history.record(result.edits,21);
+  expect(history.move(result.source,false,21)?.source).toBe(raw);
+  expect(history.move(raw,false,21)).toBeUndefined();
+  expect(history.move(raw,true,21)?.source).toBe(result.source);
+  expect(view.edited({value,edits:edits.reverse()})).toBeUndefined();
+  expect(view.edited({value:"",edits:[]})).toBeUndefined();
+  expect(view.edited({value:view.value,edits:[edit(0,2,0,2,"")]})).toBeUndefined();
+  expect(view.edited({value:view.value,edits:[edit(5,1,5,1,"")]})).toBeUndefined();
+  expect(view.edited({value:value+"!",edits:edits.reverse()})).toBeUndefined();
+});
+
+test("原始快照仅用于保存和外部换版，工具栏保住 BOM 与混合行尾",()=>{
+  const raw="\uFEFF甲\r乙\r\n丙",selection={anchor:3,head:4};
+  const batch=headingLevel(raw,selection,1)!;
+  expect(batch.source).toBe("\uFEFF甲\r# 乙\r\n丙");
+  expect(insertBlock(raw,selection,"---")?.source).toBe("\uFEFF甲\r乙\r\n\r\n---\r\n\r\n\r\n丙");
+  const lists=listFormat(raw,{anchor:1,head:raw.length},"bullet")!;
+  expect(lists.source).toBe("\uFEFF- 甲\r- 乙\r\n- 丙");
+  const history=documentHistory();
+  history.record(lists.edits);
+  expect(history.move(lists.source,false)?.source).toBe(raw);
+  expect(snapshotSpan(raw+"🌊",raw+"🌿")).toEqual({from:raw.length,removed:"🌊",inserted:"🌿"});
+});
+
+test("一万处替换只提交一次并可逆",()=>{
+  const raw="甲\n".repeat(10000),value="乙🌊\n".repeat(10000);
+  const edits=Array.from({length:10000},(_,i)=>edit(9999-i,0,9999-i,1,"乙🌊"));
+  const result=documentText(raw).edited({value,edits})!;
+  expect(result.source===value).toBe(true);
+  const history=documentHistory();
+  history.record(result.edits);
+  expect(history.move(value,false)?.source===raw).toBe(true);
+  expect(history.canUndo()).toBe(false);
+  expect(history.move(raw,true)?.source===value).toBe(true);
 });
 
 test("可见行装饰与命中使用原文坐标，排除围栏与隐藏行",()=>{
@@ -60,6 +112,7 @@ test("可见行装饰与命中使用原文坐标，排除围栏与隐藏行",()=
   const view=documentText(raw),catalog=new BlockDirectory(raw);
   const render=(line:number)=>livePreview(view,catalog,{start:{line:0,column:0},end:{line:16,column:10}},[line,line],{fontSize:16,lineHeight:26,accent:"blue",muted:"gray",stone:"silver"});
   const result=render(-1);
+  for(const token of ["bold","italic","operator"])expect(render(2).decorations.some(item=>item.token===token)).toBe(true);
   expect(result.blocks.length).toBe(2);
   expect(result.hits.map(item=>item.task??item.link)).toEqual(["海","https://example.org",raw.indexOf("[x]")+1]);
   expect(result.decorations.filter(item=>item.label==="").length>=10).toBe(true);
@@ -162,7 +215,7 @@ test("目录与切片按真实连续差更新，测高随内容或布局失效",
  expect(mapReadingAnchor(anchor,2,10,1,2)).toEqual({...anchor,version:2,offset:31});
  expect(mapReadingAnchor(anchor,2,10,50,0)).toEqual({...anchor,version:2,offset:10,inside:0});
  const undo=documentHistory();
- undo.record({from:1,removed:"",inserted:"新"},10);
+ undo.record([{from:1,removed:"",inserted:"新"}],10);
  expect(undo.move("一新",false,14)).toBeUndefined();
  expect(undo.move("标题一新",false,8)?.source).toBe("标题一");
 });
