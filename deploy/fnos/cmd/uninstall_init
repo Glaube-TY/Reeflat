@@ -1,0 +1,6 @@
+#!/bin/bash
+set -eu
+umask 0077
+[[ $EUID != 0 && $EUID == "$TRIM_UID" && $EUID == "$TRIM_RUN_UID" ]] || exit 1
+if [[ -n ${TRIM_OLD_APPVER:-} ]]; then exit 0; fi
+exit 0

@@ -1,0 +1,19 @@
+[
+  {
+    "stepTitle": "确认首次认领 · 修改口令请在已登录的工作台地址后加 /password",
+    "items": [
+      {
+        "type": "text",
+        "field": "wizard_number",
+        "label": "当前浏览器的请求编号",
+        "initValue": "",
+        "rules": [
+          {
+            "pattern": "^([0-9A-F]{12})?$",
+            "message": "请填写当前页面的 12 位请求编号"
+          }
+        ]
+      }
+    ]
+  }
+]

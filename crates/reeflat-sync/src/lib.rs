@@ -13,7 +13,10 @@ mod key;
 pub mod public;
 #[cfg(test)]
 mod tests;
-pub use gateway::Gateway;
+pub use gateway::{
+    Gateway,
+    access::{Attempts, NativePassword, Origins},
+};
 mod listener;
 #[cfg(windows)]
 mod remote;

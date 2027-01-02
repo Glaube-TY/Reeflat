@@ -1,3 +1,4 @@
+mod native;
 mod volume;
 use reeflat_contract::broker::Context;
 use reeflat_core::{
@@ -148,76 +149,117 @@ async fn main() {
     }
 }
 async fn serve(args: Vec<String>) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if let [mode] = args.as_slice()
+        && mode.starts_with("--fnos")
+    {
+        return native::run(mode).await;
+    }
     if args == ["--healthcheck"] {
         return healthcheck();
     }
     let (workbench, action) = mode(&args)?;
     loop {
-        serve_generation(workbench, action).await?;
+        serve_generation(workbench, action, None).await?;
         if action != Action::Serve || STOP.load(Ordering::Acquire) || !workbench {
             return Ok(());
         }
     }
 }
-async fn serve_generation(workbench: bool, action: Action) -> Result<()> {
+async fn serve_generation(
+    workbench: bool,
+    action: Action,
+    native: Option<&native::Native>,
+) -> Result<()> {
     if !workbench && env::var_os("REEFLAT_SPACE").is_some() {
         return Err("hub refuses workspace".into());
     }
-    let root_dir = if workbench {
-        directory("REEFLAT_SPACE", "/data/root")?
-    } else {
-        directory("REEFLAT_HUB_STORE", "/data/hub")?
-    };
-    let bind = address()?;
-    let origin = env::var("REEFLAT_ORIGIN")?;
-    let parsed = url::Url::parse(&origin)?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.origin().ascii_serialization() != origin
-        || !parsed.username().is_empty()
-    {
-        return Err("http or https origin required".into());
-    }
-    let hub_enabled = !workbench || env::var("REEFLAT_HUB").as_deref() != Ok("0");
-    let secret = directory("REEFLAT_SECRET_FILE", "/run/secrets/volume")?;
-    let key = VolumeKey::read(&secret).map_err(|e| e.0)?;
-    let api_enabled = workbench && env::var("REEFLAT_API").as_deref() != Ok("0");
+    let (volume, bind, origin, hub_enabled, api_enabled, bearer, password, keys) =
+        if let Some(native) = native {
+            (
+                native.volume()?,
+                native.bind,
+                native.hub_address.clone(),
+                true,
+                true,
+                String::new(),
+                String::new(),
+                None,
+            )
+        } else {
+            let root_dir = if workbench {
+                directory("REEFLAT_SPACE", "/data/root")?
+            } else {
+                directory("REEFLAT_HUB_STORE", "/data/hub")?
+            };
+            let bind = address()?;
+            let origin = env::var("REEFLAT_ORIGIN")?;
+            reeflat_sync::Origins::new(std::slice::from_ref(&origin))?;
+            let parsed = url::Url::parse(&origin)?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.origin().ascii_serialization() != origin
+                || !parsed.username().is_empty()
+            {
+                return Err("http or https origin required".into());
+            }
+            let hub_enabled = !workbench || env::var("REEFLAT_HUB").as_deref() != Ok("0");
+            let secret = directory("REEFLAT_SECRET_FILE", "/run/secrets/volume")?;
+            let key = VolumeKey::read(&secret).map_err(|e| e.0)?;
+            let api_enabled = workbench && env::var("REEFLAT_API").as_deref() != Ok("0");
 
-    let (bearer, password) = if api_enabled {
-        let token = read_secret("REEFLAT_TOKEN_FILE")?;
-        let password = read_secret("REEFLAT_PASSWORD_FILE")?;
-        let mut bytes = std::fs::read(secret)?;
-        let reused = token == password || token.as_bytes() == bytes || password.as_bytes() == bytes;
-        bytes.fill(0);
-        if reused {
-            return Err("independent secrets required".into());
-        }
-        (token, password)
-    } else {
-        Default::default()
-    };
-    let keys = if !workbench {
-        let mut keys = KeyHistory::default();
-        let ring =
-            reeflat_contract::wire::decode(&std::fs::read(env::var("REEFLAT_ACCOUNT_KEYS")?)?)?;
-        keys.rotate(ring)?;
-        Some((
-            env::var("REEFLAT_EPOCH")?,
-            env::var("REEFLAT_ACCOUNT")?,
-            keys,
-        ))
-    } else {
-        None
-    };
-    let volume = Arc::new(Volume {
-        path: root_dir,
-        settings: directory("REEFLAT_SETTINGS", "/data/installation")?,
-        key: Arc::new(key),
-        expected: env::var("REEFLAT_SPACE_ID").ok(),
-        workbench,
-    });
+            let (bearer, password) = if api_enabled {
+                let token = read_secret("REEFLAT_TOKEN_FILE")?;
+                let password = read_secret("REEFLAT_PASSWORD_FILE")?;
+                let mut bytes = std::fs::read(secret)?;
+                let reused =
+                    token == password || token.as_bytes() == bytes || password.as_bytes() == bytes;
+                bytes.fill(0);
+                if reused {
+                    return Err("independent secrets required".into());
+                }
+                (token, password)
+            } else {
+                Default::default()
+            };
+            let keys = if !workbench {
+                let mut keys = KeyHistory::default();
+                let ring = reeflat_contract::wire::decode(&std::fs::read(env::var(
+                    "REEFLAT_ACCOUNT_KEYS",
+                )?)?)?;
+                keys.rotate(ring)?;
+                Some((
+                    env::var("REEFLAT_EPOCH")?,
+                    env::var("REEFLAT_ACCOUNT")?,
+                    keys,
+                ))
+            } else {
+                None
+            };
+            let volume = Arc::new(Volume {
+                path: root_dir,
+                settings: directory("REEFLAT_SETTINGS", "/data/installation")?,
+                key: Arc::new(key),
+                expected: env::var("REEFLAT_SPACE_ID").ok(),
+                workbench,
+            });
+            (
+                volume,
+                bind,
+                origin,
+                hub_enabled,
+                api_enabled,
+                bearer,
+                password,
+                keys,
+            )
+        };
     let mut inventory = Vec::new();
     let web = if api_enabled {
-        let assets = directory("REEFLAT_WEB", "/web")?.canonicalize()?;
+        let assets = match native {
+            Some(target) => target.web(),
+            None => directory("REEFLAT_WEB", "/web")?,
+        }
+        .canonicalize()?;
         for folder in [&volume.path, &volume.settings] {
             if folder.starts_with(&assets) || assets.starts_with(folder) {
                 return Err("invalid_web_assets".into());
@@ -268,7 +310,7 @@ async fn serve_generation(workbench: bool, action: Action) -> Result<()> {
         None
     };
     let stop = Context::default();
-    let mut routes = Gateway {
+    let gateway = Gateway {
         host: host.clone(),
         hub,
         bearer,
@@ -276,8 +318,13 @@ async fn serve_generation(workbench: bool, action: Action) -> Result<()> {
         origin,
         api_enabled,
         hub_enabled,
-    }
-    .routes(stop.clone());
+    };
+    let mut routes = match native {
+        Some(target) => gateway
+            .native(stop.clone(), target.origins.clone(), target.password()?)
+            .route("/password", axum::routing::get(native::password_page)),
+        None => gateway.routes(stop.clone()),
+    };
     if let Some(assets) = web {
         routes = routes
             .route(
@@ -322,6 +369,24 @@ async fn serve_generation(workbench: bool, action: Action) -> Result<()> {
             libc::signal(signal, terminate as *const () as libc::sighandler_t);
         }
     }
+    if let Some(target) = native {
+        let origins = target.origins.clone();
+        routes = routes.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let valid = origins.accepts_direct(request.headers())
+                    && request.uri().authority().is_none();
+                async move {
+                    if valid {
+                        next.run(request).await
+                    } else {
+                        axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::FORBIDDEN,
+                        )
+                    }
+                }
+            },
+        ));
+    }
     let generation = root.generation();
     let opened = generation.device_id.clone();
     let space = generation.space_id.clone();
@@ -361,9 +426,12 @@ async fn serve_generation(workbench: bool, action: Action) -> Result<()> {
             }
         }),
     );
-    let result = axum::serve(socket, routes)
-        .with_graceful_shutdown(shutdown(stop, root.clone(), opened))
-        .await;
+    let result = axum::serve(
+        socket,
+        routes.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown(stop, root.clone(), opened))
+    .await;
     if let Some(host) = host {
         host.close()
     }

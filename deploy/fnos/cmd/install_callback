@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+umask 0077
+[[ $EUID != 0 && $EUID == "$TRIM_UID" && $EUID == "$TRIM_RUN_UID" ]] || exit 1
+[[ $TRIM_APPNAME == reeflatdev || $TRIM_APPNAME == reeflat ]] || exit 1
+[[ $TRIM_APPDEST =~ ^/vol[0-9]+/@appcenter/$TRIM_APPNAME$ && -O $TRIM_APPDEST && $(readlink -f "$TRIM_APPDEST") == "$TRIM_APPDEST" ]] || exit 1
+binary="$TRIM_APPDEST/reeflat-server"
+[[ -f $binary && -O $binary && ! -L $binary && $(stat -c %h "$binary") == 1 ]] || exit 1
+chmod 0755 "$binary"
+exec "$binary" --fnos-prepare

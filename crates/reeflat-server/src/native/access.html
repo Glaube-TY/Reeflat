@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reeflat · 飞牛 NAS</title>
+<style>
+:root{font:15px/1.55 system-ui,sans-serif;color:#192233;background:#f3f5f8;--surface:white;--muted:#556273;--line:#d6dce5;--accent:#005fc6;--soft:#eef5ff;--warn:#ae3628;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{color:#eff4ff;background:#101318;--surface:#1d2129;--muted:#bbc4d3;--line:#454c58;--accent:#8bbdff;--soft:#233650;--warn:#ffab9a}}
+*{box-sizing:border-box}body{margin:0;display:grid;min-height:100dvh;place-items:center;padding:20px}main{width:min(440px,100%);min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:22px;padding:clamp(20px,5vw,36px);box-shadow:0 14px 56px #19294f0b}
+h1{font-size:24px;letter-spacing:-.5px;margin:24px 0 8px}header{display:flex;align-items:center;gap:10px;font-size:19px;font-weight:650}svg{width:24px;height:24px;color:#1679ee}p{color:var(--muted);margin:8px 0 18px}
+section{border-radius:14px;background:var(--soft);padding:16px 18px;margin:20px 0}
+strong{font:600 clamp(18px,5vw,24px) ui-monospace,monospace;letter-spacing:2px;display:block;overflow-wrap:anywhere;user-select:all}
+button,input,a{font:inherit;color:inherit;border-radius:10px;padding:10px 12px}input{width:100%;background:transparent;border:1px solid var(--line);margin-top:6px}
+button,a{cursor:pointer;background:none;border:0;color:var(--accent);font-weight:550;text-decoration:none}button:disabled{cursor:default;opacity:.6}
+button[type=submit]{background:#0065d9;color:white;width:100%;margin-top:20px;padding:12px}
+button[type=button]{padding:7px 0;font-size:14px}
+button:hover:not(:disabled),a:hover{text-decoration:underline}
+label{display:block;margin-top:14px;font-weight:500}small{display:block;color:var(--muted);margin-top:8px}
+nav{display:flex;align-items:center;justify-content:space-between}
+[role=alert]{color:var(--warn);margin:8px 0 0}
+</style>
+<main><header><svg viewBox="0 0 684 684" fill="currentColor" aria-hidden="true"><path d="M87 7h282c127 0 214 75 214 181 0 81-54 145-149 170L648 635h-54c-37 0-59-7-81-36L331 366H87v-76h275c80 0 134-43 134-102 0-58-44-99-123-99H180v152c-56-12-93-45-93-103V7Z"/>
+<path d="M85 436h245v70H176v170H85V436Z"/></svg>Reeflat</header>
+<h1>认领工作台</h1>
+<p id="intro">在飞牛应用中心打开 Reeflat 的应用配置，提交下方请求编号。</p>
+<section><span>请求编号</span><strong id="number">正在申请…</strong>
+<small id="status" role="status">等待管理员确认 · 5 分钟内有效</small></section>
+<form hidden>
+<label id="current" hidden>原口令<input name="original" type="password" autocomplete="current-password"></label>
+<label>新口令<input name="next" type="password" minlength="12" autocomplete="new-password" required></label>
+<small>至少 12 个字符，请避免重复字符和首尾空格。</small>
+<nav><button id="generate" type="button">生成 32 位随机口令</button><button id="show" type="button">显示口令</button></nav>
+<label>确认新口令<input name="confirm" type="password" autocomplete="new-password" required></label>
+<button type="submit">设置口令并打开工作台</button>
+</form>
+<p role="alert" id="alert"></p>
+<nav><button id="cancel" type="button">取消请求</button><a href="/" hidden>返回工作台</a></nav>
+<small>HTTP 仅适用于可信局域网。公网访问请配置独立 HTTPS 反向代理。</small>
+</main>
+<script>
+const select=s=>document.querySelector(s)
+const form=select("form"),notice=select("#alert"),cancel=select("#cancel")
+const editing=location.pathname==="/password",key="reeflat_session_token"
+const random=n=>crypto.getRandomValues(new Uint8Array(n))
+const challenge=Array.from(random(32),n=>n.toString(16).padStart(2,"0")).join("")
+let number="",timer,ended=false
+async function send(action,fields={}){
+  const headers={"Content-Type":"application/json"}
+  if(editing)headers.Authorization="Bearer "+sessionStorage.getItem(key)
+  const response=await fetch(editing?"/api/auth/password":"/claim",{method:"POST",headers,redirect:"error",cache:"no-store",body:JSON.stringify(editing?fields:{action,challenge,number,...fields})})
+  if(!response.ok)throw response.status
+  return response.status===204?{}:response.json()
+}
+function end(message){
+  ended=true
+  clearTimeout(timer)
+  form.hidden=true
+  cancel.hidden=true
+  select("section").hidden=true
+  select("#intro").textContent=message
+  select("a").hidden=false
+  if(!editing)select("a").textContent="重新申请"
+}
+async function poll(){
+  if(ended)return
+  try{
+    const reply=await send("status")
+    if(ended)return
+    if(reply.ready){
+      select("#status").textContent="管理员已确认"
+      select("#intro").textContent="请为这台 NAS 设置工作台访问口令。"
+      form.hidden=false
+      return
+    }
+    timer=setTimeout(poll,1800)
+  }catch{end("请求已失效，请重新申请。")}
+}
+if(editing){
+  select("h1").textContent="修改工作台口令"
+  select("#intro").textContent="修改后，所有浏览器都需要重新登录。"
+  select("section").hidden=cancel.hidden=true
+  form.hidden=select("#current").hidden=select("a").hidden=false
+  form.original.required=true
+  select("button[type=submit]").textContent="修改并重新登录"
+  if(!sessionStorage.getItem(key))end("请先在此标签页登录工作台。")
+}else{
+  cancel.disabled=true
+  send("new").then(reply=>{
+    number=reply.number
+    select("#number").textContent=number
+    cancel.disabled=false
+    poll()
+  }).catch(()=>end("申请未完成。请稍后重试。"))
+}
+cancel.onclick=async()=>{
+  try{await send("cancel");end("已取消本次请求。")}catch{end("请核对请求状态。")}
+}
+select("#show").onclick=()=>{
+  const hidden=form.next.type==="password"
+  form.next.type=form.confirm.type=hidden?"text":"password"
+  select("#show").textContent=hidden?"隐藏口令":"显示口令"
+}
+select("#generate").onclick=()=>{
+  const alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+  form.next.value=form.confirm.value=Array.from(random(32),n=>alphabet[n&63]).join("")
+  if(form.next.type==="password")select("#show").click()
+  notice.textContent="请先将随机口令保存至密码管理器。"
+}
+form.onsubmit=async event=>{
+  event.preventDefault()
+  const next=form.next.value,confirm=form.confirm.value
+  if(next!==confirm){notice.textContent="两次输入的口令不一致。";return}
+  if([...next].length<12||new TextEncoder().encode(next).length>1024||next.trim()!==next||new Set(next).size<5){notice.textContent="请使用至少 12 个字符的强口令。";return}
+  const button=select("button[type=submit]")
+  if(button.disabled)return
+  button.disabled=cancel.disabled=true
+  notice.textContent=""
+  try{
+    await send("finish",editing?{password:form.original.value,next,confirm}:{password:next,confirm})
+    form.reset()
+    sessionStorage.removeItem(key)
+    end("口令已保存。正在打开工作台…")
+    select("a").hidden=true
+    setTimeout(()=>location.replace("/"),editing?0:1000)
+  }catch(code){
+    if(code===401||code===400)notice.textContent="请核对原口令，并使用新的强口令。"
+    else if(code===409)notice.textContent="请求已失效或口令过于简单。请核对后重试。"
+    else notice.textContent="暂时无法保存。请检查服务状态后重试。"
+    button.disabled=cancel.disabled=false
+  }
+}
+</script></html>

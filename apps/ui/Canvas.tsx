@@ -532,7 +532,7 @@ export function Board(props:BoardProps){
    if(!drag||event.identifier!==drag.id)return;
    const {area,siblings}=snapping();
    const dx=(event.pageX-drag.x)/area.width,dy=(event.pageY-drag.y)/area.height;
-   const next:LayoutUpdate=!dx&&!dy?{layout:drag.initial}:drag.direction?resizeLayout(drag.initial,drag.direction,dx,dy,siblings,snap(),event.modifiers.shift,normalizedMinimum(area,panel.view)):moveLayout(drag.initial,dx,dy,siblings,snap());
+   const next:LayoutUpdate=!dx&&!dy?{layout:drag.initial}:drag.direction?resizeLayout(drag.initial,drag.direction,dx,dy,siblings,snap(),event.modifiers?.shift===true,normalizedMinimum(area,panel.view)):moveLayout(drag.initial,dx,dy,siblings,snap());
    if(!drag.direction&&(dx||dy)){
     const x=drag.initial.x+drag.grabX/area.width+dx,y=drag.initial.y+drag.grabY/area.height+dy;
     const target=panels().find(row=>{

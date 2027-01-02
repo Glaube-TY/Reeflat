@@ -1,7 +1,7 @@
 use super::*;
-pub(super) fn upgrade(server: &Server, request: Request) -> Response {
+pub(super) fn upgrade(server: &Server, origin: &str, request: Request) -> Response {
     let cfg = &server.config;
-    let Some(ip) = cache_address(&cfg.origin, &request) else {
+    let Some(ip) = cache_address(origin, &request) else {
         return reject(403);
     };
     let Some(host) = cfg

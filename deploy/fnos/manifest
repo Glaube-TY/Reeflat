@@ -1,0 +1,15 @@
+appname = @APP@
+version = @VERSION@
+display_name = Reeflat
+desc = 在 NAS 上打开你的工作台，管理笔记、任务和附件。
+platform = x86
+source = thirdparty
+maintainer = Reeflat
+distributor = Reeflat
+desktop_uidir = ui
+desktop_applaunchname = @APP@.Application
+os_min_version = 1.2.1200
+service_port = ${wizard_port}
+checkport = true
+ctl_stop = true
+disable_authorization_path = true

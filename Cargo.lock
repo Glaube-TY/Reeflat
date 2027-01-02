@@ -2871,10 +2871,12 @@ name = "reeflat-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "getrandom 0.4.4",
  "libc",
  "reeflat-contract",
  "reeflat-core",
  "reeflat-sync",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2887,6 +2889,7 @@ dependencies = [
 name = "reeflat-sync"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "axum",
  "getrandom 0.4.4",
  "hyper",

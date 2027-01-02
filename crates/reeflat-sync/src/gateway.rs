@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
+pub(crate) mod access;
+use access::{Access, Attempts, NativePassword, Origins};
 mod agent;
 #[cfg(any(windows, target_os = "linux"))]
 mod cache;
@@ -66,8 +68,9 @@ pub(crate) struct Server {
     pub(crate) config: Gateway,
     downloads: Mutex<BTreeMap<String, Download>>,
     transfers: Arc<Semaphore>,
-    sessions: Mutex<BTreeMap<String, Instant>>,
-    attempts: Mutex<(Instant, u8)>,
+    sessions: Mutex<BTreeMap<String, (Instant, String)>>,
+    attempts: Mutex<Attempts>,
+    access: Access,
     agents: agent::Agents,
     normal: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
@@ -82,6 +85,13 @@ impl Gateway {
         self.mount(stop, false)
     }
     pub(crate) fn mount(self, stop: Context, desktop: bool) -> Router {
+        let origins = Origins::new(std::slice::from_ref(&self.origin)).ok();
+        self.build(stop, desktop, Access::new(origins, None))
+    }
+    pub fn native(self, stop: Context, origins: Origins, password: NativePassword) -> Router {
+        self.build(stop, false, Access::new(Some(origins), Some(password)))
+    }
+    fn build(self, stop: Context, desktop: bool, access: Access) -> Router {
         Router::new()
             .fallback(dispatch)
             .with_state(Arc::new(Server {
@@ -91,7 +101,8 @@ impl Gateway {
                 downloads: Mutex::default(),
                 transfers: Arc::new(Semaphore::new(3)),
                 sessions: Mutex::default(),
-                attempts: Mutex::new((Instant::now(), 0)),
+                attempts: Mutex::default(),
+                access,
                 normal: Arc::new(Semaphore::new(8)),
                 waiting: Arc::new(Semaphore::new(16)),
                 events: Arc::new(Semaphore::new(8)),
@@ -138,26 +149,7 @@ fn reject(code: u16) -> Response {
     StatusCode::from_u16(code).unwrap().into_response()
 }
 impl Server {
-    fn login(&self, body: &Value, client: Option<(&str, &str)>) -> Response {
-        let mut rate = self.attempts.lock().unwrap();
-        if rate.0.elapsed() >= Duration::from_secs(60) {
-            *rate = (Instant::now(), 0)
-        }
-        if rate.1 >= 8 {
-            return busy("60");
-        }
-        rate.1 += 1;
-        drop(rate);
-        let password = body["password"].as_str().unwrap_or_default();
-        if body.as_object().map(|m| m.len()) != Some(1)
-            || password.is_empty()
-            || password.len() > 1024
-        {
-            return reject(400);
-        }
-        if !same(&self.config.password, password) {
-            return reject(401);
-        }
+    fn issue(&self, client: Option<(&str, &str)>, origin: &str) -> Response {
         let mut bytes = [0u8; 32];
         if getrandom::fill(&mut bytes).is_err() {
             return reject(503);
@@ -171,11 +163,11 @@ impl Server {
             lease.extension_ticket = Some((token.clone(), Instant::now()));
         } else {
             let mut sessions = self.sessions.lock().unwrap();
-            sessions.retain(|_, start| start.elapsed() < Duration::from_secs(12 * 3600));
+            sessions.retain(|_, (start, _)| start.elapsed() < Duration::from_secs(12 * 3600));
             if sessions.len() >= 128 {
                 return busy("60");
             }
-            sessions.insert(token.clone(), Instant::now());
+            sessions.insert(token.clone(), (Instant::now(), origin.to_owned()));
         }
         (
             [(header::CACHE_CONTROL, "no-store")],
@@ -188,7 +180,7 @@ impl Server {
             .lock()
             .unwrap()
             .get(bearer)
-            .is_some_and(|time| time.elapsed() < Duration::from_secs(43200))
+            .is_some_and(|(time, _)| time.elapsed() < Duration::from_secs(43200))
     }
     fn extension_access(&self, owner: &str, key: &str, id: Option<&str>, ticket: &str) -> bool {
         ticket.len() == 64
@@ -219,6 +211,36 @@ impl Server {
     }
 }
 async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
+    let path = req.uri().path();
+    let streaming = server.access.native.is_some()
+        && matches!(
+            path,
+            "/api/events" | "/api/agent/events" | "/api/attachments/download"
+        );
+    let mut revoked = server.access.revoked.subscribe();
+    let response = dispatch_request(server, req).await;
+    if !streaming || !response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        use tokio_stream::StreamExt;
+        let mut source = body.into_data_stream();
+        loop {
+            tokio::select! {
+             _=revoked.changed()=>break,
+             _=tx.closed()=>break,
+             item=source.next()=>{
+               let Some(chunk)=item else{break};
+               tokio::select!{_=revoked.changed()=>break, sent=tx.send(chunk)=>if sent.is_err(){break}}
+             }
+            }
+        }
+    });
+    Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)))
+}
+async fn dispatch_request(server: Arc<Server>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
     let cfg = &server.config;
@@ -249,28 +271,34 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
     };
-    let transport_allowed = reeflat_core::workspace::sync::service_origin(&cfg.origin).is_ok();
-    if cfg.origin.split_once("://").map(|p| p.1) != Some(field("host")) {
-        if !cfg.hub_enabled
-            || parts.method != "POST"
-            || !matches!(
+    let Some(origins) = &server.access.origins else {
+        return reject(403);
+    };
+    if access::forwarded(headers) || parts.uri.authority().is_some() {
+        return reject(403);
+    }
+    let origin = match origins.select(headers) {
+        Some(value) => value,
+        None if cfg.hub_enabled
+            && parts.method == "POST"
+            && matches!(
                 path,
                 "/api/sync/header" | "/api/sync/sealed" | "/api/sync/transfer"
             )
-            || headers.contains_key("origin")
-            || !cfg
+            && !headers.contains_key("origin")
+            && cfg
                 .host
                 .as_ref()
-                .is_some_and(|host| host.matches_hub_address(field("host")))
+                .is_some_and(|host| host.matches_hub_address(field("host"))) =>
         {
-            return reject(403);
+            &cfg.origin
         }
-    } else if headers.contains_key("origin") && field("origin") != cfg.origin {
-        return reject(403);
-    }
+        None => return reject(403),
+    };
+    let transport_allowed = reeflat_core::workspace::sync::service_origin(origin).is_ok();
     #[cfg(any(windows, target_os = "linux"))]
     if path == "/api/sync/cache" {
-        return cache::upgrade(&server, Request::from_parts(parts, body));
+        return cache::upgrade(&server, origin, Request::from_parts(parts, body));
     }
     let sync = path.starts_with("/api/sync/");
     let reachability = path == "/api/sync/reachability"
@@ -285,6 +313,34 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     let bearer = field("authorization")
         .strip_prefix("Bearer ")
         .unwrap_or_default();
+    let native = server.access.native.is_some();
+    if server
+        .sessions
+        .lock()
+        .unwrap()
+        .get(bearer)
+        .is_some_and(|(_, issued)| issued != origin)
+    {
+        return reject(403);
+    }
+    if native
+        && !sync
+        && !matches!(
+            path,
+            "/api/auth/login"
+                | "/api/auth/logout"
+                | "/api/auth/extensions"
+                | "/api/auth/password"
+                | "/api/views/client"
+                | "/api/broker"
+                | "/api/events"
+                | "/api/agent/events"
+                | "/api/documents/import"
+        )
+        && !path.starts_with("/api/attachments/")
+    {
+        return reject(404);
+    }
     if matches!(path, "/api" | "/api/agent" | "/mcp/agent")
         || path == "/mcp" && bearer.starts_with("rf_agent_")
     {
@@ -300,7 +356,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         return response;
     }
     if path.starts_with("/api/attachments/") || path == "/api/documents/import" {
-        if parts.method != "POST" || field("origin") != cfg.origin || parts.uri.query().is_some() {
+        if parts.method != "POST" || field("origin") != origin || parts.uri.query().is_some() {
             return reject(403);
         }
         let Ok(slot) = server.transfers.clone().try_acquire_owned() else {
@@ -637,6 +693,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     }
     let login = path == "/api/auth/login";
     let recheck = path == "/api/auth/extensions";
+    let change = native && path == "/api/auth/password";
     let docs = (path == "/api/docs" || path.starts_with("/api/docs/")) && parts.method == "GET";
 
     let browser = server.authenticated(bearer);
@@ -726,8 +783,10 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     let Some(slot) = server.acquire(path).await else {
         return busy("1");
     };
-    let limit = if login || recheck {
-        2048
+    let limit = if change {
+        20000
+    } else if login || recheck {
+        6400
     } else if path == "/api/sync/reachability" {
         4096
     } else if stream || path == "/api/events" {
@@ -822,9 +881,29 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
             Err(_) => return reject(400),
         }
     };
+    let ip = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip())
+        .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+    if change {
+        if parts.method != "POST"
+            || !browser
+            || field("origin") != origin
+            || parts.uri.query().is_some()
+        {
+            return reject(403);
+        }
+        return server
+            .authenticate(ip, &input, None, origin, Some(bearer))
+            .await;
+    }
     if login {
-        return if parts.method == "POST" && !cfg.password.is_empty() {
-            server.login(&input, None)
+        return if parts.method == "POST"
+            && (native && field("origin") == origin && parts.uri.query().is_none()
+                || !cfg.password.is_empty())
+        {
+            server.authenticate(ip, &input, None, origin, None).await
         } else {
             reject(404)
         };
@@ -832,15 +911,17 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     if recheck {
         if !browser
             || parts.method != "POST"
-            || cfg.password.is_empty()
+            || !native && cfg.password.is_empty()
             || parts.uri.query().is_some()
-            || field("origin") != cfg.origin
+            || field("origin") != origin
             || field("x-reeflat-context") != cfg.host.as_ref().unwrap().context()
             || server.bind_client(bearer, client_key).is_none()
         {
             return reject(403);
         }
-        return server.login(&input, Some((bearer, client_key)));
+        return server
+            .authenticate(ip, &input, Some((bearer, client_key)), origin, None)
+            .await;
     }
     if browser && path == "/api/auth/logout" && parts.method == "POST" {
         server.sessions.lock().unwrap().remove(bearer);
@@ -865,7 +946,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     ctx.transport = transport.into();
     ctx.browser_session = browser && matches!(path, "/api/broker" | "/api/events");
     ctx.secure_browser =
-        ctx.browser_session && cfg.origin.starts_with("https://") && field("origin") == cfg.origin;
+        ctx.browser_session && origin.starts_with("https://") && field("origin") == origin;
     let mut active = None;
     if !client_key.is_empty() {
         if !browser || path != "/api/broker" {
@@ -883,7 +964,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
         ctx.browser_desktop = !mobile;
         let ticket = field("x-reeflat-extension-ticket");
         if ticket.len() == 64
-            && field("origin") == cfg.origin
+            && field("origin") == origin
             && field("x-reeflat-context") == cfg.host.as_ref().unwrap().context()
         {
             let owner = bearer.to_owned();
@@ -916,7 +997,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     if path == "/api/events" && parts.method == "POST" {
         return events(api, ctx, input, slot);
     }
-    let origin = cfg.origin.clone();
+    let origin = origin.to_owned();
     let route = path.to_owned();
     let scope = scope.into_owned();
     tokio::task::spawn_blocking(move || {
