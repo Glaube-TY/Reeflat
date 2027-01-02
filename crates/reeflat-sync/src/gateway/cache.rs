@@ -1,6 +1,14 @@
 use super::*;
 pub(super) fn upgrade(server: &Server, origin: &str, request: Request) -> Response {
     let cfg = &server.config;
+    if server.access.native.is_some()
+        && !request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| matches!(peer.ip(),std::net::IpAddr::V4(ip) if ip.is_private()))
+    {
+        return reject(403);
+    }
     let Some(ip) = cache_address(origin, &request) else {
         return reject(403);
     };

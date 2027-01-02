@@ -86,31 +86,42 @@ impl Gateway {
     }
     pub(crate) fn mount(self, stop: Context, desktop: bool) -> Router {
         let origins = Origins::new(std::slice::from_ref(&self.origin)).ok();
-        self.build(stop, desktop, Access::new(origins, None))
+        Router::new().fallback(dispatch).with_state(self.build(
+            stop,
+            desktop,
+            Access::new(origins, None),
+        ))
     }
-    pub fn native(self, stop: Context, origins: Origins, password: NativePassword) -> Router {
-        self.build(stop, false, Access::new(Some(origins), Some(password)))
+    pub fn native(
+        self,
+        stop: Context,
+        origins: Origins,
+        password: NativePassword,
+    ) -> (Router, access::NativeAccess) {
+        let server = self.build(stop, false, Access::new(Some(origins), Some(password)));
+        (
+            Router::new().fallback(dispatch).with_state(server.clone()),
+            access::NativeAccess(server),
+        )
     }
-    fn build(self, stop: Context, desktop: bool, access: Access) -> Router {
-        Router::new()
-            .fallback(dispatch)
-            .with_state(Arc::new(Server {
-                agents: agent::Agents::new(desktop),
-                config: self,
-                clients: Mutex::default(),
-                downloads: Mutex::default(),
-                transfers: Arc::new(Semaphore::new(3)),
-                sessions: Mutex::default(),
-                attempts: Mutex::default(),
-                access,
-                normal: Arc::new(Semaphore::new(8)),
-                waiting: Arc::new(Semaphore::new(16)),
-                events: Arc::new(Semaphore::new(8)),
-                envelopes: Arc::new(Semaphore::new(16)),
-                #[cfg(any(windows, target_os = "linux"))]
-                cache_streams: Arc::new(Semaphore::new(2)),
-                stop,
-            }))
+    fn build(self, stop: Context, desktop: bool, access: Access) -> Arc<Server> {
+        Arc::new(Server {
+            agents: agent::Agents::new(desktop),
+            config: self,
+            clients: Mutex::default(),
+            downloads: Mutex::default(),
+            transfers: Arc::new(Semaphore::new(3)),
+            sessions: Mutex::default(),
+            attempts: Mutex::default(),
+            access,
+            normal: Arc::new(Semaphore::new(8)),
+            waiting: Arc::new(Semaphore::new(16)),
+            events: Arc::new(Semaphore::new(8)),
+            envelopes: Arc::new(Semaphore::new(16)),
+            #[cfg(any(windows, target_os = "linux"))]
+            cache_streams: Arc::new(Semaphore::new(2)),
+            stop,
+        })
     }
 }
 fn current_ticket(ticket: &Option<(String, Instant)>, token: &str) -> bool {
@@ -241,7 +252,7 @@ async fn dispatch(State(server): State<Arc<Server>>, req: Request) -> Response {
     Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)))
 }
 async fn dispatch_request(server: Arc<Server>, req: Request) -> Response {
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let path = parts.uri.path();
     let cfg = &server.config;
 
@@ -277,7 +288,12 @@ async fn dispatch_request(server: Arc<Server>, req: Request) -> Response {
     if access::forwarded(headers) || parts.uri.authority().is_some() {
         return reject(403);
     }
-    let origin = match origins.select(headers) {
+    let proxy = parts.extensions.remove::<access::ProxyOrigin>();
+    let origin = match proxy
+        .as_ref()
+        .map(|v| v.0.as_str())
+        .or_else(|| origins.select(headers))
+    {
         Some(value) => value,
         None if cfg.hub_enabled
             && parts.method == "POST"
@@ -945,8 +961,8 @@ async fn dispatch_request(server: Arc<Server>, req: Request) -> Response {
     }
     ctx.transport = transport.into();
     ctx.browser_session = browser && matches!(path, "/api/broker" | "/api/events");
-    ctx.secure_browser =
-        ctx.browser_session && origin.starts_with("https://") && field("origin") == origin;
+    ctx.secure_browser = ctx.browser_session
+        && access::secure_browser(native, proxy.as_ref(), origin, field("origin"));
     let mut active = None;
     if !client_key.is_empty() {
         if !browser || path != "/api/broker" {

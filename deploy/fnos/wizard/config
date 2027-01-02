@@ -1,6 +1,6 @@
 [
   {
-    "stepTitle": "确认首次认领 · 修改口令请在已登录的工作台地址后加 /password",
+    "stepTitle": "确认认领或调整访问方式 · 变更后请重新登录，修改口令请访问 /password",
     "items": [
       {
         "type": "text",
@@ -13,6 +13,23 @@
             "message": "请填写当前页面的 12 位请求编号"
           }
         ]
+      },
+      {
+        "type": "select",
+        "field": "wizard_route",
+        "label": "访问方式（认领完成后可调整）",
+        "initValue": "keep",
+        "options": [
+          {"label": "保持不变", "value": "keep"},
+          {"label": "仅可信局域网 HTTP", "value": "lan"},
+          {"label": "局域网 HTTP 与本机 HTTPS 反向代理", "value": "proxy"}
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_domain",
+        "label": "独立 HTTPS 来源（例如 https://notes.example.org，反代指向 127.0.0.1:48478）",
+        "initValue": ""
       }
     ]
   }

@@ -34,6 +34,14 @@ fn missing_pair_members_cannot_be_claimed_again() -> Result<()> {
     paths.prepare()?;
     paths.initialize(&nonce::<20>()?, "123456789ABC")?;
     assert!(paths.claimed()?);
+    let paired = [
+        paths.home.join("state"),
+        paths.config.join("volume"),
+        paths.config.join("password"),
+        paths.config.join("installation/volume.receipt"),
+    ];
+    let snapshot = || paired.each_ref().map(|path| fs::read(path).unwrap());
+    let before = snapshot();
     for item in [
         paths.store.join("root/.reeflat-volume"),
         paths.config.join("installation/volume.receipt"),
@@ -48,7 +56,14 @@ fn missing_pair_members_cannot_be_claimed_again() -> Result<()> {
         fs::rename(&item, &spare)?;
         assert!(paths.prepare().is_err());
         fs::rename(&spare, &item)?;
+        assert_eq!(snapshot(), before);
     }
+    let key = &paired[1];
+    fs::write(key, random::<32>()?)?;
+    let wrong = snapshot();
+    assert!(paths.prepare().is_err());
+    assert_eq!(snapshot(), wrong);
+    fs::write(key, &before[1])?;
     assert!(paths.claimed()?);
     Ok(())
 }

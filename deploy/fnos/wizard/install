@@ -27,8 +27,18 @@
           {
             "label": "可信局域网 HTTP",
             "value": "lan"
+          },
+          {
+            "label": "局域网 HTTP 与本机 HTTPS 反向代理",
+            "value": "proxy"
           }
         ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_https",
+        "label": "独立 HTTPS 来源（可选，先将本机反代指向 127.0.0.1:48478；首次认领请用局域网）",
+        "initValue": ""
       }
     ]
   }

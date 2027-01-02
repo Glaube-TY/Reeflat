@@ -15,7 +15,7 @@ pub mod public;
 mod tests;
 pub use gateway::{
     Gateway,
-    access::{Attempts, NativePassword, Origins},
+    access::{Attempts, NativeAccess, NativePassword, Origins},
 };
 mod listener;
 #[cfg(windows)]

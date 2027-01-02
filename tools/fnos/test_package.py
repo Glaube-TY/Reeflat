@@ -7,6 +7,14 @@ import package
 
 
 class BundleTests(TestCase):
+    def test_private_revision_only(self):
+        version=package.package_version("reeflat",None)
+        self.assertEqual(package.package_version("reeflatdev",None),version)
+        self.assertEqual(package.package_version("reeflatdev","1"),version+"-1")
+        for app,revision in [("reeflat","1"),*(("reeflatdev",v) for v in ("0","01","-1","1.2","1/2",""))]:
+            with self.assertRaises(ValueError):
+                package.package_version(app,revision)
+
     def test_rejects_unsafe_scripts(self):
         header = b"#!/bin/bash\nset -eu\numask 0077\n"
         package.script(header+b"exit 0\n")

@@ -319,11 +319,16 @@ async fn serve_generation(
         api_enabled,
         hub_enabled,
     };
-    let mut routes = match native {
-        Some(target) => gateway
-            .native(stop.clone(), target.origins.clone(), target.password()?)
-            .route("/password", axum::routing::get(native::password_page)),
-        None => gateway.routes(stop.clone()),
+    let (mut routes, access) = match native {
+        Some(target) => {
+            let (routes, access) =
+                gateway.native(stop.clone(), target.origins.clone(), target.password()?);
+            (
+                routes.route("/password", axum::routing::get(native::password_page)),
+                Some(access),
+            )
+        }
+        None => (gateway.routes(stop.clone()), None),
     };
     if let Some(assets) = web {
         routes = routes
@@ -369,24 +374,6 @@ async fn serve_generation(
             libc::signal(signal, terminate as *const () as libc::sighandler_t);
         }
     }
-    if let Some(target) = native {
-        let origins = target.origins.clone();
-        routes = routes.layer(axum::middleware::from_fn(
-            move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let valid = origins.accepts_direct(request.headers())
-                    && request.uri().authority().is_none();
-                async move {
-                    if valid {
-                        next.run(request).await
-                    } else {
-                        axum::response::IntoResponse::into_response(
-                            axum::http::StatusCode::FORBIDDEN,
-                        )
-                    }
-                }
-            },
-        ));
-    }
     let generation = root.generation();
     let opened = generation.device_id.clone();
     let space = generation.space_id.clone();
@@ -426,11 +413,31 @@ async fn serve_generation(
             }
         }),
     );
+    #[cfg(target_os = "linux")]
+    let mut proxy = match (native, &access) {
+        (Some(target), Some(control)) => {
+            Some(native::Proxy::open(target, control.clone(), routes.clone()).await?)
+        }
+        _ => None,
+    };
+    let routes = match access {
+        Some(control) => control.router(routes, false),
+        None => routes,
+    };
+    let stopping = shutdown(stop, root.clone(), opened);
+    #[cfg(target_os = "linux")]
+    let stopping = async move {
+        if let Some(proxy) = &mut proxy {
+            tokio::select! { _=stopping=>(), _=proxy.listen()=>() }
+        } else {
+            stopping.await
+        }
+    };
     let result = axum::serve(
         socket,
         routes.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown(stop, root.clone(), opened))
+    .with_graceful_shutdown(stopping)
     .await;
     if let Some(host) = host {
         host.close()

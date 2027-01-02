@@ -6,6 +6,10 @@ use std::{
     path::Path,
 };
 mod claim;
+#[cfg(any(test, target_os = "linux"))]
+mod proxy;
+#[cfg(target_os = "linux")]
+pub(super) use proxy::Proxy;
 #[cfg(target_os = "linux")]
 mod system;
 #[cfg(test)]
@@ -165,7 +169,7 @@ pub(super) async fn run(mode: &str) -> Result<()> {
     }
     let paths = Native::read(mode != "--fnos-confirm")?;
     match mode {
-        "--fnos-prepare" => paths.prepare(),
+        "--fnos-prepare" => paths.install().await,
         "--fnos-confirm" => {
             let lock = File::options()
                 .write(true)
@@ -173,7 +177,7 @@ pub(super) async fn run(mode: &str) -> Result<()> {
             if !matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
                 return Err("inactive".into());
             }
-            paths.confirm(&env::var("wizard_number").unwrap_or_default())
+            paths.configure().await
         }
         "--fnos" => {
             unsafe {

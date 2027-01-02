@@ -1,5 +1,7 @@
 # 构建基线
 
+飞牛原生包请参阅 [fnOS 构建与校验](fnos.md#构建与校验)。
+
 ## 工具链
 
 使用 [NSH v0.12.0 官方发布包](https://github.com/longbridge/nsh/releases/tag/v0.12.0)。

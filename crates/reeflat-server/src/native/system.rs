@@ -65,6 +65,61 @@ fn interfaces() -> Result<Vec<Ipv4Addr>> {
     unsafe { libc::freeifaddrs(head) };
     Ok(local)
 }
+
+#[test]
+fn private_tree_rejects_other_owners_links_and_acl() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let area = tempfile::tempdir()?;
+    let folder = area.path();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+    let uid = folder.metadata()?.uid();
+    let key = folder.join("volume");
+    save(&key, b"original")?;
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+    private(folder, uid)?;
+    assert!(private(folder, uid ^ 1).is_err());
+    let link = folder.join("alias");
+    symlink(&key, &link)?;
+    assert!(private(folder, uid).is_err());
+    fs::remove_file(&link)?;
+    fs::hard_link(&key, &link)?;
+    assert!(private(folder, uid).is_err());
+    fs::remove_file(&link)?;
+    let name = std::ffi::CString::new(key.as_os_str().as_bytes())?;
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, bits, owner) in [
+        (1u16, 6u16, u32::MAX),
+        (2, 4, uid ^ 1),
+        (4, 0, u32::MAX),
+        (16, 0, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(bits.to_le_bytes());
+        acl.extend(owner.to_le_bytes());
+    }
+    let result = unsafe {
+        libc::setxattr(
+            name.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            acl.as_ptr().cast(),
+            acl.len(),
+            0,
+        )
+    };
+    if result == 0 {
+        assert_eq!(key.metadata()?.mode() & 0o777, 0o600);
+        assert!(private(folder, uid).is_err());
+    } else {
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOTSUP)
+        );
+        assert!(no_acl(&key).is_err());
+    }
+    assert_eq!(fs::read(&key)?, b"original");
+    Ok(())
+}
 impl Native {
     pub(super) fn read(check: bool) -> Result<Self> {
         let uid = unsafe { libc::geteuid() };
@@ -114,7 +169,7 @@ impl Native {
             }
         }
         let port = env::var("TRIM_SERVICE_PORT")?.parse::<u16>()?;
-        if env::var("wizard_port")? != port.to_string() || env::var("wizard_access")? != "lan" {
+        if env::var("wizard_port")? != port.to_string() {
             return Err("settings".into());
         }
         let (origins, hub_address) = Self::addresses(port, interfaces()?)?;

@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "deploy/fnos"
 PIN = "26c2b71a39c6dd27f466caac9798976d9e20e415e379087f7dbda6f28dd60dea"
+LINUX_PIN = "f1c8579c161b4dea79cbe193343a32a52b238a77312c73ade7672880408a0269"
 COMMANDS = {"main"} | {f"{stage}_{action}" for stage in ("install","upgrade","config","uninstall") for action in ("init","callback")}
 FILES = {"manifest","config/privilege","config/resource","wizard/install","wizard/config","app/ui/config",
          "ICON.PNG","ICON_256.PNG","app/ui/images/icon_64.png","app/ui/images/icon_256.png"} | {"cmd/"+name for name in COMMANDS}
@@ -73,7 +75,7 @@ def validate(folder, app, version):
     entry = read(folder/"app/ui/config")
     require(entry=={".url":{app+".Application":dict(title="Reeflat",type="url",icon="images/icon_{0}.png",protocol="http",
         port=manifest["service_port"],url="/",allUsers=False,control={"accessPerm":"readonly"})}},"launch")
-    for name, fields in (("install",["wizard_port","wizard_access"]),("config",["wizard_number"])):
+    for name, fields in (("install",["wizard_port","wizard_access","wizard_https"]),("config",["wizard_number","wizard_route","wizard_domain"])):
         steps=read(folder/"wizard"/name)
         require(len(steps)==1 and [v["field"] for v in steps[0]["items"]]==fields,"wizard")
         require(all(item["type"] in ("text","select") for item in steps[0]["items"]),"wizard type")
@@ -127,11 +129,19 @@ def contents(archive, expected):
     require(expected.keys() <= seen, "missing member")
 
 
-def package(args):
-    app=args.app
+def package_version(app, revision):
     version=read(ROOT/"apps/ui/nsh.json")["version"]
     require(re.fullmatch(r"\d+\.\d+\.\d+",version),"version")
-    require(digest(args.fnpack)==PIN,"fnpack 1.3.4")
+    if revision is None:
+        return version
+    require(app=="reeflatdev" and re.fullmatch(r"[1-9][0-9]*",revision),"revision")
+    return f"{version}-{revision}"
+
+
+def package(args):
+    app=args.app
+    version=package_version(app,args.revision)
+    require(digest(args.fnpack)==(PIN if os.name=="nt" else LINUX_PIN),"fnpack 1.3.4")
     require(args.elf.parent.parent.name=="x86_64-unknown-linux-musl","musl target")
     elf(args.elf)
     index=web_files(args.web)
@@ -197,6 +207,7 @@ def package(args):
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--verify",action="store_true")
+    parser.add_argument("--revision")
     parser.add_argument("--app",choices=("reeflatdev","reeflat"),required=True)
     for option in ("fnpack","elf","web","out"):
         parser.add_argument("--"+option,type=lambda value: Path(value).resolve(strict=True),required=True)
