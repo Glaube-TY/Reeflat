@@ -12,7 +12,9 @@ strong{font:600 clamp(18px,5vw,24px) ui-monospace,monospace;letter-spacing:2px;d
 button,input,a{font:inherit;color:inherit;border-radius:10px;padding:10px 12px}input{width:100%;background:transparent;border:1px solid var(--line);margin-top:6px}
 button,a{cursor:pointer;background:none;border:0;color:var(--accent);font-weight:550;text-decoration:none}button:disabled{cursor:default;opacity:.6}
 button[type=submit]{background:#0065d9;color:white;width:100%;margin-top:20px;padding:12px}
-button[type=button]{padding:7px 0;font-size:14px}
+nav a,button[type=button]{padding:7px 0;font-size:14px}
+[hidden]{display:none!important}
+main>small{text-wrap:balance}
 button:hover:not(:disabled),a:hover{text-decoration:underline}
 label{display:block;margin-top:14px;font-weight:500}small{display:block;color:var(--muted);margin-top:8px}
 nav{display:flex;align-items:center;justify-content:space-between}
@@ -34,7 +36,7 @@ nav{display:flex;align-items:center;justify-content:space-between}
 </form>
 <p role="alert" id="alert"></p>
 <nav><button id="cancel" type="button">取消请求</button><a href="/" hidden>返回工作台</a></nav>
-<small>HTTP 仅适用于可信局域网。公网访问请配置独立 HTTPS 反向代理。</small>
+<small>HTTP 仅限可信局域网。公网请用 HTTPS 反向代理。</small>
 </main>
 <script>
 const select=s=>document.querySelector(s)

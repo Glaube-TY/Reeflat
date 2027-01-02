@@ -13,6 +13,10 @@ for (const pathname of ['/','/password']) {
       return controls.get(selector)
     }
     const form = Object.assign(select('form'),{next:{type:'password'},original:{value:'previous'},confirm:{},reset(){}})
+    const current = select('#current')
+    current.hidden = /<label id="current" hidden>/.test(page)
+    assert.equal(current.hidden,true)
+    assert.match(page,/\[hidden\]\s*\{\s*display:\s*none\s*!important\s*;?\s*\}/)
     const sent=[]
     runInNewContext(script,{
       crypto, TextEncoder, Uint8Array, document:{querySelector:select}, location:{pathname},
@@ -23,6 +27,9 @@ for (const pathname of ['/','/password']) {
       }
     })
     await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(form.hidden,false)
+    assert.equal(current.hidden,pathname==='/')
+    assert.equal(Boolean(form.original.required),pathname==='/password')
     select('#generate').click()
     assert.equal(form.next.value.length,32)
     assert.equal(form.confirm.value,form.next.value)
